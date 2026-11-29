@@ -1,0 +1,544 @@
+//! Master real-time DSP execution pipeline (`DspGraph`) and input format
+//! conditioning (`i16`, packed `i24`, `i32`, `f32` -> planar `f32`).
+//!
+//! Designed for strictly zero-allocation real-time audio callback execution.
+//! Parameter snapshots ([`DspGraphConfig`]) are applied in-place into pre-allocated
+//! bus slots, biquad arrays, and delay lines without touching the heap.
+
+#![forbid(unsafe_code)]
+
+use crate::biquad::{EqBandParams, SmoothedBiquad};
+use crate::crossover::{CrossoverMode, CrossoverOrder, LinkwitzRileyCrossover};
+use crate::db_to_linear;
+use crate::delay_line::SmoothedDelayLine;
+use crate::matrix::{InputChannel, RouteConfig, RoutingMatrix};
+use crate::metering::LevelMeter;
+use serde::{Deserialize, Serialize};
+
+/// Maximum parametric EQ bands per output bus (fixed pre-allocated capacity).
+pub const MAX_EQ_BANDS: usize = 10;
+
+/// Maximum delay supported per output bus in milliseconds (2000 ms per spec).
+pub const MAX_DELAY_MS: f32 = 2000.0;
+
+/// Immutable snapshot of a single output bus's DSP parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutputBusConfig {
+    pub routes: Vec<RouteConfig>,
+    pub eq_bands: Vec<EqBandParams>,
+    pub crossover_mode: CrossoverMode,
+    pub crossover_order: CrossoverOrder,
+    pub crossover_freq_hz: f32,
+    pub delay_ms: f32,
+    pub gain_db: f32,
+    pub mute: bool,
+    pub phase_invert: bool,
+    pub device_id: String,
+    pub device_channel: u16,
+    pub active: bool,
+}
+
+impl Default for OutputBusConfig {
+    fn default() -> Self {
+        Self {
+            routes: vec![RouteConfig::new(InputChannel::MonoSum)],
+            eq_bands: Vec::new(),
+            crossover_mode: CrossoverMode::Bypass,
+            crossover_order: CrossoverOrder::Lr4,
+            crossover_freq_hz: 80.0,
+            delay_ms: 0.0,
+            gain_db: 0.0,
+            mute: false,
+            phase_invert: false,
+            device_id: String::new(),
+            device_channel: 0,
+            active: true,
+        }
+    }
+}
+
+/// Complete real-time DSP parameter snapshot swapped atomically from control thread
+/// to audio thread (e.g. via `arc-swap`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DspGraphConfig {
+    /// Monotonically increasing generation counter so the audio thread skips
+    /// redundant coefficient recalculations when nothing changed.
+    pub generation: u64,
+    pub buses: Vec<OutputBusConfig>,
+}
+
+impl DspGraphConfig {
+    /// Default stereo passthrough graph (Bus 0 = Left, Bus 1 = Right).
+    #[must_use]
+    pub fn stereo_passthrough() -> Self {
+        Self {
+            generation: 1,
+            buses: vec![
+                OutputBusConfig {
+                    routes: vec![RouteConfig::new(InputChannel::Left)],
+                    ..OutputBusConfig::default()
+                },
+                OutputBusConfig {
+                    routes: vec![RouteConfig::new(InputChannel::Right)],
+                    ..OutputBusConfig::default()
+                },
+            ],
+        }
+    }
+}
+
+/// Pre-allocated per-bus real-time DSP processing chain.
+#[derive(Debug, Clone)]
+pub struct OutputBus {
+    eq_chain: [SmoothedBiquad; MAX_EQ_BANDS],
+    active_eq_count: usize,
+    crossover: LinkwitzRileyCrossover,
+    crossover_mode: CrossoverMode,
+    delay: SmoothedDelayLine,
+    meter: LevelMeter,
+    gain_linear: f32,
+    target_gain_linear: f32,
+    mute: bool,
+    phase_invert: bool,
+    output_buffer: Vec<f32>,
+}
+
+impl OutputBus {
+    /// Allocate an output bus for `block_size` frames at `sample_rate`.
+    #[must_use]
+    pub fn new(sample_rate: f32, block_size: usize) -> Self {
+        let max_delay_samples = ((MAX_DELAY_MS * 0.001) * sample_rate).ceil() as usize;
+        Self {
+            eq_chain: std::array::from_fn(|_| {
+                SmoothedBiquad::new(
+                    crate::biquad::BiquadCoeffs::UNITY,
+                    SmoothedBiquad::DEFAULT_RAMP_SAMPLES,
+                )
+            }),
+            active_eq_count: 0,
+            crossover: LinkwitzRileyCrossover::new(CrossoverOrder::Lr4, 80.0, sample_rate),
+            crossover_mode: CrossoverMode::Bypass,
+            delay: SmoothedDelayLine::new(
+                max_delay_samples,
+                SmoothedDelayLine::DEFAULT_RAMP_SAMPLES,
+            ),
+            meter: LevelMeter::new(sample_rate, 0.300),
+            gain_linear: 1.0,
+            target_gain_linear: 1.0,
+            mute: false,
+            phase_invert: false,
+            output_buffer: vec![0.0; block_size],
+        }
+    }
+
+    /// Apply configuration in-place without allocating.
+    pub fn apply_config(&mut self, cfg: &OutputBusConfig, sample_rate: f32) {
+        let band_count = cfg.eq_bands.len().min(MAX_EQ_BANDS);
+        self.active_eq_count = band_count;
+        for (i, band) in cfg.eq_bands.iter().take(MAX_EQ_BANDS).enumerate() {
+            self.eq_chain[i].set_target_coefficients(band.to_coeffs(sample_rate));
+        }
+        for i in band_count..MAX_EQ_BANDS {
+            self.eq_chain[i].set_target_coefficients(crate::biquad::BiquadCoeffs::UNITY);
+        }
+
+        self.crossover_mode = cfg.crossover_mode;
+        self.crossover
+            .reconfigure(cfg.crossover_order, cfg.crossover_freq_hz, sample_rate);
+        self.delay.set_delay_ms(cfg.delay_ms, sample_rate);
+
+        self.mute = cfg.mute;
+        self.phase_invert = cfg.phase_invert;
+        let lin = if cfg.mute {
+            0.0
+        } else {
+            let g = db_to_linear(cfg.gain_db);
+            if cfg.phase_invert {
+                -g
+            } else {
+                g
+            }
+        };
+        self.target_gain_linear = lin;
+    }
+
+    /// Process the bus's `output_buffer[..frames]` in-place:
+    /// Crossover -> EQ chain -> smoothed Gain/Mute/Invert -> Delay -> Metering.
+    /// Zero allocations.
+    pub fn process_in_place(&mut self, frames: usize) {
+        let n = frames.min(self.output_buffer.len());
+        let buf = &mut self.output_buffer[..n];
+
+        // 1. Crossover (Bypass / HighPass / LowPass)
+        self.crossover.process_in_place(buf, self.crossover_mode);
+
+        // 2. Multi-band Parametric EQ (de-zippered)
+        for i in 0..self.active_eq_count {
+            self.eq_chain[i].process_block_smoothed(buf);
+        }
+
+        // 3. Smoothed bus gain / mute / polarity invert
+        let target = self.target_gain_linear;
+        let mut current = self.gain_linear;
+        if (current - target).abs() > 1e-6 {
+            let step = (target - current) / (n.max(1) as f32);
+            for s in buf.iter_mut() {
+                current += step;
+                *s *= current;
+            }
+            self.gain_linear = target;
+        } else if (target - 1.0).abs() > 1e-6 {
+            if target == 0.0 {
+                buf.fill(0.0);
+            } else {
+                for s in buf.iter_mut() {
+                    *s *= target;
+                }
+            }
+        }
+
+        // 4. Latency alignment delay line
+        self.delay.process_block(buf);
+
+        // 5. Lock-free Peak & RMS meter update
+        self.meter.update(buf);
+    }
+
+    /// Borrow the lock-free level meter for this bus.
+    #[inline]
+    #[must_use]
+    pub fn meter(&self) -> &LevelMeter {
+        &self.meter
+    }
+
+    /// Borrow the processed output buffer.
+    #[inline]
+    #[must_use]
+    pub fn output_buffer(&self) -> &[f32] {
+        &self.output_buffer
+    }
+
+    /// Reset all DSP states on this bus.
+    pub fn reset(&mut self) {
+        for eq in &mut self.eq_chain {
+            eq.reset();
+        }
+        self.crossover.reset();
+        self.delay.reset();
+        self.meter.reset();
+        self.output_buffer.fill(0.0);
+    }
+}
+
+/// Master real-time DSP graph orchestrating input conditioning, routing matrix,
+/// and all output bus DSP chains per audio quantum.
+#[derive(Debug, Clone)]
+pub struct DspGraph {
+    sample_rate: f32,
+    block_size: usize,
+    applied_generation: u64,
+    routing_matrix: RoutingMatrix,
+    output_buses: Vec<OutputBus>,
+    scratch_left: Vec<f32>,
+    scratch_right: Vec<f32>,
+    last_frames: usize,
+}
+
+impl DspGraph {
+    /// Construct a pre-allocated DSP graph supporting up to `num_buses` simultaneous
+    /// output buses and audio blocks up to `max_block_size` frames.
+    #[must_use]
+    pub fn new(sample_rate: f32, max_block_size: usize, num_buses: usize) -> Self {
+        let output_buses = (0..num_buses)
+            .map(|_| OutputBus::new(sample_rate, max_block_size))
+            .collect();
+        Self {
+            sample_rate,
+            block_size: max_block_size,
+            applied_generation: 0,
+            routing_matrix: RoutingMatrix::new(num_buses),
+            output_buses,
+            scratch_left: vec![0.0; max_block_size],
+            scratch_right: vec![0.0; max_block_size],
+            last_frames: 0,
+        }
+    }
+
+    /// Sample rate in Hz.
+    #[inline]
+    #[must_use]
+    pub fn sample_rate(&self) -> f32 {
+        self.sample_rate
+    }
+
+    /// Maximum block size in frames.
+    #[inline]
+    #[must_use]
+    pub fn max_block_size(&self) -> usize {
+        self.block_size
+    }
+
+    /// Number of pre-allocated output bus slots.
+    #[inline]
+    #[must_use]
+    pub fn num_buses(&self) -> usize {
+        self.output_buses.len()
+    }
+
+    /// Apply a [`DspGraphConfig`] snapshot in-place. Zero heap allocations; safe
+    /// to call at the start of an audio block whenever `config.generation` advances.
+    pub fn apply_config(&mut self, config: &DspGraphConfig) {
+        if config.generation != 0 && config.generation == self.applied_generation {
+            return;
+        }
+        self.applied_generation = config.generation;
+
+        let count = config.buses.len().min(self.output_buses.len());
+        for (idx, bus_cfg) in config.buses.iter().take(count).enumerate() {
+            self.routing_matrix.set_routes_slice(idx, &bus_cfg.routes);
+            self.output_buses[idx].apply_config(bus_cfg, self.sample_rate);
+        }
+        for idx in count..self.output_buses.len() {
+            self.routing_matrix.clear_routes(idx);
+        }
+    }
+
+    /// Reset all internal filter/delay/meter states.
+    pub fn reset(&mut self) {
+        for bus in &mut self.output_buses {
+            bus.reset();
+        }
+        self.scratch_left.fill(0.0);
+        self.scratch_right.fill(0.0);
+    }
+
+    /// Process interleaved `f32` audio (`num_channels >= 1`). Zero allocations.
+    pub fn process_interleaved(&mut self, interleaved_input: &[f32], num_channels: usize) {
+        if num_channels == 0 {
+            self.last_frames = 0;
+            return;
+        }
+        let frames = (interleaved_input.len() / num_channels).min(self.block_size);
+        if frames == 0 {
+            self.last_frames = 0;
+            return;
+        }
+
+        if num_channels == 1 {
+            self.scratch_left[..frames].copy_from_slice(&interleaved_input[..frames]);
+            self.scratch_right[..frames].copy_from_slice(&interleaved_input[..frames]);
+        } else if num_channels == 2 {
+            deinterleave_stereo(
+                &interleaved_input[..frames * 2],
+                &mut self.scratch_left[..frames],
+                &mut self.scratch_right[..frames],
+            );
+        } else {
+            for f in 0..frames {
+                let base = f * num_channels;
+                self.scratch_left[f] = interleaved_input[base];
+                self.scratch_right[f] = interleaved_input[base + 1];
+            }
+        }
+
+        self.run_pipeline(frames);
+    }
+
+    /// Process planar stereo `f32` buffers directly. Zero allocations.
+    pub fn process_planar(&mut self, left: &[f32], right: &[f32]) {
+        let frames = left.len().min(right.len()).min(self.block_size);
+        if frames == 0 {
+            self.last_frames = 0;
+            return;
+        }
+        self.scratch_left[..frames].copy_from_slice(&left[..frames]);
+        self.scratch_right[..frames].copy_from_slice(&right[..frames]);
+        self.run_pipeline(frames);
+    }
+
+    fn run_pipeline(&mut self, frames: usize) {
+        self.last_frames = frames;
+        let l = &self.scratch_left[..frames];
+        let r = &self.scratch_right[..frames];
+
+        for (bus_idx, bus) in self.output_buses.iter_mut().enumerate() {
+            self.routing_matrix
+                .process_single_bus(bus_idx, l, r, &mut bus.output_buffer[..frames]);
+            bus.process_in_place(frames);
+        }
+    }
+
+    /// Retrieve the processed planar output slice for `bus_index` from the last block.
+    #[inline]
+    #[must_use]
+    pub fn get_output_buffer(&self, bus_index: usize) -> &[f32] {
+        match self.output_buses.get(bus_index) {
+            Some(bus) => &bus.output_buffer[..self.last_frames],
+            None => &[],
+        }
+    }
+
+    /// Access the lock-free [`LevelMeter`] for `bus_index`.
+    #[inline]
+    #[must_use]
+    pub fn bus_meter(&self, bus_index: usize) -> Option<&LevelMeter> {
+        self.output_buses.get(bus_index).map(OutputBus::meter)
+    }
+}
+
+/// De-interleave stereo `f32` `[L0, R0, L1, R1, ...]` into planar `left` and `right`.
+#[inline]
+pub fn deinterleave_stereo(interleaved: &[f32], left: &mut [f32], right: &mut [f32]) {
+    let frames = (interleaved.len() / 2).min(left.len()).min(right.len());
+    for i in 0..frames {
+        left[i] = interleaved[i * 2];
+        right[i] = interleaved[i * 2 + 1];
+    }
+}
+
+/// Interleave planar `left` and `right` into stereo `f32` `[L0, R0, L1, R1, ...]`.
+#[inline]
+pub fn interleave_stereo(left: &[f32], right: &[f32], interleaved: &mut [f32]) {
+    let frames = left.len().min(right.len()).min(interleaved.len() / 2);
+    for i in 0..frames {
+        interleaved[i * 2] = left[i];
+        interleaved[i * 2 + 1] = right[i];
+    }
+}
+
+/// Convert interleaved signed 16-bit PCM (`i16`) to planar stereo `f32` in `[-1.0, 1.0]`.
+#[inline]
+pub fn convert_i16_stereo_to_planar(interleaved: &[i16], left: &mut [f32], right: &mut [f32]) {
+    const SCALE: f32 = 1.0 / 32_768.0;
+    let frames = (interleaved.len() / 2).min(left.len()).min(right.len());
+    for i in 0..frames {
+        left[i] = f32::from(interleaved[i * 2]) * SCALE;
+        right[i] = f32::from(interleaved[i * 2 + 1]) * SCALE;
+    }
+}
+
+/// Convert interleaved packed little-endian 24-bit signed PCM (`[u8; 3]` per sample)
+/// to planar stereo `f32` in `[-1.0, 1.0]`.
+#[inline]
+pub fn convert_i24_le_stereo_to_planar(bytes: &[u8], left: &mut [f32], right: &mut [f32]) {
+    const SCALE: f32 = 1.0 / 8_388_608.0;
+    let frames = (bytes.len() / 6).min(left.len()).min(right.len());
+    for i in 0..frames {
+        let base = i * 6;
+        // Sign-extend 24-bit signed int by shifting into the top 24 bits of i32 then shifting down by 8.
+        let l_raw = i32::from_le_bytes([0, bytes[base], bytes[base + 1], bytes[base + 2]]) >> 8;
+        let r_raw = i32::from_le_bytes([0, bytes[base + 3], bytes[base + 4], bytes[base + 5]]) >> 8;
+        left[i] = (l_raw as f32) * SCALE;
+        right[i] = (r_raw as f32) * SCALE;
+    }
+}
+
+/// Convert interleaved signed 32-bit PCM (`i32`) to planar stereo `f32` in `[-1.0, 1.0]`.
+#[inline]
+pub fn convert_i32_stereo_to_planar(interleaved: &[i32], left: &mut [f32], right: &mut [f32]) {
+    const SCALE: f32 = 1.0 / 2_147_483_648.0;
+    let frames = (interleaved.len() / 2).min(left.len()).min(right.len());
+    for i in 0..frames {
+        left[i] = (interleaved[i * 2] as f32) * SCALE;
+        right[i] = (interleaved[i * 2 + 1] as f32) * SCALE;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::biquad::FilterType;
+    use std::f32::consts::PI;
+
+    #[test]
+    fn stereo_passthrough_identity() {
+        let mut graph = DspGraph::new(48_000.0, 256, 2);
+        let cfg = DspGraphConfig::stereo_passthrough();
+        graph.apply_config(&cfg);
+
+        let left: Vec<f32> = (0..128).map(|i| (i as f32 * 0.05).sin()).collect();
+        let right: Vec<f32> = (0..128).map(|i| (i as f32 * 0.07).cos()).collect();
+        graph.process_planar(&left, &right);
+
+        assert_eq!(graph.get_output_buffer(0), &left[..]);
+        assert_eq!(graph.get_output_buffer(1), &right[..]);
+    }
+
+    #[test]
+    fn deinterleave_interleave_round_trip() {
+        let orig = [0.1_f32, -0.2, 0.3, -0.4, 0.5, -0.6];
+        let mut l = [0.0; 3];
+        let mut r = [0.0; 3];
+        let mut out = [0.0; 6];
+        deinterleave_stereo(&orig, &mut l, &mut r);
+        interleave_stereo(&l, &r, &mut out);
+        assert_eq!(orig, out);
+    }
+
+    #[test]
+    fn eq_on_bus_0_does_not_affect_bus_1() {
+        let sr = 48_000.0;
+        let mut graph = DspGraph::new(sr, 512, 2);
+        let mut cfg = DspGraphConfig::stereo_passthrough();
+        cfg.generation = 2;
+        cfg.buses[0].eq_bands.push(EqBandParams {
+            filter_type: FilterType::PeakingEq,
+            freq_hz: 1000.0,
+            gain_db: 6.0,
+            q: 1.0,
+            enabled: true,
+        });
+        graph.apply_config(&cfg);
+
+        let sine: Vec<f32> = (0..512)
+            .map(|i| (2.0 * PI * 1000.0 * i as f32 / sr).sin())
+            .collect();
+        for _ in 0..5 {
+            graph.process_planar(&sine, &sine);
+        }
+
+        // Bus 1 remains untouched identity
+        assert_eq!(graph.get_output_buffer(1), &sine[..]);
+        // Bus 0 was boosted noticeably
+        let rms0: f32 = (graph
+            .get_output_buffer(0)
+            .iter()
+            .map(|x| x * x)
+            .sum::<f32>()
+            / 512.0)
+            .sqrt();
+        let rms1: f32 = (graph
+            .get_output_buffer(1)
+            .iter()
+            .map(|x| x * x)
+            .sum::<f32>()
+            / 512.0)
+            .sqrt();
+        assert!(
+            rms0 > rms1 * 1.5,
+            "expected bus 0 boost: rms0={rms0}, rms1={rms1}"
+        );
+    }
+
+    #[test]
+    fn pcm_format_conversions() {
+        let mut l = [0.0_f32; 2];
+        let mut r = [0.0_f32; 2];
+
+        convert_i16_stereo_to_planar(&[i16::MIN, 16_384, 0, -16_384], &mut l, &mut r);
+        assert!((l[0] + 1.0).abs() < 1e-6);
+        assert!((r[0] - 0.5).abs() < 1e-6);
+        assert!((r[1] + 0.5).abs() < 1e-6);
+
+        // 24-bit: +0.5 = 0x400000 -> LE bytes [0x00, 0x00, 0x40]
+        // 24-bit: -1.0 = 0x800000 -> LE bytes [0x00, 0x00, 0x80]
+        let i24_bytes = [0x00, 0x00, 0x40, 0x00, 0x00, 0x80];
+        convert_i24_le_stereo_to_planar(&i24_bytes, &mut l[..1], &mut r[..1]);
+        assert!((l[0] - 0.5).abs() < 1e-5);
+        assert!((r[0] + 1.0).abs() < 1e-5);
+
+        convert_i32_stereo_to_planar(&[i32::MIN, 1_073_741_824], &mut l[..1], &mut r[..1]);
+        assert!((l[0] + 1.0).abs() < 1e-6);
+        assert!((r[0] - 0.5).abs() < 1e-6);
+    }
+}

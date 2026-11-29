@@ -1,0 +1,20 @@
+[package]
+name = "backend-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Linux audio backend stub: PipeWire / ALSA trait implementations (Phase 2)"
+
+[dependencies]
+core-dsp.workspace = true
+engine-core.workspace = true
+rtrb.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+
+[lints]
+workspace = true

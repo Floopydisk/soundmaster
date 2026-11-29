@@ -1,0 +1,32 @@
+[package]
+name = "backend-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Windows audio backend: WASAPI device enumeration, capture, render, MMCSS, virtual endpoint"
+
+[target.'cfg(windows)'.dependencies]
+core-dsp.workspace = true
+engine-core.workspace = true
+rtrb.workspace = true
+arc-swap.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+crossbeam-utils.workspace = true
+
+[dependencies]
+# Non-platform deps (trait re-exports)
+core-dsp.workspace = true
+engine-core.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+
+[lints]
+workspace = true

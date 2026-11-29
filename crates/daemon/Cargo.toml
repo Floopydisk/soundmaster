@@ -1,0 +1,26 @@
+[package]
+name = "soundmaster-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Headless background audio engine daemon with IPC server"
+
+[dependencies]
+core-dsp.workspace = true
+engine-core.workspace = true
+rtrb.workspace = true
+arc-swap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+backend-windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+backend-linux.workspace = true
+
+[lints]
+workspace = true

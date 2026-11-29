@@ -1,0 +1,16 @@
+[package]
+name = "core-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pure, OS-agnostic DSP engine: biquad EQ, crossovers, delay lines, resampler, routing matrix, metering"
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+approx = "0.5"
+
+[lints]
+workspace = true

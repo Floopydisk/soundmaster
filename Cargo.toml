@@ -1,0 +1,94 @@
+[workspace]
+members = [
+    "crates/core-dsp",
+    "crates/engine-core",
+    "crates/backend-windows",
+    "crates/backend-linux",
+    "crates/daemon",
+    "crates/ui-desktop",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.75"
+
+[workspace.dependencies]
+# DSP & audio fundamentals
+core-dsp = { path = "crates/core-dsp" }
+engine-core = { path = "crates/engine-core" }
+backend-windows = { path = "crates/backend-windows" }
+backend-linux = { path = "crates/backend-linux" }
+
+# Lock-free / real-time primitives
+rtrb = "0.3"
+arc-swap = "1"
+crossbeam-utils = "0.8"
+
+# Serialization & config
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Error handling
+anyhow = "1"
+thiserror = "2"
+
+# Async (control plane only — never in audio thread)
+tokio = { version = "1", features = ["full"] }
+
+# UI
+eframe = "0.29"
+egui = "0.29"
+egui_plot = "0.29"
+tray-icon = "0.19"
+
+# Windows-specific (gated behind cfg)
+windows-core = "0.58"
+
+[workspace.dependencies.windows]
+version = "0.58"
+features = [
+    "implement",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 1
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
