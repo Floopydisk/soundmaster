@@ -13,6 +13,7 @@ eframe.workspace = true
 egui.workspace = true
 egui_plot.workspace = true
 tray-icon.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

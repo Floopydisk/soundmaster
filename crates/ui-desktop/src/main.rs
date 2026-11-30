@@ -15,7 +15,7 @@ use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use egui_plot::{HLine, Line, Plot, PlotPoints, Points};
 use engine_core::ipc::IpcClient;
 use engine_core::profile::{EngineProfile, OutputBusProfile};
-use engine_core::traits::{BusTelemetry, DeviceInfo, DeviceType, IpcCommand, IpcResponse};
+use engine_core::traits::{BusTelemetry, DeviceInfo, EngineStatus, IpcCommand, IpcResponse};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -29,6 +29,7 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 /// Primary UI tab navigation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
+    Dashboard,
     RoutingMatrix,
     ChannelStrips,
     ParametricEq,
@@ -41,6 +42,7 @@ enum WorkerEvent {
     Devices(Vec<DeviceInfo>),
     Profile(EngineProfile),
     Telemetry(Vec<BusTelemetry>),
+    EngineStatus(EngineStatus),
     Profiles(Vec<String>),
     Status(String),
 }
@@ -96,6 +98,11 @@ fn spawn_ipc_worker(
                             {
                                 let _ = evt_tx.send(WorkerEvent::Profiles(list));
                             }
+                            if let Ok(IpcResponse::Status(st)) =
+                                c.send_command(IpcCommand::GetStatus).await
+                            {
+                                let _ = evt_tx.send(WorkerEvent::EngineStatus(st));
+                            }
                             Some(c)
                         }
                         Err(err) => {
@@ -107,6 +114,7 @@ fn spawn_ipc_worker(
 
                 let mut client = try_connect(&evt_tx).await;
                 let mut last_telemetry = Instant::now();
+                let mut last_status = Instant::now();
 
                 loop {
                     // Drain all queued UI commands promptly.
@@ -129,6 +137,9 @@ fn spawn_ipc_worker(
                                         }
                                         Ok(IpcResponse::Telemetry(tel)) => {
                                             let _ = evt_tx.send(WorkerEvent::Telemetry(tel));
+                                        }
+                                        Ok(IpcResponse::Status(st)) => {
+                                            let _ = evt_tx.send(WorkerEvent::EngineStatus(st));
                                         }
                                         Ok(IpcResponse::Profiles(list)) => {
                                             let _ = evt_tx.send(WorkerEvent::Profiles(list));
@@ -167,6 +178,18 @@ fn spawn_ipc_worker(
                         }
                     }
 
+                    // Poll engine connectivity & capture status at ~2 Hz while visible.
+                    if visible && last_status.elapsed() >= Duration::from_millis(500) {
+                        last_status = Instant::now();
+                        if let Some(c) = client.as_mut() {
+                            if let Ok(IpcResponse::Status(st)) =
+                                c.send_command(IpcCommand::GetStatus).await
+                            {
+                                let _ = evt_tx.send(WorkerEvent::EngineStatus(st));
+                            }
+                        }
+                    }
+
                     let sleep_ms = if visible { 15 } else { 250 };
                     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                 }
@@ -177,43 +200,21 @@ fn spawn_ipc_worker(
     (req_tx, evt_rx)
 }
 
-/// Generate a crisp 32x32 RGBA tray icon programmatically (no external asset files needed).
+/// Load the shared application and tray icon from the embedded PNG asset.
+fn load_icon_data() -> Result<egui::IconData> {
+    let image = image::load_from_memory(include_bytes!("../../assets/icon.png"))?.into_rgba8();
+    let (width, height) = image.dimensions();
+
+    Ok(egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn build_tray_icon() -> Result<Icon> {
-    const SIZE: usize = 32;
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
-    let center = (SIZE as f32 - 1.0) * 0.5;
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = (y * SIZE + x) * 4;
-
-            if dist <= 14.5 {
-                // Dark studio slate disc
-                rgba[idx] = 24;
-                rgba[idx + 1] = 28;
-                rgba[idx + 2] = 36;
-                rgba[idx + 3] = 255;
-
-                // Cyan audio bar waveform emblem
-                let bar = (x == 9 && (11..=20).contains(&y))
-                    || (x == 13 && (7..=24).contains(&y))
-                    || (x == 17 && (5..=26).contains(&y))
-                    || (x == 21 && (9..=22).contains(&y))
-                    || (x == 25 && (13..=18).contains(&y));
-                if bar {
-                    rgba[idx] = 56;
-                    rgba[idx + 1] = 189;
-                    rgba[idx + 2] = 248;
-                    rgba[idx + 3] = 255;
-                }
-            }
-        }
-    }
-
-    Ok(Icon::from_rgba(rgba, SIZE as u32, SIZE as u32)?)
+    let icon = load_icon_data()?;
+    Ok(Icon::from_rgba(icon.rgba, icon.width, icon.height)?)
 }
 
 /// Tray icon handle and menu item IDs.
@@ -265,9 +266,11 @@ struct SoundMasterApp {
     devices: Vec<DeviceInfo>,
     profile: EngineProfile,
     telemetry: Vec<BusTelemetry>,
+    engine_status: EngineStatus,
     saved_profiles: Vec<String>,
     selected_eq_bus: usize,
     selected_eq_band: usize,
+    sidebar_collapsed: bool,
     save_name_input: String,
     ipc_tx: Sender<WorkerRequest>,
     ipc_rx: Receiver<WorkerEvent>,
@@ -278,22 +281,22 @@ struct SoundMasterApp {
 
 impl SoundMasterApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // A restrained, high-contrast studio console.  The old default egui spacing
-        // made controls fight for horizontal room on a normal desktop window.
+        // Graphite control-room theme.  Visual work stays entirely on the UI thread;
+        // IPC and metering retain their existing bounded update cadence.
         let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(13, 17, 23);
-        visuals.window_fill = Color32::from_rgb(18, 23, 31);
-        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(25, 32, 42);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(31, 39, 50);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 61, 76);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(14, 116, 144);
-        visuals.selection.bg_fill = Color32::from_rgb(12, 103, 132);
-        visuals.window_rounding = egui::Rounding::same(6.0);
+        visuals.panel_fill = Color32::from_rgb(10, 14, 19);
+        visuals.window_fill = Color32::from_rgb(18, 24, 32);
+        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(20, 28, 38);
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(28, 38, 50);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(31, 62, 76);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(13, 139, 168);
+        visuals.selection.bg_fill = Color32::from_rgb(9, 113, 141);
+        visuals.window_rounding = egui::Rounding::same(10.0);
         cc.egui_ctx.set_visuals(visuals);
         let mut style = (*cc.egui_ctx.style()).clone();
-        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-        style.spacing.button_padding = Vec2::new(9.0, 5.0);
-        style.spacing.window_margin = egui::Margin::same(12.0);
+        style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+        style.spacing.button_padding = Vec2::new(11.0, 7.0);
+        style.spacing.window_margin = egui::Margin::same(16.0);
         style
             .text_styles
             .insert(egui::TextStyle::Heading, egui::FontId::proportional(21.0));
@@ -303,46 +306,20 @@ impl SoundMasterApp {
         let (ipc_tx, ipc_rx) = spawn_ipc_worker(Arc::clone(&window_visible));
         let tray = TrayState::try_new();
 
-        // Populate helpful preview devices when running standalone without daemon.
-        let fallback_devices = vec![
-            DeviceInfo {
-                id: "preview-dac".to_string(),
-                name: "USB Audio DAC (Preview)".to_string(),
-                sample_rate: 48_000,
-                channels: 2,
-                is_default: true,
-                device_type: DeviceType::UsbDac,
-            },
-            DeviceInfo {
-                id: "preview-bt".to_string(),
-                name: "Bluetooth Speaker A2DP (Preview)".to_string(),
-                sample_rate: 48_000,
-                channels: 2,
-                is_default: false,
-                device_type: DeviceType::Bluetooth,
-            },
-            DeviceInfo {
-                id: "preview-sub".to_string(),
-                name: "Line Out — Subwoofer (Preview)".to_string(),
-                sample_rate: 48_000,
-                channels: 2,
-                is_default: false,
-                device_type: DeviceType::Speakers,
-            },
-        ];
-
         Self {
-            tab: ActiveTab::ChannelStrips,
+            tab: ActiveTab::Dashboard,
             connected: false,
             backend_name: "standalone-preview".to_string(),
             sample_rate: 48_000,
             status_line: "Connecting to soundmaster-daemon...".to_string(),
-            devices: fallback_devices,
+            devices: Vec::new(),
             profile: EngineProfile::default_profile(),
             telemetry: Vec::new(),
+            engine_status: EngineStatus::default(),
             saved_profiles: vec!["default".to_string()],
             selected_eq_bus: 0,
             selected_eq_band: 0,
+            sidebar_collapsed: false,
             save_name_input: "default".to_string(),
             ipc_tx,
             ipc_rx,
@@ -382,6 +359,9 @@ impl SoundMasterApp {
                 }
                 WorkerEvent::Telemetry(tel) => {
                     self.telemetry = tel;
+                }
+                WorkerEvent::EngineStatus(st) => {
+                    self.engine_status = st;
                 }
                 WorkerEvent::Profiles(list) => {
                     self.saved_profiles = list;
@@ -431,22 +411,30 @@ impl SoundMasterApp {
 
     fn draw_top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+            ui.add_space(3.0);
             ui.horizontal(|ui| {
+                let mark = if self.connected { "◈" } else { "◇" };
                 ui.label(
-                    RichText::new("SOUNDMASTER")
+                    RichText::new(mark)
                         .strong()
-                        .size(18.0)
-                        .color(Color32::from_rgb(56, 189, 248)),
+                        .size(23.0)
+                        .color(Color32::from_rgb(36, 202, 232)),
                 );
-                ui.label(RichText::new("CONTROL ROOM").small().weak());
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("SOUNDMASTER").strong().size(16.0));
+                    ui.label(RichText::new("AUDIO CONTROL ROOM").small().weak());
+                });
                 ui.separator();
+                let section = match self.tab {
+                    ActiveTab::Dashboard => "Dashboard",
+                    ActiveTab::RoutingMatrix => "Routing",
+                    ActiveTab::ChannelStrips => "Outputs",
+                    ActiveTab::ParametricEq => "Parametric EQ",
+                };
+                ui.label(RichText::new(section).size(15.0).color(Color32::from_rgb(185, 203, 215)));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button("Quit")
-                        .on_hover_text("Exit the control surface")
-                        .clicked()
-                    {
+                    if ui.button("×").on_hover_text("Quit SoundMaster UI").clicked() {
                         self.allow_quit = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -457,56 +445,214 @@ impl SoundMasterApp {
                     {
                         let _ = self.ipc_tx.send(WorkerRequest::Reconnect);
                     }
-                    if ui.button("Refresh devices").clicked() {
+                    if ui.button("↻").on_hover_text("Refresh audio devices").clicked() {
                         self.send_cmd(IpcCommand::GetDevices);
                     }
                     let (badge_text, badge_color) = if self.connected {
                         (
-                            format!("● {} ({} Hz)", self.backend_name, self.sample_rate),
-                            Color32::from_rgb(34, 197, 94),
+                            "● ENGINE ONLINE",
+                            Color32::from_rgb(50, 214, 154),
                         )
                     } else {
-                        (
-                            "● Offline Preview".to_string(),
-                            Color32::from_rgb(245, 158, 11),
-                        )
+                        ("● ENGINE OFFLINE", Color32::from_rgb(245, 171, 66))
                     };
                     ui.label(RichText::new(badge_text).color(badge_color).small());
+                    ui.label(RichText::new(format!("{} kHz", self.sample_rate / 1000)).small().weak());
                 });
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, ActiveTab::RoutingMatrix, "Routing");
-                ui.selectable_value(&mut self.tab, ActiveTab::ChannelStrips, "Outputs");
-                ui.selectable_value(&mut self.tab, ActiveTab::ParametricEq, "Parametric EQ");
-                ui.separator();
-                ui.label(RichText::new("PROFILE").small().weak());
-                ui.add(egui::TextEdit::singleline(&mut self.save_name_input).desired_width(130.0));
-                if ui.button("Save").clicked() && !self.save_name_input.trim().is_empty() {
-                    self.send_cmd(IpcCommand::SaveProfile {
-                        name: self.save_name_input.trim().to_string(),
-                    });
-                    self.send_cmd(IpcCommand::ListProfiles);
-                }
-                egui::ComboBox::from_id_salt("load_preset_combo")
-                    .selected_text("Load profile")
-                    .width(120.0)
-                    .show_ui(ui, |ui| {
-                        for name in self.saved_profiles.clone() {
-                            if ui.selectable_label(false, &name).clicked() {
-                                self.send_cmd(IpcCommand::LoadProfile { name });
-                            }
-                        }
-                    });
             });
         });
     }
 
+    fn draw_sidebar(&mut self, ctx: &egui::Context) {
+        let width = if self.sidebar_collapsed { 58.0 } else { 202.0 };
+        egui::SidePanel::left("app_sidebar").exact_width(width).show(ctx, |ui| {
+            ui.add_space(8.0);
+            if ui.button(if self.sidebar_collapsed { "›" } else { "‹  Collapse" }).clicked() {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+            }
+            ui.add_space(15.0);
+            let items = [
+                (ActiveTab::Dashboard, "◌", "Dashboard"),
+                (ActiveTab::RoutingMatrix, "⌘", "Routing"),
+                (ActiveTab::ChannelStrips, "▥", "Outputs"),
+                (ActiveTab::ParametricEq, "⌁", "Parametric EQ"),
+            ];
+            for (tab, icon, label) in items {
+                let text = if self.sidebar_collapsed { icon.to_owned() } else { format!("{icon}   {label}") };
+                if ui.selectable_label(self.tab == tab, text).on_hover_text(label).clicked() {
+                    self.tab = tab;
+                }
+                ui.add_space(3.0);
+            }
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                ui.separator();
+                if !self.sidebar_collapsed {
+                    ui.label(RichText::new(if self.connected { "DAEMON CONNECTED" } else { "DAEMON UNAVAILABLE" }).small().color(if self.connected { Color32::from_rgb(50, 214, 154) } else { Color32::from_rgb(245, 171, 66) }));
+                    ui.label(RichText::new(&self.backend_name).small().weak());
+                }
+            });
+        });
+    }
+
+    fn surface<R>(&self, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        egui::Frame::group(ui.style())
+            .fill(Color32::from_rgb(19, 27, 37))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(43, 61, 75)))
+            .rounding(egui::Rounding::same(12.0))
+            .inner_margin(16.0)
+            .show(ui, add).inner
+    }
+
+    fn draw_dashboard(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.heading("Control room");
+                ui.label(RichText::new(format!("Profile · {}", self.profile.name)).weak());
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("dashboard_profile")
+                    .selected_text("Load profile")
+                    .show_ui(ui, |ui| for name in self.saved_profiles.clone() {
+                        if ui.selectable_label(false, &name).clicked() { self.send_cmd(IpcCommand::LoadProfile { name }); }
+                    });
+                if ui.button("Save profile").clicked() && !self.save_name_input.trim().is_empty() {
+                    self.send_cmd(IpcCommand::SaveProfile { name: self.save_name_input.trim().to_owned() });
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.save_name_input).desired_width(130.0));
+            });
+        });
+        ui.add_space(12.0);
+        ui.columns(4, |columns| {
+            let status = if self.connected { "Online" } else { "Offline" };
+            let sample_rate = format!("{} kHz", self.sample_rate / 1000);
+            let bus_count = self.profile.buses.len().to_string();
+            let stats = [("ENGINE", status), ("SAMPLE RATE", &sample_rate), ("OUTPUT BUSES", &bus_count), ("ACTIVE PROFILE", &self.profile.name)];
+            for (col, (label, value)) in columns.iter_mut().zip(stats) {
+                self.surface(col, |ui| { ui.label(RichText::new(label).small().weak()); ui.add_space(6.0); ui.label(RichText::new(value).strong().size(19.0).color(Color32::from_rgb(208, 227, 235))); });
+            }
+        });
+        ui.add_space(14.0);
+        self.surface(ui, |ui| {
+            let st = self.engine_status.clone();
+            let pipeline_live =
+                self.connected && st.capture_frames > 0 && st.active_sinks > 0 && st.render_frames > 0 && st.last_error.is_none();
+            ui.horizontal(|ui| {
+                ui.heading("Audio interception & connectivity");
+                let (badge, color) = if pipeline_live {
+                    ("● SIGNAL PATH LIVE", Color32::from_rgb(50, 214, 154))
+                } else if self.connected {
+                    ("● CHECK ROUTING", Color32::from_rgb(245, 171, 66))
+                } else {
+                    ("● OFFLINE", Color32::from_rgb(239, 68, 68))
+                };
+                ui.label(RichText::new(badge).small().color(color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let test_label = if st.test_tone_active {
+                        "Playing L -> R Chime..."
+                    } else {
+                        "Play Test Tone (L -> R)"
+                    };
+                    if ui
+                        .add_enabled(self.connected && !st.test_tone_active, egui::Button::new(test_label))
+                        .on_hover_text("Inject a gentle -18 dBFS Left -> Right -> Both chime through the DSP graph and active outputs")
+                        .clicked()
+                    {
+                        self.send_cmd(IpcCommand::RunConnectivityTest);
+                    }
+                    if st.capture_mode == "virtual-intercept" {
+                        let intercept_btn = if st.intercepting_default {
+                            "Release Windows Default"
+                        } else {
+                            "Intercept Windows Default"
+                        };
+                        if ui
+                            .add_enabled(self.connected, egui::Button::new(intercept_btn))
+                            .on_hover_text("Automatically switch Windows Default Playback to the virtual input and restore your speakers on exit")
+                            .clicked()
+                        {
+                            self.send_cmd(IpcCommand::SetInterceptDefault {
+                                enabled: !st.intercepting_default,
+                            });
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("Capture: {}", st.capture_device_name)).strong());
+                ui.label(RichText::new(format!("({})", st.capture_mode)).small().weak());
+                ui.separator();
+                ui.label(RichText::new(format!("Captured: {} frames", st.capture_frames)).small().weak());
+                ui.separator();
+                ui.label(RichText::new(format!("Active audio: {} frames", st.non_silent_frames)).small().weak());
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "Outputs: {} active ({} rendered frames)",
+                        st.active_sinks, st.render_frames
+                    ))
+                    .small()
+                    .weak(),
+                );
+            });
+            if let Some(prev) = &st.previous_default_device_name {
+                if st.intercepting_default {
+                    ui.label(
+                        RichText::new(format!(
+                            "Windows default audio is routed into SoundMaster · '{}' will be restored automatically on stop.",
+                            prev
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(138, 198, 224)),
+                    );
+                }
+            }
+            if let Some(err) = &st.last_error {
+                ui.label(
+                    RichText::new(format!("Capture warning: {err}"))
+                        .small()
+                        .color(Color32::from_rgb(239, 68, 68)),
+                );
+            }
+        });
+        ui.add_space(14.0);
+        self.surface(ui, |ui| {
+            ui.horizontal(|ui| { ui.heading("Output monitoring"); ui.label(RichText::new("Live engine telemetry · 20 Hz").small().weak()); });
+            ui.add_space(10.0);
+            ui.columns(self.profile.buses.len().max(1), |columns| {
+                for (idx, col) in columns.iter_mut().enumerate() {
+                    if let Some(bus) = self.profile.buses.get(idx) {
+                        let tel = self.telemetry_for(idx);
+                        col.label(RichText::new(format!("BUS {:02}", idx + 1)).small().color(Color32::from_rgb(36, 202, 232)));
+                        col.label(RichText::new(&bus.label).strong());
+                        col.horizontal(|ui| { Self::draw_meter_bar(ui, tel.peak_db, tel.rms_db); ui.vertical(|ui| { ui.label(format!("{:+.1} dB", tel.peak_db)); ui.label(RichText::new(format!("RMS {:+.1} dB", tel.rms_db)).small().weak()); ui.label(RichText::new(format!("Ring {:.0}%", tel.buffer_fill_pct)).small().weak()); }); });
+                    }
+                }
+            });
+        });
+        ui.add_space(14.0);
+        self.surface(ui, |ui| {
+            ui.horizontal(|ui| { ui.heading("Signal flow"); ui.label(RichText::new("Active route count per output").small().weak()); });
+            for bus in &self.profile.buses { ui.horizontal(|ui| { ui.label("Virtual input"); ui.label(RichText::new("───────▶").color(Color32::from_rgb(36, 202, 232))); ui.strong(&bus.label); ui.label(RichText::new(format!("{} routes", bus.routes.len())).small().weak()); }); }
+        });
+        if !self.connected {
+            ui.add_space(14.0);
+            self.surface(ui, |ui| {
+                ui.heading("Audio engine unavailable");
+                ui.label("SoundMaster cannot read live device, meter, or routing state until the local daemon is running.");
+                if ui.button("Reconnect to engine").clicked() { let _ = self.ipc_tx.send(WorkerRequest::Reconnect); }
+            });
+        }
+    }
+
     fn draw_routing_matrix(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Routing matrix");
+        ui.horizontal(|ui| {
+            ui.heading("Routing workspace");
+            ui.label(RichText::new("Build the signal path from virtual sources to physical buses").weak());
+        });
         ui.label(
             RichText::new(
-                "Send each virtual source to an output bus. Enable a route, then trim its gain or invert its polarity.",
+                "Select a connection to enable it. Gain trim and polarity are available only for active paths.",
             )
             .weak(),
         );
@@ -1258,6 +1404,7 @@ impl eframe::App for SoundMasterApp {
         }
 
         self.draw_top_bar(ctx);
+        self.draw_sidebar(ctx);
 
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1275,6 +1422,7 @@ impl eframe::App for SoundMasterApp {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+            ActiveTab::Dashboard => self.draw_dashboard(ui),
             ActiveTab::RoutingMatrix => self.draw_routing_matrix(ui),
             ActiveTab::ChannelStrips => self.draw_channel_strips(ui),
             ActiveTab::ParametricEq => self.draw_parametric_eq(ui),
@@ -1301,7 +1449,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("SoundMaster — Virtual Audio Router & DSP")
             .with_inner_size([1120.0, 680.0])
-            .with_min_inner_size([840.0, 520.0]),
+            .with_min_inner_size([840.0, 520.0])
+            .with_icon(load_icon_data().expect("failed to load embedded application icon")),
         ..Default::default()
     };
 
