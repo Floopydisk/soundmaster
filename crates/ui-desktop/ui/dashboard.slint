@@ -1,0 +1,388 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { BusStripData } from "types.slint";
+import {
+    KpiCard,
+    PeakMeter,
+    PillButton,
+    RingBar,
+    StatusBadge,
+    SurfaceCard,
+    SelectBox,
+} from "widgets.slint";
+
+export component DashboardView inherits ScrollView {
+    in property <bool> connected;
+    in property <string> sample-rate-text;
+    in property <int> bus-count;
+    in property <string> profile-name;
+    in-out property <string> save-name-input;
+    in property <[string]> saved-profiles;
+    in property <int> active-profile-index: -1;
+    in property <int> signal-path;
+    in property <bool> test-tone-active;
+    in property <string> capture-device-name;
+    in property <string> capture-mode;
+    in property <bool> intercepting-default;
+    in property <string> previous-default-device;
+    in property <int> capture-frames;
+    in property <int> non-silent-frames;
+    in property <int> active-sinks;
+    in property <int> render-frames;
+    in property <string> last-error;
+    in property <[BusStripData]> bus-strips;
+
+    callback save-profile(string);
+    callback load-profile(string);
+    callback run-test-tone();
+    callback set-intercept(bool);
+    callback reconnect();
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 14px;
+        alignment: start;
+
+        // Profile header
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: space-between;
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "Control room";
+                    font-size: 21px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+                Text {
+                    text: "Profile · " + root.profile-name;
+                    font-size: 13px;
+                    color: Theme.text-dim;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                LineEdit {
+                    width: 150px;
+                    height: 30px;
+                    text <=> root.save-name-input;
+                    placeholder-text: "Profile name";
+                }
+
+                PillButton {
+                    text: "Save profile";
+                    enabled: root.save-name-input != "";
+                    clicked => { root.save-profile(root.save-name-input); }
+                }
+
+                Text {
+                    text: "Load:";
+                    font-size: 12px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
+                }
+
+                SelectBox {
+                    width: 150px;
+                    model: root.saved-profiles;
+                    current-index: root.active-profile-index;
+                    selected(idx) => {
+                        if idx >= 0 && idx < root.saved-profiles.length {
+                            root.load-profile(root.saved-profiles[idx]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4 KPI cards
+        HorizontalLayout {
+            spacing: 12px;
+
+            KpiCard {
+                horizontal-stretch: 1;
+                label: "ENGINE";
+                value: root.connected ? "Online" : "Offline";
+                accent: root.connected ? Theme.ok : Theme.warn;
+            }
+            KpiCard {
+                horizontal-stretch: 1;
+                label: "SAMPLE RATE";
+                value: root.sample-rate-text;
+                accent: Theme.text;
+            }
+            KpiCard {
+                horizontal-stretch: 1;
+                label: "OUTPUT BUSES";
+                value: root.bus-count;
+                accent: Theme.text;
+            }
+            KpiCard {
+                horizontal-stretch: 1;
+                label: "ACTIVE PROFILE";
+                value: root.profile-name;
+                accent: Theme.accent;
+            }
+        }
+
+        // Audio interception & connectivity card
+        SurfaceCard {
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    Text {
+                        text: "Audio interception & connectivity";
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+
+                    StatusBadge {
+                        text: root.signal-path == 2 ? "SIGNAL PATH LIVE" :
+                              root.signal-path == 1 ? "CHECK ROUTING" : "OFFLINE";
+                        tone: root.signal-path == 2 ? "ok" :
+                              root.signal-path == 1 ? "warn" : "error";
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    if root.capture-mode == "virtual-intercept" : PillButton {
+                        text: root.intercepting-default ? "Release Windows Default" : "Intercept Windows Default";
+                        active: root.intercepting-default;
+                        tone: "accent";
+                        enabled: root.connected;
+                        clicked => { root.set-intercept(!root.intercepting-default); }
+                    }
+
+                    PillButton {
+                        text: root.test-tone-active ? "Playing L -> R Chime..." : "Play Test Tone (L -> R)";
+                        active: root.test-tone-active;
+                        tone: "ok";
+                        enabled: root.connected && !root.test-tone-active;
+                        clicked => { root.run-test-tone(); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 14px;
+                alignment: start;
+
+                Text {
+                    text: "Capture: " + root.capture-device-name + " (" + root.capture-mode + ")";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+                Text {
+                    text: "Captured: " + root.capture-frames + " frames";
+                    font-size: 12px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "Active audio: " + root.non-silent-frames + " frames";
+                    font-size: 12px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "Outputs: " + root.active-sinks + " active (" + root.render-frames + " rendered frames)";
+                    font-size: 12px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.intercepting-default && root.previous-default-device != "" : Text {
+                text: "Windows default audio is routed into SoundMaster · '" + root.previous-default-device + "' will be restored automatically on stop.";
+                font-size: 12px;
+                color: #8AC6E0;
+                wrap: word-wrap;
+            }
+
+            if root.last-error != "" : Text {
+                text: "Capture warning: " + root.last-error;
+                font-size: 12px;
+                color: Theme.error;
+                wrap: word-wrap;
+            }
+        }
+
+        // Output monitoring card
+        SurfaceCard {
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+
+                Text {
+                    text: "Output monitoring";
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "Live engine telemetry · 20 Hz";
+                    font-size: 12px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 16px;
+
+                for bus in root.bus-strips : Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 140px;
+                    background: Theme.bg-inset;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    border-radius: Theme.radius-md;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 6px;
+
+                        Text {
+                            text: bus.bus-index < 9 ? ("BUS 0" + (bus.bus-index + 1)) : ("BUS " + (bus.bus-index + 1));
+                            font-size: 11px;
+                            font-weight: 700;
+                            color: Theme.accent;
+                        }
+                        Text {
+                            text: bus.label;
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+
+                            PeakMeter {
+                                peak-db: bus.peak-db;
+                                rms-db: bus.rms-db;
+                                peak-hold-db: bus.peak-hold-db;
+                            }
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                alignment: center;
+                                horizontal-stretch: 1;
+
+                                Text {
+                                    text: (bus.peak-db >= 0.0 ? "+" : "") + (Math.round(bus.peak-db * 10.0) / 10.0) + " dB";
+                                    font-family: Theme.font-mono;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    color: Theme.text;
+                                }
+                                Text {
+                                    text: "RMS " + (bus.rms-db >= 0.0 ? "+" : "") + (Math.round(bus.rms-db * 10.0) / 10.0) + " dB";
+                                    font-family: Theme.font-mono;
+                                    font-size: 11px;
+                                    color: Theme.text-dim;
+                                }
+                                RingBar {
+                                    fill-pct: bus.buffer-fill-pct;
+                                    underruns: bus.underruns;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Signal flow card
+        SurfaceCard {
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+
+                Text {
+                    text: "Signal flow";
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "Active route count per output";
+                    font-size: 12px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
+                }
+            }
+
+            for bus in root.bus-strips : HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+
+                Text {
+                    text: "Virtual input";
+                    font-size: 13px;
+                    color: Theme.text-dim;
+                }
+                Text {
+                    text: "───────▶";
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.accent;
+                }
+                Text {
+                    text: bus.label;
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+                Text {
+                    text: "(" + bus.route-count + " routes)";
+                    font-size: 12px;
+                    color: Theme.text-dim;
+                }
+            }
+        }
+
+        // Offline banner
+        if !root.connected : SurfaceCard {
+            Text {
+                text: "Audio engine unavailable";
+                font-size: 16px;
+                font-weight: 700;
+                color: Theme.warn;
+            }
+            Text {
+                text: "SoundMaster cannot read live device, meter, or routing state until the local daemon is running.";
+                font-size: 13px;
+                color: Theme.text-dim;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                PillButton {
+                    text: "Reconnect to engine";
+                    tone: "accent";
+                    clicked => { root.reconnect(); }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,53 @@
+// Shared data models exchanged between Rust and Slint views
+
+export struct DeviceEntry {
+    id: string,
+    name: string,
+    channels: int,
+    is-default: bool,
+}
+
+export struct BusStripData {
+    bus-index: int,
+    label: string,
+    device-id: string,
+    device-index: int,
+    device-channel: int,
+    max-channels: int,
+    gain-db: float,
+    mute: bool,
+    solo: bool,
+    phase-invert: bool,
+    delay-ms: float,
+    delay-samples: int,
+    crossover-mode: int,
+    crossover-order: int,
+    crossover-freq-hz: float,
+    peak-db: float,
+    rms-db: float,
+    peak-hold-db: float,
+    drift-ppm: float,
+    buffer-fill-pct: float,
+    underruns: int,
+    route-count: int,
+}
+
+export struct RouteCellData {
+    source-index: int,
+    bus-index: int,
+    active: bool,
+    gain-db: float,
+    phase-invert: bool,
+}
+
+export struct EqBandData {
+    index: int,
+    enabled: bool,
+    filter-type: int,
+    freq-hz: float,
+    gain-db: float,
+    q: float,
+    selected: bool,
+    x: float,
+    y: float,
+}

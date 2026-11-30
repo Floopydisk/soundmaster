@@ -1,0 +1,364 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { BusStripData, DeviceEntry } from "types.slint";
+import {
+    AudioFader,
+    HorizontalSlider,
+    PeakMeter,
+    PillButton,
+    RingBar,
+    SectionLabel,
+    SelectBox,
+    SurfaceCard,
+} from "widgets.slint";
+
+component BusStripCard inherits SurfaceCard {
+    in property <BusStripData> bus;
+    in property <[DeviceEntry]> devices;
+    in property <[string]> device-names;
+
+    callback device-changed(int, string, int);
+    callback gain-changed(float);
+    callback mute-toggled();
+    callback solo-toggled();
+    callback phase-toggled();
+    callback delay-changed(float);
+    callback crossover-changed(int, int, float);
+
+    pure function channels-for(n: int) -> [string] {
+        if n <= 2 { return ["Ch 1", "Ch 2"]; }
+        if n == 3 { return ["Ch 1", "Ch 2", "Ch 3"]; }
+        if n == 4 { return ["Ch 1", "Ch 2", "Ch 3", "Ch 4"]; }
+        if n == 5 { return ["Ch 1", "Ch 2", "Ch 3", "Ch 4", "Ch 5"]; }
+        if n == 6 { return ["Ch 1", "Ch 2", "Ch 3", "Ch 4", "Ch 5", "Ch 6"]; }
+        if n == 7 { return ["Ch 1", "Ch 2", "Ch 3", "Ch 4", "Ch 5", "Ch 6", "Ch 7"]; }
+        return ["Ch 1", "Ch 2", "Ch 3", "Ch 4", "Ch 5", "Ch 6", "Ch 7", "Ch 8"];
+    }
+
+    width: 344px;
+    card-padding: 12px;
+    card-spacing: 8px;
+
+    // Header: BUS XX + label
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+
+        Text {
+            text: root.bus.bus-index < 9 ? ("BUS 0" + (root.bus.bus-index + 1)) : ("BUS " + (root.bus.bus-index + 1));
+            font-size: 11px;
+            font-weight: 700;
+            color: Theme.accent;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.bus.label;
+            font-size: 14px;
+            font-weight: 700;
+            color: Theme.text;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+
+    // Device + Channel selectors
+    HorizontalLayout {
+        spacing: 6px;
+
+        SelectBox {
+            horizontal-stretch: 1;
+            model: root.device-names;
+            current-index: root.bus.device-index;
+            selected(idx) => {
+                if idx <= 0 {
+                    root.device-changed(root.bus.bus-index, "", 0);
+                } else if (idx - 1) < root.devices.length {
+                    root.device-changed(
+                        root.bus.bus-index,
+                        root.devices[idx - 1].id,
+                        Math.min(root.bus.device-channel, Math.max(1, Math.min(8, root.devices[idx - 1].channels)) - 1)
+                    );
+                }
+            }
+        }
+
+        SelectBox {
+            width: 74px;
+            model: root.channels-for(root.bus.max-channels);
+            current-index: root.bus.device-channel;
+            selected(ch) => {
+                root.device-changed(root.bus.bus-index, root.bus.device-id, ch);
+            }
+        }
+    }
+
+    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+    // Meter + vertical fader + readouts + Mute/Solo/Phase
+    HorizontalLayout {
+        spacing: 10px;
+
+        PeakMeter {
+            peak-db: root.bus.peak-db;
+            rms-db: root.bus.rms-db;
+            peak-hold-db: root.bus.peak-hold-db;
+        }
+
+        AudioFader {
+            value: root.bus.gain-db;
+            minimum: -60.0;
+            maximum: 12.0;
+            default-value: 0.0;
+            changed(v) => { root.gain-changed(v); }
+            reset => { root.gain-changed(0.0); }
+        }
+
+        VerticalLayout {
+            spacing: 4px;
+            alignment: start;
+            horizontal-stretch: 1;
+
+            Text {
+                text: (root.bus.gain-db >= 0.0 ? "+" : "") + (Math.round(root.bus.gain-db * 10.0) / 10.0) + " dB";
+                font-family: Theme.font-mono;
+                font-size: 18px;
+                font-weight: 700;
+                color: Theme.text;
+            }
+            Text {
+                text: "PEAK  " + (Math.round(root.bus.peak-db * 10.0) / 10.0);
+                font-family: Theme.font-mono;
+                font-size: 11px;
+                color: Theme.text;
+            }
+            Text {
+                text: "RMS   " + (Math.round(root.bus.rms-db * 10.0) / 10.0);
+                font-family: Theme.font-mono;
+                font-size: 11px;
+                color: Theme.text-dim;
+            }
+
+            Rectangle { height: 6px; }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+
+                PillButton {
+                    text: "MUTE";
+                    active: root.bus.mute;
+                    tone: "error";
+                    clicked => { root.mute-toggled(); }
+                }
+                PillButton {
+                    text: "SOLO";
+                    active: root.bus.solo;
+                    tone: "warn";
+                    clicked => { root.solo-toggled(); }
+                }
+                PillButton {
+                    text: "Ø";
+                    active: root.bus.phase-invert;
+                    tone: "accent";
+                    clicked => { root.phase-toggled(); }
+                }
+            }
+        }
+    }
+
+    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+    // Crossover controls
+    SectionLabel { label-text: "CROSSOVER"; }
+
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+
+        PillButton {
+            text: "Off";
+            active: root.bus.crossover-mode == 0;
+            clicked => { root.crossover-changed(0, root.bus.crossover-order, root.bus.crossover-freq-hz); }
+        }
+        PillButton {
+            text: "HPF";
+            active: root.bus.crossover-mode == 1;
+            clicked => { root.crossover-changed(1, root.bus.crossover-order, root.bus.crossover-freq-hz); }
+        }
+        PillButton {
+            text: "LPF";
+            active: root.bus.crossover-mode == 2;
+            clicked => { root.crossover-changed(2, root.bus.crossover-order, root.bus.crossover-freq-hz); }
+        }
+
+        Rectangle { width: 6px; }
+
+        PillButton {
+            text: "LR2";
+            active: root.bus.crossover-order == 0;
+            clicked => { root.crossover-changed(root.bus.crossover-mode, 0, root.bus.crossover-freq-hz); }
+        }
+        PillButton {
+            text: "LR4";
+            active: root.bus.crossover-order == 1;
+            clicked => { root.crossover-changed(root.bus.crossover-mode, 1, root.bus.crossover-freq-hz); }
+        }
+        PillButton {
+            text: "LR8";
+            active: root.bus.crossover-order == 2;
+            clicked => { root.crossover-changed(root.bus.crossover-mode, 2, root.bus.crossover-freq-hz); }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+
+        HorizontalSlider {
+            horizontal-stretch: 1;
+            value: root.bus.crossover-freq-hz;
+            minimum: 40.0;
+            maximum: 200.0;
+            default-value: 80.0;
+            log-scale: true;
+            enabled: root.bus.crossover-mode != 0;
+            changed(f) => { root.crossover-changed(root.bus.crossover-mode, root.bus.crossover-order, f); }
+            reset => { root.crossover-changed(root.bus.crossover-mode, root.bus.crossover-order, 80.0); }
+        }
+
+        Text {
+            width: 56px;
+            text: Math.round(root.bus.crossover-freq-hz) + " Hz";
+            font-family: Theme.font-mono;
+            font-size: 12px;
+            color: root.bus.crossover-mode != 0 ? Theme.text : Theme.text-muted;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+        }
+    }
+
+    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+    // Alignment & Clock
+    SectionLabel { label-text: "ALIGNMENT & CLOCK"; }
+
+    HorizontalLayout {
+        spacing: 8px;
+
+        HorizontalSlider {
+            horizontal-stretch: 1;
+            value: root.bus.delay-ms;
+            minimum: 0.0;
+            maximum: 2000.0;
+            default-value: 0.0;
+            changed(d) => { root.delay-changed(d); }
+            reset => { root.delay-changed(0.0); }
+        }
+
+        Text {
+            width: 64px;
+            text: (Math.round(root.bus.delay-ms * 10.0) / 10.0) + " ms";
+            font-family: Theme.font-mono;
+            font-size: 12px;
+            color: Theme.text;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: space-between;
+
+        Text {
+            text: root.bus.delay-samples + " samples";
+            font-family: Theme.font-mono;
+            font-size: 11px;
+            color: Theme.text-dim;
+        }
+        Text {
+            text: (root.bus.drift-ppm >= 0.0 ? "+" : "") + (Math.round(root.bus.drift-ppm * 10.0) / 10.0) + " ppm";
+            font-family: Theme.font-mono;
+            font-size: 11px;
+            color: Theme.text-dim;
+        }
+    }
+
+    RingBar {
+        fill-pct: root.bus.buffer-fill-pct;
+        underruns: root.bus.underruns;
+    }
+}
+
+export component OutputsView inherits VerticalLayout {
+    in property <[BusStripData]> bus-strips;
+    in property <int> bus-count;
+    in property <[DeviceEntry]> devices;
+    in property <[string]> device-names;
+
+    callback set-bus-device(int, string, int);
+    callback set-gain(int, float);
+    callback set-mute(int, bool);
+    callback set-solo(int, bool);
+    callback set-phase(int, bool);
+    callback set-delay(int, float);
+    callback set-crossover(int, int, int, float);
+
+    padding: 18px;
+    spacing: 12px;
+
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: start;
+
+        Text {
+            text: "Output buses";
+            font-size: 21px;
+            font-weight: 700;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+        Text {
+            text: "Live gain, crossover, alignment and clock health";
+            font-size: 13px;
+            color: Theme.text-dim;
+            vertical-alignment: center;
+        }
+    }
+
+    sv := ScrollView {
+        vertical-stretch: 1;
+        horizontal-scrollbar-policy: always-off;
+
+        property <int> columns: Math.max(1, Math.floor((self.width - 24px) / 360px));
+        property <int> row-count: Math.ceil((root.bus-count * 1.0) / self.columns);
+
+        VerticalLayout {
+            spacing: 12px;
+            alignment: start;
+
+            for row in sv.row-count : HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+
+                for col in sv.columns : Rectangle {
+                    property <int> idx: row * sv.columns + col;
+                    width: idx < root.bus-count ? 344px : 0px;
+                    visible: idx < root.bus-count;
+
+                    if idx < root.bus-count : BusStripCard {
+                        bus: root.bus-strips[idx];
+                        devices: root.devices;
+                        device-names: root.device-names;
+                        device-changed(b, dev, ch) => { root.set-bus-device(b, dev, ch); }
+                        gain-changed(g) => { root.set-gain(idx, g); }
+                        mute-toggled => { root.set-mute(idx, !root.bus-strips[idx].mute); }
+                        solo-toggled => { root.set-solo(idx, !root.bus-strips[idx].solo); }
+                        phase-toggled => { root.set-phase(idx, !root.bus-strips[idx].phase-invert); }
+                        delay-changed(d) => { root.set-delay(idx, d); }
+                        crossover-changed(m, o, f) => { root.set-crossover(idx, m, o, f); }
+                    }
+                }
+            }
+        }
+    }
+}

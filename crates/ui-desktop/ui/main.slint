@@ -1,0 +1,377 @@
+import { Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { BusStripData, DeviceEntry, EqBandData, RouteCellData } from "types.slint";
+import { IconButton, NavItem, PillButton, StatusBadge } from "widgets.slint";
+import { DashboardView } from "dashboard.slint";
+import { RoutingView } from "routing.slint";
+import { OutputsView } from "outputs.slint";
+import { EqView } from "eq.slint";
+
+export { DeviceEntry, BusStripData, RouteCellData, EqBandData }
+
+export component MainWindow inherits Window {
+    title: "SoundMaster — Virtual Audio Router & DSP";
+    icon: @image-url("../../assets/icon.png");
+    preferred-width: 1120px;
+    preferred-height: 680px;
+    min-width: 840px;
+    min-height: 520px;
+    default-font-family: "Segoe UI";
+    background: Theme.bg-base;
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
+
+    // Chrome & connection state
+    in property <bool> connected: false;
+    in property <string> backend-name: "standalone-preview";
+    in property <string> sample-rate-text: "48 kHz";
+    in property <string> status-line: "Connecting to soundmaster-daemon...";
+    in property <string> section-title: "Dashboard";
+    in-out property <int> active-view: 0;
+    in-out property <bool> sidebar-collapsed: false;
+
+    // Dashboard / profile / engine status
+    in-out property <string> save-name-input: "default";
+    in property <string> profile-name: "default";
+    in property <[string]> saved-profiles: ["default"];
+    in property <int> active-profile-index: 0;
+    in property <int> signal-path: 0;
+    in property <bool> test-tone-active: false;
+    in property <string> capture-device-name: "";
+    in property <string> capture-mode: "";
+    in property <bool> intercepting-default: false;
+    in property <string> previous-default-device: "";
+    in property <int> capture-frames: 0;
+    in property <int> non-silent-frames: 0;
+    in property <int> active-sinks: 0;
+    in property <int> render-frames: 0;
+    in property <string> last-error: "";
+
+    // Devices, buses, routing, EQ
+    in property <[DeviceEntry]> devices;
+    in property <[string]> device-names: ["Unassigned"];
+    in property <[BusStripData]> bus-strips;
+    in property <int> bus-count: 0;
+    in property <[string]> bus-labels;
+    in property <[RouteCellData]> route-cells;
+    in property <[EqBandData]> eq-bands;
+    in property <string> eq-curve: "";
+    in property <int> selected-eq-bus: 0;
+    in property <int> selected-eq-band: 0;
+
+    // Callbacks
+    callback refresh-devices();
+    callback reconnect();
+    callback quit-app();
+    callback navigate(int);
+    callback toggle-sidebar();
+    callback save-profile(string);
+    callback load-profile(string);
+    callback run-test-tone();
+    callback set-intercept(bool);
+    callback add-bus();
+    callback set-route(int, int, bool);
+    callback set-route-gain(int, int, float);
+    callback set-route-phase(int, int, bool);
+    callback set-bus-device(int, string, int);
+    callback set-gain(int, float);
+    callback set-mute(int, bool);
+    callback set-solo(int, bool);
+    callback set-phase(int, bool);
+    callback set-delay(int, float);
+    callback set-crossover(int, int, int, float);
+    callback select-eq-bus(int);
+    callback select-eq-band(int);
+    callback set-eq-band(int, int, bool, int, float, float, float);
+    callback flatten-eq(int);
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // Top Bar
+        Rectangle {
+            height: 54px;
+            background: #0E141C;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    Text {
+                        text: root.connected ? "◈" : "◇";
+                        font-size: 23px;
+                        font-weight: 700;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 1px;
+                        Text {
+                            text: "SOUNDMASTER";
+                            font-size: 15px;
+                            font-weight: 700;
+                            letter-spacing: 0.7px;
+                            color: Theme.text;
+                        }
+                        Text {
+                            text: "AUDIO CONTROL ROOM";
+                            font-size: 10px;
+                            font-weight: 600;
+                            letter-spacing: 0.9px;
+                            color: Theme.text-muted;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 1px;
+                        height: 26px;
+                        background: Theme.border;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    Text {
+                        text: root.section-title;
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: #B9CBD7;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+
+                    Text {
+                        text: root.sample-rate-text;
+                        font-family: Theme.font-mono;
+                        font-size: 12px;
+                        color: Theme.text-dim;
+                        vertical-alignment: center;
+                    }
+
+                    StatusBadge {
+                        text: root.connected ? "ENGINE ONLINE" : "ENGINE OFFLINE";
+                        tone: root.connected ? "ok" : "warn";
+                    }
+
+                    IconButton {
+                        glyph: "↻";
+                        tooltip: "Refresh audio devices";
+                        clicked => { root.refresh-devices(); }
+                    }
+
+                    PillButton {
+                        text: "Reconnect";
+                        height: 28px;
+                        clicked => { root.reconnect(); }
+                    }
+
+                    IconButton {
+                        glyph: "×";
+                        tooltip: "Quit SoundMaster UI";
+                        clicked => { root.quit-app(); }
+                    }
+                }
+            }
+        }
+
+        // Body: Sidebar + Content Area
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 0px;
+
+            // Left Sidebar
+            Rectangle {
+                width: root.sidebar-collapsed ? 58px : 202px;
+                background: #0D131A;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+
+                    PillButton {
+                        text: root.sidebar-collapsed ? "›" : "‹  Collapse";
+                        clicked => { root.toggle-sidebar(); }
+                    }
+
+                    Rectangle { height: 8px; }
+
+                    NavItem {
+                        glyph: "◌";
+                        label: "Dashboard";
+                        active: root.active-view == 0;
+                        collapsed: root.sidebar-collapsed;
+                        clicked => { root.navigate(0); }
+                    }
+                    NavItem {
+                        glyph: "⌘";
+                        label: "Routing";
+                        active: root.active-view == 1;
+                        collapsed: root.sidebar-collapsed;
+                        clicked => { root.navigate(1); }
+                    }
+                    NavItem {
+                        glyph: "▥";
+                        label: "Outputs";
+                        active: root.active-view == 2;
+                        collapsed: root.sidebar-collapsed;
+                        clicked => { root.navigate(2); }
+                    }
+                    NavItem {
+                        glyph: "⌁";
+                        label: "Parametric EQ";
+                        active: root.active-view == 3;
+                        collapsed: root.sidebar-collapsed;
+                        clicked => { root.navigate(3); }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    if !root.sidebar-collapsed : VerticalLayout {
+                        spacing: 4px;
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        Rectangle { height: 4px; }
+                        Text {
+                            text: root.connected ? "DAEMON CONNECTED" : "DAEMON UNAVAILABLE";
+                            font-size: 11px;
+                            font-weight: 700;
+                            color: root.connected ? Theme.ok : Theme.warn;
+                        }
+                        Text {
+                            text: root.backend-name;
+                            font-family: Theme.font-mono;
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+
+            // Content Viewport
+            Rectangle {
+                horizontal-stretch: 1;
+                vertical-stretch: 1;
+                background: Theme.bg-base;
+
+                if root.active-view == 0 : DashboardView {
+                    width: parent.width;
+                    height: parent.height;
+                    connected: root.connected;
+                    sample-rate-text: root.sample-rate-text;
+                    bus-count: root.bus-count;
+                    profile-name: root.profile-name;
+                    save-name-input <=> root.save-name-input;
+                    saved-profiles: root.saved-profiles;
+                    active-profile-index: root.active-profile-index;
+                    signal-path: root.signal-path;
+                    test-tone-active: root.test-tone-active;
+                    capture-device-name: root.capture-device-name;
+                    capture-mode: root.capture-mode;
+                    intercepting-default: root.intercepting-default;
+                    previous-default-device: root.previous-default-device;
+                    capture-frames: root.capture-frames;
+                    non-silent-frames: root.non-silent-frames;
+                    active-sinks: root.active-sinks;
+                    render-frames: root.render-frames;
+                    last-error: root.last-error;
+                    bus-strips: root.bus-strips;
+                    save-profile(n) => { root.save-profile(n); }
+                    load-profile(n) => { root.load-profile(n); }
+                    run-test-tone => { root.run-test-tone(); }
+                    set-intercept(e) => { root.set-intercept(e); }
+                    reconnect => { root.reconnect(); }
+                }
+
+                if root.active-view == 1 : RoutingView {
+                    width: parent.width;
+                    height: parent.height;
+                    bus-count: root.bus-count;
+                    bus-labels: root.bus-labels;
+                    route-cells: root.route-cells;
+                    add-bus => { root.add-bus(); }
+                    set-route(b, s, a) => { root.set-route(b, s, a); }
+                    set-route-gain(b, s, g) => { root.set-route-gain(b, s, g); }
+                    set-route-phase(b, s, p) => { root.set-route-phase(b, s, p); }
+                }
+
+                if root.active-view == 2 : OutputsView {
+                    width: parent.width;
+                    height: parent.height;
+                    bus-strips: root.bus-strips;
+                    bus-count: root.bus-count;
+                    devices: root.devices;
+                    device-names: root.device-names;
+                    set-bus-device(b, d, c) => { root.set-bus-device(b, d, c); }
+                    set-gain(b, g) => { root.set-gain(b, g); }
+                    set-mute(b, m) => { root.set-mute(b, m); }
+                    set-solo(b, s) => { root.set-solo(b, s); }
+                    set-phase(b, p) => { root.set-phase(b, p); }
+                    set-delay(b, d) => { root.set-delay(b, d); }
+                    set-crossover(b, m, o, f) => { root.set-crossover(b, m, o, f); }
+                }
+
+                if root.active-view == 3 : EqView {
+                    width: parent.width;
+                    height: parent.height;
+                    bus-count: root.bus-count;
+                    bus-labels: root.bus-labels;
+                    selected-eq-bus: root.selected-eq-bus;
+                    selected-eq-band: root.selected-eq-band;
+                    eq-bands: root.eq-bands;
+                    eq-curve: root.eq-curve;
+                    select-eq-bus(b) => { root.select-eq-bus(b); }
+                    select-eq-band(idx) => { root.select-eq-band(idx); }
+                    set-eq-band(b, idx, en, ft, f, g, q) => { root.set-eq-band(b, idx, en, ft, f, g, q); }
+                    flatten-eq(b) => { root.flatten-eq(b); }
+                }
+            }
+        }
+
+        // Bottom Status Bar
+        Rectangle {
+            height: 28px;
+            background: #0C1117;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                alignment: space-between;
+
+                Text {
+                    text: root.status-line;
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: "Closing window minimizes to tray · Audio daemon runs independently";
+                    font-size: 11px;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

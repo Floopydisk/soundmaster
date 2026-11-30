@@ -1,0 +1,171 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { RouteCellData } from "types.slint";
+import { HorizontalSlider, PillButton, SurfaceCard } from "widgets.slint";
+
+export component RoutingView inherits VerticalLayout {
+    in property <int> bus-count;
+    in property <[string]> bus-labels;
+    in property <[RouteCellData]> route-cells;
+
+    callback add-bus();
+    callback set-route(int, int, bool);
+    callback set-route-gain(int, int, float);
+    callback set-route-phase(int, int, bool);
+
+    property <[string]> source-names: [
+        "Virtual Left (L)",
+        "Virtual Right (R)",
+        "Mono Sum (L+R)/2",
+        "Difference (L-R)",
+        "Subwoofer Sum",
+    ];
+
+    padding: 18px;
+    spacing: 12px;
+
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: start;
+
+        Text {
+            text: "Routing workspace";
+            font-size: 21px;
+            font-weight: 700;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+        Text {
+            text: "Build the signal path from virtual sources to physical buses";
+            font-size: 13px;
+            color: Theme.text-dim;
+            vertical-alignment: center;
+        }
+    }
+
+    Text {
+        text: "Select a connection to enable it. Gain trim and polarity are available only for active paths.";
+        font-size: 12px;
+        color: Theme.text-dim;
+    }
+
+    SurfaceCard {
+        vertical-stretch: 1;
+        card-padding: 12px;
+
+        ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                // Header row
+                HorizontalLayout {
+                    spacing: 14px;
+                    padding-bottom: 6px;
+
+                    Text {
+                        width: 156px;
+                        text: "Input Source";
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: Theme.text;
+                    }
+
+                    for lbl[bus-idx] in root.bus-labels : Text {
+                        width: 196px;
+                        text: "Bus " + bus-idx + ": " + lbl;
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: Theme.accent;
+                        overflow: elide;
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border;
+                }
+
+                // 5 source rows
+                for src-name[src-idx] in root.source-names : Rectangle {
+                    background: Math.mod(src-idx, 2) == 1 ? Theme.bg-inset.with-alpha(0.55) : transparent;
+                    border-radius: Theme.radius-sm;
+
+                    HorizontalLayout {
+                        padding-top: 6px;
+                        padding-bottom: 6px;
+                        spacing: 14px;
+
+                        Text {
+                            width: 156px;
+                            text: src-name;
+                            font-size: 13px;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+
+                        for lbl[bus-idx] in root.bus-labels : Rectangle {
+                            property <RouteCellData> cell: root.route-cells[src-idx * 16 + bus-idx];
+                            width: 196px;
+                            height: 34px;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+
+                                PillButton {
+                                    text: cell.active ? "ON" : "OFF";
+                                    active: cell.active;
+                                    tone: "accent";
+                                    clicked => {
+                                        root.set-route(bus-idx, src-idx, !cell.active);
+                                    }
+                                }
+
+                                if cell.active : HorizontalSlider {
+                                    width: 78px;
+                                    value: cell.gain-db;
+                                    minimum: -60.0;
+                                    maximum: 12.0;
+                                    default-value: 0.0;
+                                    changed(v) => { root.set-route-gain(bus-idx, src-idx, v); }
+                                    reset => { root.set-route-gain(bus-idx, src-idx, 0.0); }
+                                }
+
+                                if cell.active : Text {
+                                    width: 44px;
+                                    text: (Math.round(cell.gain-db * 10.0) / 10.0) + " dB";
+                                    font-family: Theme.font-mono;
+                                    font-size: 11px;
+                                    color: Theme.text-dim;
+                                    vertical-alignment: center;
+                                }
+
+                                if cell.active : PillButton {
+                                    text: "Ø";
+                                    active: cell.phase-invert;
+                                    tone: "warn";
+                                    clicked => {
+                                        root.set-route-phase(bus-idx, src-idx, !cell.phase-invert);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        alignment: start;
+        PillButton {
+            text: "+ Add Output Bus";
+            enabled: root.bus-count < 16;
+            tone: "accent";
+            clicked => { root.add-bus(); }
+        }
+    }
+}

@@ -1,0 +1,510 @@
+import { ComboBox } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export component SectionLabel inherits Text {
+    in property <string> label-text <=> root.text;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    color: Theme.text-dim;
+}
+
+export component SurfaceCard inherits Rectangle {
+    in property <length> card-padding: 16px;
+    in property <length> card-spacing: 10px;
+    background: Theme.bg-card;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: Theme.radius-lg;
+
+    VerticalLayout {
+        padding: root.card-padding;
+        spacing: root.card-spacing;
+        @children
+    }
+}
+
+export component KpiCard inherits SurfaceCard {
+    in property <string> label;
+    in property <string> value;
+    in property <color> accent: Theme.text;
+    card-padding: 14px;
+    card-spacing: 6px;
+
+    Text {
+        text: root.label;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.8px;
+        color: Theme.text-muted;
+    }
+
+    Text {
+        text: root.value;
+        font-size: 20px;
+        font-weight: 700;
+        color: root.accent;
+        overflow: elide;
+    }
+}
+
+export component StatusBadge inherits Rectangle {
+    in property <string> text;
+    in property <string> tone: "accent";
+    property <color> fg: Theme.tone-color(root.tone);
+    property <color> bg: Theme.tone-soft(root.tone);
+
+    height: 24px;
+    border-radius: 12px;
+    background: root.bg;
+    border-width: 1px;
+    border-color: root.fg.with-alpha(0.45);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: center;
+
+        Rectangle {
+            width: 7px;
+            height: 7px;
+            border-radius: 4px;
+            background: root.fg;
+            y: (parent.height - self.height) / 2;
+        }
+
+        Text {
+            text: root.text;
+            font-size: 11px;
+            font-weight: 700;
+            color: root.fg;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component PillButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <string> tone: "accent";
+    callback clicked();
+
+    property <color> tone-fg: Theme.tone-color(root.tone);
+    property <color> tone-bg: Theme.tone-soft(root.tone);
+
+    min-height: 28px;
+    min-width: 34px;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: !root.enabled ? Theme.border-subtle :
+        root.active ? root.tone-fg :
+        ta.has-hover ? root.tone-fg.with-alpha(0.6) : Theme.border;
+    background: !root.enabled ? Theme.bg-inset :
+        root.active ? root.tone-bg :
+        ta.pressed ? Theme.bg-hover :
+        ta.has-hover ? Theme.bg-hover : Theme.bg-control;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        padding-top: 5px;
+        padding-bottom: 5px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            font-size: 12px;
+            font-weight: root.active ? 700 : 600;
+            color: !root.enabled ? Theme.text-muted :
+                root.active ? root.tone-fg : Theme.text;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <string> glyph;
+    in property <string> tooltip;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 30px;
+    height: 30px;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: !root.enabled ? Theme.border-subtle :
+        ta.has-hover ? Theme.accent.with-alpha(0.6) : Theme.border;
+    background: !root.enabled ? Theme.bg-inset :
+        ta.pressed ? Theme.bg-hover :
+        ta.has-hover ? Theme.bg-hover : Theme.bg-control;
+    opacity: root.enabled ? 1.0 : 0.45;
+    accessible-role: button;
+    accessible-label: root.tooltip;
+
+    Text {
+        text: root.glyph;
+        font-size: 15px;
+        font-weight: 700;
+        color: root.enabled ? Theme.text : Theme.text-muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> glyph;
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> collapsed: false;
+    callback clicked();
+
+    height: 38px;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: root.active ? Theme.accent.with-alpha(0.55) : transparent;
+    background: root.active ? Theme.accent-soft :
+        ta.has-hover ? Theme.bg-hover : transparent;
+
+    HorizontalLayout {
+        padding-left: root.collapsed ? 0px : 12px;
+        padding-right: root.collapsed ? 0px : 12px;
+        spacing: 10px;
+        alignment: root.collapsed ? center : start;
+
+        Text {
+            text: root.glyph;
+            font-size: 16px;
+            color: root.active ? Theme.accent : Theme.text-dim;
+            vertical-alignment: center;
+        }
+
+        if !root.collapsed : Text {
+            text: root.label;
+            font-size: 13px;
+            font-weight: root.active ? 700 : 500;
+            color: root.active ? Theme.text : Theme.text-dim;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SelectBox inherits Rectangle {
+    in property <[string]> model;
+    in property <int> current-index: -1;
+    in property <bool> enabled: true;
+    callback selected(int);
+
+    height: 30px;
+
+    cb := ComboBox {
+        width: parent.width;
+        height: parent.height;
+        model: root.model;
+        current-index: root.current-index;
+        enabled: root.enabled;
+        selected(val) => {
+            root.selected(self.current-index);
+        }
+    }
+}
+
+export component AudioFader inherits Rectangle {
+    in property <float> value: 0.0;
+    in property <float> minimum: -60.0;
+    in property <float> maximum: 12.0;
+    in property <float> default-value: 0.0;
+    in property <length> handle-height: 20px;
+    callback changed(float);
+    callback reset();
+
+    width: 34px;
+    height: 124px;
+    background: transparent;
+
+    property <float> norm: Math.clamp((root.value - root.minimum) / Math.max(0.0001, root.maximum - root.minimum), 0.0, 1.0);
+    property <length> travel: Math.max(1px, root.height - root.handle-height);
+    property <length> thumb-y: (1.0 - root.norm) * root.travel;
+    property <length> drag-offset: 0px;
+
+    public pure function value-at(y-pos: length) -> float {
+        return root.minimum + (1.0 - Math.clamp((y-pos - root.handle-height / 2) / root.travel, 0.0, 1.0)) * (root.maximum - root.minimum);
+    }
+
+    // Recessed track
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: root.handle-height / 2;
+        width: 6px;
+        height: parent.height - root.handle-height;
+        border-radius: 3px;
+        background: Theme.bg-inset;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+
+        // Cyan glow fill from bottom up to thumb center
+        Rectangle {
+            x: 1px;
+            y: Math.max(1px, (1.0 - root.norm) * (parent.height - 2px));
+            width: parent.width - 2px;
+            height: Math.max(0px, parent.height - 1px - self.y);
+            border-radius: 2px;
+            background: Theme.accent;
+        }
+    }
+
+    // Unity 0 dB tick mark
+    if root.minimum < 0.0 && root.maximum > 0.0 : Rectangle {
+        property <float> unity-norm: (0.0 - root.minimum) / (root.maximum - root.minimum);
+        x: 2px;
+        y: root.handle-height / 2 + (1.0 - unity-norm) * root.travel;
+        width: 6px;
+        height: 1px;
+        background: Theme.text-muted;
+    }
+
+    // Machined fader cap
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: root.thumb-y;
+        width: 24px;
+        height: root.handle-height;
+        border-radius: Theme.radius-sm;
+        background: ta.pressed || ta.has-hover ? #2C3D4E : #202D3B;
+        border-width: 1px;
+        border-color: ta.pressed ? Theme.accent : ta.has-hover ? Theme.accent.with-alpha(0.75) : Theme.border;
+
+        // Center notch line
+        Rectangle {
+            x: 4px;
+            y: (parent.height - self.height) / 2;
+            width: parent.width - 8px;
+            height: 2px;
+            border-radius: 1px;
+            background: Theme.accent;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: ns-resize;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                if ta.mouse-y >= root.thumb-y && ta.mouse-y <= root.thumb-y + root.handle-height {
+                    root.drag-offset = ta.mouse-y - (root.thumb-y + root.handle-height / 2);
+                } else {
+                    root.drag-offset = 0px;
+                    root.changed(root.value-at(ta.mouse-y));
+                }
+            }
+        }
+        moved => {
+            if ta.pressed {
+                root.changed(root.value-at(ta.mouse-y - root.drag-offset));
+            }
+        }
+        double-clicked => {
+            root.reset();
+        }
+    }
+}
+
+export component HorizontalSlider inherits Rectangle {
+    in property <float> value: 0.0;
+    in property <float> minimum: 0.0;
+    in property <float> maximum: 1.0;
+    in property <float> default-value: 0.0;
+    in property <bool> log-scale: false;
+    in property <bool> enabled: true;
+    callback changed(float);
+    callback reset();
+
+    min-width: 80px;
+    height: 22px;
+    background: transparent;
+    opacity: root.enabled ? 1.0 : 0.4;
+
+    public pure function pos-for(v: float) -> float {
+        if root.log-scale && root.minimum > 0.0 && root.maximum > root.minimum {
+            return Math.clamp(
+                Math.ln(Math.max(v, root.minimum) / root.minimum) / Math.ln(root.maximum / root.minimum),
+                0.0,
+                1.0
+            );
+        }
+        return Math.clamp((v - root.minimum) / Math.max(0.0001, root.maximum - root.minimum), 0.0, 1.0);
+    }
+
+    public pure function value-at(t: float) -> float {
+        if root.log-scale && root.minimum > 0.0 && root.maximum > root.minimum {
+            return root.minimum * Math.pow(root.maximum / root.minimum, Math.clamp(t, 0.0, 1.0));
+        }
+        return root.minimum + Math.clamp(t, 0.0, 1.0) * (root.maximum - root.minimum);
+    }
+
+    property <length> thumb-w: 12px;
+    property <length> travel: Math.max(1px, root.width - root.thumb-w);
+    property <float> norm: root.pos-for(root.value);
+    property <length> thumb-x: root.norm * root.travel;
+    property <length> drag-offset: 0px;
+
+    // Inset track
+    Rectangle {
+        x: root.thumb-w / 2;
+        y: (parent.height - self.height) / 2;
+        width: parent.width - root.thumb-w;
+        height: 6px;
+        border-radius: 3px;
+        background: Theme.bg-inset;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: Math.max(0px, root.norm * (parent.width - 2px));
+            height: parent.height - 2px;
+            border-radius: 2px;
+            background: root.enabled ? Theme.accent : Theme.text-muted;
+        }
+    }
+
+    // Thumb
+    Rectangle {
+        x: root.thumb-x;
+        y: (parent.height - self.height) / 2;
+        width: root.thumb-w;
+        height: 14px;
+        border-radius: 3px;
+        background: ta.pressed || ta.has-hover ? #2C3D4E : #202D3B;
+        border-width: 1px;
+        border-color: !root.enabled ? Theme.border-subtle :
+            ta.pressed ? Theme.accent :
+            ta.has-hover ? Theme.accent.with-alpha(0.8) : Theme.border;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? ew-resize : default;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                if ta.mouse-x >= root.thumb-x && ta.mouse-x <= root.thumb-x + root.thumb-w {
+                    root.drag-offset = ta.mouse-x - (root.thumb-x + root.thumb-w / 2);
+                } else {
+                    root.drag-offset = 0px;
+                    root.changed(root.value-at(
+                        Math.clamp((ta.mouse-x - root.thumb-w / 2) / root.travel, 0.0, 1.0)
+                    ));
+                }
+            }
+        }
+        moved => {
+            if ta.pressed {
+                root.changed(root.value-at(
+                    Math.clamp(((ta.mouse-x - root.drag-offset) - root.thumb-w / 2) / root.travel, 0.0, 1.0)
+                ));
+            }
+        }
+        double-clicked => {
+            root.reset();
+        }
+    }
+}
+
+export component PeakMeter inherits Rectangle {
+    in property <float> peak-db: -120.0;
+    in property <float> rms-db: -120.0;
+    in property <float> peak-hold-db: -120.0;
+    in property <length> meter-width: 16px;
+    in property <int> segments: 24;
+
+    width: root.meter-width;
+    height: 124px;
+    border-radius: Theme.radius-sm;
+    background: #080B0F;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    property <float> rms-norm: Theme.db-to-norm(root.rms-db);
+    property <float> peak-norm: Theme.db-to-norm(root.peak-db);
+    property <float> hold-norm: Theme.db-to-norm(root.peak-hold-db);
+    property <length> inner-h: root.height - 6px;
+
+    // Segmented meter column
+    for i in root.segments : Rectangle {
+        property <int> seg-from-bottom: root.segments - 1 - i;
+        property <float> seg-frac: (seg-from-bottom + 0.5) / root.segments;
+        property <float> seg-db: -60.0 + seg-frac * 60.0;
+        property <bool> lit-rms: root.rms-norm >= seg-frac;
+        property <bool> lit-peak: root.peak-norm >= seg-frac;
+        property <color> zone-color: seg-db >= -1.0 ? Theme.error :
+            seg-db >= -12.0 ? Theme.warn : Theme.ok;
+
+        x: 3px;
+        y: 3px + i * (root.inner-h / root.segments);
+        width: root.width - 6px;
+        height: Math.max(1px, (root.inner-h / root.segments) - 1.5px);
+        border-radius: 1px;
+        background: lit-rms ? zone-color :
+            lit-peak ? zone-color.with-alpha(0.45) :
+            zone-color.with-alpha(0.10);
+    }
+
+    // White 2 px peak-hold indicator line
+    if root.peak-hold-db > -59.5 : Rectangle {
+        x: 2px;
+        y: 3px + (1.0 - root.hold-norm) * (root.inner-h - 2px);
+        width: root.width - 4px;
+        height: 2px;
+        background: #FFFFFF;
+    }
+}
+
+export component RingBar inherits VerticalLayout {
+    in property <float> fill-pct: 50.0;
+    in property <int> underruns: 0;
+    spacing: 4px;
+
+    Rectangle {
+        height: 8px;
+        border-radius: 4px;
+        background: Theme.bg-inset;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: Math.max(0px, Math.clamp(root.fill-pct / 100.0, 0.0, 1.0) * (parent.width - 2px));
+            height: parent.height - 2px;
+            border-radius: 3px;
+            background: root.underruns > 0 ? Theme.warn : Theme.accent;
+        }
+    }
+
+    Text {
+        text: "Ring " + Math.round(root.fill-pct) + "% (underruns: " + root.underruns + ")";
+        font-family: Theme.font-mono;
+        font-size: 11px;
+        color: root.underruns > 0 ? Theme.warn : Theme.text-dim;
+    }
+}

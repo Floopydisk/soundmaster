@@ -1,0 +1,55 @@
+// SoundMaster Control-Room Dark Theme
+
+export global Theme {
+    // Surface palette
+    out property <color> bg-base: #0A0E13;
+    out property <color> bg-card: #131B25;
+    out property <color> bg-inset: #0D141C;
+    out property <color> bg-hover: #1B2734;
+    out property <color> bg-control: #1C2632;
+    out property <color> border: #2B3D4B;
+    out property <color> border-subtle: #1E2C38;
+
+    // Accents & semantic tones
+    out property <color> accent: #24CAE8;
+    out property <color> accent-soft: #24CAE829;
+    out property <color> accent-dim: #0D8BA8;
+    out property <color> ok: #32D69A;
+    out property <color> ok-soft: #32D69A24;
+    out property <color> warn: #F5AB42;
+    out property <color> warn-soft: #F5AB4224;
+    out property <color> error: #EF4444;
+    out property <color> error-soft: #EF444424;
+
+    // Typography colors
+    out property <color> text: #D7E3EC;
+    out property <color> text-dim: #8A9AA8;
+    out property <color> text-muted: #5C6B78;
+
+    // Radii
+    out property <length> radius-sm: 4px;
+    out property <length> radius-md: 8px;
+    out property <length> radius-lg: 12px;
+
+    // Fonts
+    out property <string> font-mono: "Consolas";
+
+    // Normalize dB (-60 .. 0 dB) into 0.0 .. 1.0 for meters and faders
+    public pure function db-to-norm(db: float) -> float {
+        return Math.clamp((db + 60.0) / 60.0, 0.0, 1.0);
+    }
+
+    public pure function tone-color(tone: string) -> color {
+        if tone == "ok" { return ok; }
+        if tone == "warn" { return warn; }
+        if tone == "error" { return error; }
+        return accent;
+    }
+
+    public pure function tone-soft(tone: string) -> color {
+        if tone == "ok" { return ok-soft; }
+        if tone == "warn" { return warn-soft; }
+        if tone == "error" { return error-soft; }
+        return accent-soft;
+    }
+}

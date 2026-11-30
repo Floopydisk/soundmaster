@@ -44,9 +44,10 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 
 # UI
-eframe = "0.29"
-egui = "0.29"
-egui_plot = "0.29"
+slint = { version = "1.9", default-features = false, features = [
+    "std", "backend-winit", "renderer-femtovg", "compat-1-2",
+] }
+slint-build = "1.9"
 tray-icon = "0.19"
 
 # Windows-specific (gated behind cfg)

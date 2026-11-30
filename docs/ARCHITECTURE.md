@@ -27,7 +27,7 @@ flowchart LR
     Sync1 -->|"SPSC RingBuffer 1"| Out1["WASAPI Render Thread 1\n(USB DAC — 10 ms target)"]
     Sync2 -->|"SPSC RingBuffer 2"| Out2["WASAPI Render Thread 2\n(Bluetooth A2DP — 50 ms target)"]
 
-    UI["soundmaster-ui\n(egui + tray-icon)"] <-->|"Named Pipe / Unix Socket\nLength-Prefixed JSON"| IPC["Daemon IPC Server\n(Tokio Control Plane)"]
+    UI["soundmaster-ui\n(Slint 1.x + tray-icon)"] <-->|"Named Pipe / Unix Socket\nLength-Prefixed JSON"| IPC["Daemon IPC Server\n(Tokio Control Plane)"]
     IPC -->|"ArcSwap<DspGraphConfig>\n(Wait-Free Pointer Swap)"| DSP
     Meter -.->|"Relaxed AtomicU32/U64"| IPC
 ```
@@ -43,7 +43,7 @@ flowchart LR
 | `backend-windows` | `windows-rs` (`#[cfg(windows)]`) | `IMMDeviceEnumerator` + `IMMNotificationClient` hot-plug (`enumerator.rs`), MMCSS `"Pro Audio"` RAII guard (`mmcss.rs`), event-driven WASAPI shared/exclusive render (`wasapi_out.rs`), WASAPI loopback capture (`wasapi_cap.rs`), SysVAD virtual endpoint binding (`virtual_dev.rs`). |
 | `backend-linux` | None (Phase 2 stub) | PipeWire / ALSA trait stubs keeping the workspace cross-platform compilable. |
 | `daemon` | Platform backend selected via `cfg` | Headless background audio engine service + IPC server. Runs uninterrupted when UI is closed. |
-| `ui-desktop` | `eframe` / `egui` / `tray-icon` | Native, sub-30 MB RAM control panel & system tray client (~0% CPU when hidden in tray). |
+| `ui-desktop` | `Slint 1.x` (winit + femtovg) + `tray-icon` | Native, sub-30 MB RAM control panel & system tray client (~0% CPU when hidden in tray). |
 
 ---
 

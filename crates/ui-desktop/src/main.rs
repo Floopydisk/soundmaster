@@ -1,4 +1,4 @@
-//! SoundMaster Desktop UI: Lightweight native `egui` / `eframe` control surface
+//! `SoundMaster` Desktop UI: Lightweight native `Slint` control surface
 //! with Windows/desktop system tray integration.
 //!
 //! Communicates exclusively with `soundmaster-daemon` over local IPC (Named Pipes on
@@ -8,14 +8,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use anyhow::Result;
-use core_dsp::biquad::{BiquadCoeffs, FilterType};
+use core_dsp::biquad::{BiquadCoeffs, EqBandParams, FilterType};
 use core_dsp::crossover::{CrossoverMode, CrossoverOrder};
 use core_dsp::matrix::{InputChannel, RouteConfig};
-use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
-use egui_plot::{HLine, Line, Plot, PlotPoints, Points};
 use engine_core::ipc::IpcClient;
 use engine_core::profile::{EngineProfile, OutputBusProfile};
 use engine_core::traits::{BusTelemetry, DeviceInfo, EngineStatus, IpcCommand, IpcResponse};
+use slint::{
+    CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode,
+    VecModel, Weak,
+};
+use std::cell::RefCell;
+use std::fmt::Write as _;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -26,14 +31,7 @@ use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-/// Primary UI tab navigation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveTab {
-    Dashboard,
-    RoutingMatrix,
-    ChannelStrips,
-    ParametricEq,
-}
+slint::include_modules!();
 
 /// Event delivered asynchronously from the IPC worker thread back to the UI thread.
 enum WorkerEvent {
@@ -55,6 +53,7 @@ enum WorkerRequest {
 
 /// Spawn a lightweight background worker thread that owns the async `IpcClient`
 /// so the `egui` render loop never blocks on I/O.
+#[allow(clippy::too_many_lines)]
 fn spawn_ipc_worker(
     window_visible: Arc<AtomicBool>,
 ) -> (Sender<WorkerRequest>, Receiver<WorkerEvent>) {
@@ -200,21 +199,10 @@ fn spawn_ipc_worker(
     (req_tx, evt_rx)
 }
 
-/// Load the shared application and tray icon from the embedded PNG asset.
-fn load_icon_data() -> Result<egui::IconData> {
+fn build_tray_icon() -> Result<Icon> {
     let image = image::load_from_memory(include_bytes!("../../assets/icon.png"))?.into_rgba8();
     let (width, height) = image.dimensions();
-
-    Ok(egui::IconData {
-        rgba: image.into_raw(),
-        width,
-        height,
-    })
-}
-
-fn build_tray_icon() -> Result<Icon> {
-    let icon = load_icon_data()?;
-    Ok(Icon::from_rgba(icon.rgba, icon.width, icon.height)?)
+    Ok(Icon::from_rgba(image.into_raw(), width, height)?)
 }
 
 /// Tray icon handle and menu item IDs.
@@ -256,9 +244,76 @@ impl TrayState {
     }
 }
 
-/// Main `eframe` application state.
-struct SoundMasterApp {
-    tab: ActiveTab,
+const INPUT_CHANNELS: [InputChannel; 5] = [
+    InputChannel::Left,
+    InputChannel::Right,
+    InputChannel::MonoSum,
+    InputChannel::Difference,
+    InputChannel::SubSum,
+];
+
+const FILTER_TYPES: [FilterType; 6] = [
+    FilterType::PeakingEq,
+    FilterType::LowShelf,
+    FilterType::HighShelf,
+    FilterType::LowPass,
+    FilterType::HighPass,
+    FilterType::Notch,
+];
+
+fn filter_type_to_index(ft: FilterType) -> i32 {
+    match ft {
+        FilterType::PeakingEq | FilterType::Bypass => 0,
+        FilterType::LowShelf => 1,
+        FilterType::HighShelf => 2,
+        FilterType::LowPass => 3,
+        FilterType::HighPass => 4,
+        FilterType::Notch => 5,
+    }
+}
+
+fn index_to_filter_type(idx: i32) -> FilterType {
+    FILTER_TYPES
+        .get(usize::try_from(idx).unwrap_or(0))
+        .copied()
+        .unwrap_or(FilterType::PeakingEq)
+}
+
+fn crossover_mode_to_int(mode: CrossoverMode) -> i32 {
+    match mode {
+        CrossoverMode::Bypass => 0,
+        CrossoverMode::HighPass => 1,
+        CrossoverMode::LowPass => 2,
+    }
+}
+
+fn int_to_crossover_mode(val: i32) -> CrossoverMode {
+    match val {
+        1 => CrossoverMode::HighPass,
+        2 => CrossoverMode::LowPass,
+        _ => CrossoverMode::Bypass,
+    }
+}
+
+fn crossover_order_to_int(order: CrossoverOrder) -> i32 {
+    match order {
+        CrossoverOrder::Lr2 => 0,
+        CrossoverOrder::Lr4 => 1,
+        CrossoverOrder::Lr8 => 2,
+    }
+}
+
+fn int_to_crossover_order(val: i32) -> CrossoverOrder {
+    match val {
+        0 => CrossoverOrder::Lr2,
+        2 => CrossoverOrder::Lr8,
+        _ => CrossoverOrder::Lr4,
+    }
+}
+
+#[allow(clippy::struct_excessive_bools)]
+struct UiState {
+    ipc_tx: Sender<WorkerRequest>,
     connected: bool,
     backend_name: String,
     sample_rate: u32,
@@ -270,44 +325,43 @@ struct SoundMasterApp {
     saved_profiles: Vec<String>,
     selected_eq_bus: usize,
     selected_eq_band: usize,
+    active_view: i32,
     sidebar_collapsed: bool,
     save_name_input: String,
-    ipc_tx: Sender<WorkerRequest>,
-    ipc_rx: Receiver<WorkerEvent>,
-    window_visible: Arc<AtomicBool>,
-    tray: Option<TrayState>,
-    allow_quit: bool,
+    peak_hold: Vec<(f32, Instant)>,
+    chrome_dirty: bool,
+    status_dirty: bool,
+    routing_dirty: bool,
+    eq_dirty: bool,
+    bus_model: Rc<VecModel<BusStripData>>,
+    eq_model: Rc<VecModel<EqBandData>>,
+    route_model: Rc<VecModel<RouteCellData>>,
+    label_model: Rc<VecModel<SharedString>>,
+    device_model: Rc<VecModel<DeviceEntry>>,
+    device_name_model: Rc<VecModel<SharedString>>,
+    saved_profile_model: Rc<VecModel<SharedString>>,
 }
 
-impl SoundMasterApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // Graphite control-room theme.  Visual work stays entirely on the UI thread;
-        // IPC and metering retain their existing bounded update cadence.
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(10, 14, 19);
-        visuals.window_fill = Color32::from_rgb(18, 24, 32);
-        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(20, 28, 38);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(28, 38, 50);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(31, 62, 76);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(13, 139, 168);
-        visuals.selection.bg_fill = Color32::from_rgb(9, 113, 141);
-        visuals.window_rounding = egui::Rounding::same(10.0);
-        cc.egui_ctx.set_visuals(visuals);
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.spacing.item_spacing = Vec2::new(10.0, 10.0);
-        style.spacing.button_padding = Vec2::new(11.0, 7.0);
-        style.spacing.window_margin = egui::Margin::same(16.0);
-        style
-            .text_styles
-            .insert(egui::TextStyle::Heading, egui::FontId::proportional(21.0));
-        cc.egui_ctx.set_style(style);
+impl UiState {
+    fn new(ipc_tx: Sender<WorkerRequest>, ui: &MainWindow) -> Self {
+        let bus_model = Rc::new(VecModel::default());
+        let eq_model = Rc::new(VecModel::default());
+        let route_model = Rc::new(VecModel::default());
+        let label_model = Rc::new(VecModel::default());
+        let device_model = Rc::new(VecModel::default());
+        let device_name_model = Rc::new(VecModel::default());
+        let saved_profile_model = Rc::new(VecModel::default());
 
-        let window_visible = Arc::new(AtomicBool::new(true));
-        let (ipc_tx, ipc_rx) = spawn_ipc_worker(Arc::clone(&window_visible));
-        let tray = TrayState::try_new();
+        ui.set_bus_strips(ModelRc::from(bus_model.clone()));
+        ui.set_eq_bands(ModelRc::from(eq_model.clone()));
+        ui.set_route_cells(ModelRc::from(route_model.clone()));
+        ui.set_bus_labels(ModelRc::from(label_model.clone()));
+        ui.set_devices(ModelRc::from(device_model.clone()));
+        ui.set_device_names(ModelRc::from(device_name_model.clone()));
+        ui.set_saved_profiles(ModelRc::from(saved_profile_model.clone()));
 
         Self {
-            tab: ActiveTab::Dashboard,
+            ipc_tx,
             connected: false,
             backend_name: "standalone-preview".to_string(),
             sample_rate: 48_000,
@@ -319,76 +373,26 @@ impl SoundMasterApp {
             saved_profiles: vec!["default".to_string()],
             selected_eq_bus: 0,
             selected_eq_band: 0,
+            active_view: 0,
             sidebar_collapsed: false,
             save_name_input: "default".to_string(),
-            ipc_tx,
-            ipc_rx,
-            window_visible,
-            tray,
-            allow_quit: false,
+            peak_hold: Vec::new(),
+            chrome_dirty: true,
+            status_dirty: true,
+            routing_dirty: true,
+            eq_dirty: true,
+            bus_model,
+            eq_model,
+            route_model,
+            label_model,
+            device_model,
+            device_name_model,
+            saved_profile_model,
         }
     }
 
     fn send_cmd(&self, cmd: IpcCommand) {
         let _ = self.ipc_tx.send(WorkerRequest::Command(cmd));
-    }
-
-    fn poll_worker_events(&mut self) {
-        while let Ok(evt) = self.ipc_rx.try_recv() {
-            match evt {
-                WorkerEvent::Connected {
-                    backend,
-                    sample_rate,
-                } => {
-                    self.connected = true;
-                    self.backend_name = backend;
-                    self.sample_rate = sample_rate;
-                    self.status_line = "Connected to SoundMaster daemon".to_string();
-                }
-                WorkerEvent::Disconnected(reason) => {
-                    self.connected = false;
-                    self.status_line = format!("Daemon offline (Preview mode): {reason}");
-                }
-                WorkerEvent::Devices(devs) => {
-                    self.devices = devs;
-                }
-                WorkerEvent::Profile(prof) => {
-                    self.save_name_input = prof.name.clone();
-                    self.sample_rate = prof.sample_rate;
-                    self.profile = prof;
-                }
-                WorkerEvent::Telemetry(tel) => {
-                    self.telemetry = tel;
-                }
-                WorkerEvent::EngineStatus(st) => {
-                    self.engine_status = st;
-                }
-                WorkerEvent::Profiles(list) => {
-                    self.saved_profiles = list;
-                }
-                WorkerEvent::Status(msg) => {
-                    self.status_line = msg;
-                }
-            }
-        }
-    }
-
-    fn poll_tray_events(&mut self, ctx: &egui::Context) {
-        let Some(tray) = &self.tray else {
-            return;
-        };
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == tray.show_id {
-                self.window_visible.store(true, Ordering::Relaxed);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            } else if event.id == tray.refresh_id {
-                self.send_cmd(IpcCommand::GetDevices);
-            } else if event.id == tray.quit_id {
-                self.allow_quit = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
     }
 
     fn telemetry_for(&self, bus_index: usize) -> BusTelemetry {
@@ -409,1035 +413,963 @@ impl SoundMasterApp {
             })
     }
 
-    fn draw_top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.add_space(3.0);
-            ui.horizontal(|ui| {
-                let mark = if self.connected { "◈" } else { "◇" };
-                ui.label(
-                    RichText::new(mark)
-                        .strong()
-                        .size(23.0)
-                        .color(Color32::from_rgb(36, 202, 232)),
-                );
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("SOUNDMASTER").strong().size(16.0));
-                    ui.label(RichText::new("AUDIO CONTROL ROOM").small().weak());
-                });
-                ui.separator();
-                let section = match self.tab {
-                    ActiveTab::Dashboard => "Dashboard",
-                    ActiveTab::RoutingMatrix => "Routing",
-                    ActiveTab::ChannelStrips => "Outputs",
-                    ActiveTab::ParametricEq => "Parametric EQ",
-                };
-                ui.label(RichText::new(section).size(15.0).color(Color32::from_rgb(185, 203, 215)));
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("×").on_hover_text("Quit SoundMaster UI").clicked() {
-                        self.allow_quit = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    if ui
-                        .button("Reconnect")
-                        .on_hover_text("Reconnect to the audio daemon")
-                        .clicked()
-                    {
-                        let _ = self.ipc_tx.send(WorkerRequest::Reconnect);
-                    }
-                    if ui.button("↻").on_hover_text("Refresh audio devices").clicked() {
-                        self.send_cmd(IpcCommand::GetDevices);
-                    }
-                    let (badge_text, badge_color) = if self.connected {
-                        (
-                            "● ENGINE ONLINE",
-                            Color32::from_rgb(50, 214, 154),
-                        )
-                    } else {
-                        ("● ENGINE OFFLINE", Color32::from_rgb(245, 171, 66))
-                    };
-                    ui.label(RichText::new(badge_text).color(badge_color).small());
-                    ui.label(RichText::new(format!("{} kHz", self.sample_rate / 1000)).small().weak());
-                });
-            });
-        });
-    }
-
-    fn draw_sidebar(&mut self, ctx: &egui::Context) {
-        let width = if self.sidebar_collapsed { 58.0 } else { 202.0 };
-        egui::SidePanel::left("app_sidebar").exact_width(width).show(ctx, |ui| {
-            ui.add_space(8.0);
-            if ui.button(if self.sidebar_collapsed { "›" } else { "‹  Collapse" }).clicked() {
-                self.sidebar_collapsed = !self.sidebar_collapsed;
+    fn apply_event(&mut self, evt: WorkerEvent) {
+        match evt {
+            WorkerEvent::Connected {
+                backend,
+                sample_rate,
+            } => {
+                self.connected = true;
+                self.backend_name = backend;
+                self.sample_rate = sample_rate;
+                self.status_line = "Connected to SoundMaster daemon".to_string();
+                self.chrome_dirty = true;
+                self.status_dirty = true;
+                self.eq_dirty = true;
             }
-            ui.add_space(15.0);
-            let items = [
-                (ActiveTab::Dashboard, "◌", "Dashboard"),
-                (ActiveTab::RoutingMatrix, "⌘", "Routing"),
-                (ActiveTab::ChannelStrips, "▥", "Outputs"),
-                (ActiveTab::ParametricEq, "⌁", "Parametric EQ"),
-            ];
-            for (tab, icon, label) in items {
-                let text = if self.sidebar_collapsed { icon.to_owned() } else { format!("{icon}   {label}") };
-                if ui.selectable_label(self.tab == tab, text).on_hover_text(label).clicked() {
-                    self.tab = tab;
-                }
-                ui.add_space(3.0);
+            WorkerEvent::Disconnected(reason) => {
+                self.connected = false;
+                self.status_line = format!("Daemon offline (Preview mode): {reason}");
+                self.chrome_dirty = true;
+                self.status_dirty = true;
             }
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                ui.separator();
-                if !self.sidebar_collapsed {
-                    ui.label(RichText::new(if self.connected { "DAEMON CONNECTED" } else { "DAEMON UNAVAILABLE" }).small().color(if self.connected { Color32::from_rgb(50, 214, 154) } else { Color32::from_rgb(245, 171, 66) }));
-                    ui.label(RichText::new(&self.backend_name).small().weak());
-                }
-            });
-        });
-    }
-
-    fn surface<R>(&self, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(19, 27, 37))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(43, 61, 75)))
-            .rounding(egui::Rounding::same(12.0))
-            .inner_margin(16.0)
-            .show(ui, add).inner
-    }
-
-    fn draw_dashboard(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.heading("Control room");
-                ui.label(RichText::new(format!("Profile · {}", self.profile.name)).weak());
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("dashboard_profile")
-                    .selected_text("Load profile")
-                    .show_ui(ui, |ui| for name in self.saved_profiles.clone() {
-                        if ui.selectable_label(false, &name).clicked() { self.send_cmd(IpcCommand::LoadProfile { name }); }
-                    });
-                if ui.button("Save profile").clicked() && !self.save_name_input.trim().is_empty() {
-                    self.send_cmd(IpcCommand::SaveProfile { name: self.save_name_input.trim().to_owned() });
-                }
-                ui.add(egui::TextEdit::singleline(&mut self.save_name_input).desired_width(130.0));
-            });
-        });
-        ui.add_space(12.0);
-        ui.columns(4, |columns| {
-            let status = if self.connected { "Online" } else { "Offline" };
-            let sample_rate = format!("{} kHz", self.sample_rate / 1000);
-            let bus_count = self.profile.buses.len().to_string();
-            let stats = [("ENGINE", status), ("SAMPLE RATE", &sample_rate), ("OUTPUT BUSES", &bus_count), ("ACTIVE PROFILE", &self.profile.name)];
-            for (col, (label, value)) in columns.iter_mut().zip(stats) {
-                self.surface(col, |ui| { ui.label(RichText::new(label).small().weak()); ui.add_space(6.0); ui.label(RichText::new(value).strong().size(19.0).color(Color32::from_rgb(208, 227, 235))); });
+            WorkerEvent::Devices(devs) => {
+                self.devices = devs;
+                self.chrome_dirty = true;
             }
-        });
-        ui.add_space(14.0);
-        self.surface(ui, |ui| {
-            let st = self.engine_status.clone();
-            let pipeline_live =
-                self.connected && st.capture_frames > 0 && st.active_sinks > 0 && st.render_frames > 0 && st.last_error.is_none();
-            ui.horizontal(|ui| {
-                ui.heading("Audio interception & connectivity");
-                let (badge, color) = if pipeline_live {
-                    ("● SIGNAL PATH LIVE", Color32::from_rgb(50, 214, 154))
-                } else if self.connected {
-                    ("● CHECK ROUTING", Color32::from_rgb(245, 171, 66))
-                } else {
-                    ("● OFFLINE", Color32::from_rgb(239, 68, 68))
-                };
-                ui.label(RichText::new(badge).small().color(color));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let test_label = if st.test_tone_active {
-                        "Playing L -> R Chime..."
-                    } else {
-                        "Play Test Tone (L -> R)"
-                    };
-                    if ui
-                        .add_enabled(self.connected && !st.test_tone_active, egui::Button::new(test_label))
-                        .on_hover_text("Inject a gentle -18 dBFS Left -> Right -> Both chime through the DSP graph and active outputs")
-                        .clicked()
-                    {
-                        self.send_cmd(IpcCommand::RunConnectivityTest);
-                    }
-                    if st.capture_mode == "virtual-intercept" {
-                        let intercept_btn = if st.intercepting_default {
-                            "Release Windows Default"
-                        } else {
-                            "Intercept Windows Default"
-                        };
-                        if ui
-                            .add_enabled(self.connected, egui::Button::new(intercept_btn))
-                            .on_hover_text("Automatically switch Windows Default Playback to the virtual input and restore your speakers on exit")
-                            .clicked()
-                        {
-                            self.send_cmd(IpcCommand::SetInterceptDefault {
-                                enabled: !st.intercepting_default,
-                            });
-                        }
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("Capture: {}", st.capture_device_name)).strong());
-                ui.label(RichText::new(format!("({})", st.capture_mode)).small().weak());
-                ui.separator();
-                ui.label(RichText::new(format!("Captured: {} frames", st.capture_frames)).small().weak());
-                ui.separator();
-                ui.label(RichText::new(format!("Active audio: {} frames", st.non_silent_frames)).small().weak());
-                ui.separator();
-                ui.label(
-                    RichText::new(format!(
-                        "Outputs: {} active ({} rendered frames)",
-                        st.active_sinks, st.render_frames
-                    ))
-                    .small()
-                    .weak(),
-                );
-            });
-            if let Some(prev) = &st.previous_default_device_name {
-                if st.intercepting_default {
-                    ui.label(
-                        RichText::new(format!(
-                            "Windows default audio is routed into SoundMaster · '{}' will be restored automatically on stop.",
-                            prev
-                        ))
-                        .small()
-                        .color(Color32::from_rgb(138, 198, 224)),
-                    );
-                }
-            }
-            if let Some(err) = &st.last_error {
-                ui.label(
-                    RichText::new(format!("Capture warning: {err}"))
-                        .small()
-                        .color(Color32::from_rgb(239, 68, 68)),
-                );
-            }
-        });
-        ui.add_space(14.0);
-        self.surface(ui, |ui| {
-            ui.horizontal(|ui| { ui.heading("Output monitoring"); ui.label(RichText::new("Live engine telemetry · 20 Hz").small().weak()); });
-            ui.add_space(10.0);
-            ui.columns(self.profile.buses.len().max(1), |columns| {
-                for (idx, col) in columns.iter_mut().enumerate() {
-                    if let Some(bus) = self.profile.buses.get(idx) {
-                        let tel = self.telemetry_for(idx);
-                        col.label(RichText::new(format!("BUS {:02}", idx + 1)).small().color(Color32::from_rgb(36, 202, 232)));
-                        col.label(RichText::new(&bus.label).strong());
-                        col.horizontal(|ui| { Self::draw_meter_bar(ui, tel.peak_db, tel.rms_db); ui.vertical(|ui| { ui.label(format!("{:+.1} dB", tel.peak_db)); ui.label(RichText::new(format!("RMS {:+.1} dB", tel.rms_db)).small().weak()); ui.label(RichText::new(format!("Ring {:.0}%", tel.buffer_fill_pct)).small().weak()); }); });
-                    }
-                }
-            });
-        });
-        ui.add_space(14.0);
-        self.surface(ui, |ui| {
-            ui.horizontal(|ui| { ui.heading("Signal flow"); ui.label(RichText::new("Active route count per output").small().weak()); });
-            for bus in &self.profile.buses { ui.horizontal(|ui| { ui.label("Virtual input"); ui.label(RichText::new("───────▶").color(Color32::from_rgb(36, 202, 232))); ui.strong(&bus.label); ui.label(RichText::new(format!("{} routes", bus.routes.len())).small().weak()); }); }
-        });
-        if !self.connected {
-            ui.add_space(14.0);
-            self.surface(ui, |ui| {
-                ui.heading("Audio engine unavailable");
-                ui.label("SoundMaster cannot read live device, meter, or routing state until the local daemon is running.");
-                if ui.button("Reconnect to engine").clicked() { let _ = self.ipc_tx.send(WorkerRequest::Reconnect); }
-            });
-        }
-    }
-
-    fn draw_routing_matrix(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("Routing workspace");
-            ui.label(RichText::new("Build the signal path from virtual sources to physical buses").weak());
-        });
-        ui.label(
-            RichText::new(
-                "Select a connection to enable it. Gain trim and polarity are available only for active paths.",
-            )
-            .weak(),
-        );
-        ui.add_space(8.0);
-
-        let sources = [
-            (InputChannel::Left, "Virtual Left (L)"),
-            (InputChannel::Right, "Virtual Right (R)"),
-            (InputChannel::MonoSum, "Mono Sum (L+R)/2"),
-            (InputChannel::Difference, "Difference (L-R)"),
-            (InputChannel::SubSum, "Subwoofer Sum"),
-        ];
-
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(22, 29, 39))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(49, 61, 75)))
-            .rounding(egui::Rounding::same(7.0))
-            .inner_margin(12.0)
-            .show(ui, |ui| {
-                egui::ScrollArea::both()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        egui::Grid::new("routing_matrix_grid")
-                            .striped(true)
-                            .min_col_width(130.0)
-                            .spacing([18.0, 10.0])
-                            .show(ui, |ui| {
-                                ui.strong("Input Source");
-                                for bus in &self.profile.buses {
-                                    ui.strong(format!("Bus {}: {}", bus.bus_index, bus.label));
-                                }
-                                ui.end_row();
-
-                                for (src, label) in sources {
-                                    ui.label(label);
-                                    for bus_idx in 0..self.profile.buses.len() {
-                                        let existing_pos = self.profile.buses[bus_idx]
-                                            .routes
-                                            .iter()
-                                            .position(|r| r.source == src);
-
-                                        let mut active = existing_pos.is_some();
-                                        ui.horizontal(|ui| {
-                                            if ui.checkbox(&mut active, "").changed() {
-                                                if active {
-                                                    self.profile.buses[bus_idx]
-                                                        .routes
-                                                        .push(RouteConfig::new(src));
-                                                } else if let Some(pos) = existing_pos {
-                                                    self.profile.buses[bus_idx].routes.remove(pos);
-                                                }
-                                                self.send_cmd(IpcCommand::SetRouting {
-                                                    bus_index: bus_idx,
-                                                    routes: self.profile.buses[bus_idx]
-                                                        .routes
-                                                        .clone(),
-                                                });
-                                            }
-
-                                            if let Some(pos) = self.profile.buses[bus_idx]
-                                                .routes
-                                                .iter()
-                                                .position(|r| r.source == src)
-                                            {
-                                                let route =
-                                                    &mut self.profile.buses[bus_idx].routes[pos];
-                                                let mut changed = false;
-                                                changed |= ui
-                                                    .add(
-                                                        egui::DragValue::new(&mut route.gain_db)
-                                                            .range(-60.0..=12.0)
-                                                            .speed(0.2)
-                                                            .suffix(" dB"),
-                                                    )
-                                                    .changed();
-                                                if ui
-                                                    .selectable_label(route.phase_invert, "Ø")
-                                                    .on_hover_text("180° Phase Invert")
-                                                    .clicked()
-                                                {
-                                                    route.phase_invert = !route.phase_invert;
-                                                    changed = true;
-                                                }
-                                                if changed {
-                                                    self.send_cmd(IpcCommand::SetRouting {
-                                                        bus_index: bus_idx,
-                                                        routes: self.profile.buses[bus_idx]
-                                                            .routes
-                                                            .clone(),
-                                                    });
-                                                }
-                                            }
-                                        });
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                    })
-            });
-
-        ui.add_space(12.0);
-        if ui.button("+ Add Output Bus").clicked() && self.profile.buses.len() < 16 {
-            let idx = self.profile.buses.len();
-            self.profile.buses.push(OutputBusProfile {
-                bus_index: idx,
-                label: format!("Aux Out {}", idx + 1),
-                device_id: String::new(),
-                device_channel: 0,
-                routes: vec![RouteConfig::new(InputChannel::MonoSum)],
-                eq_bands: OutputBusProfile::default_eq_bands(),
-                crossover_mode: CrossoverMode::Bypass,
-                crossover_order: CrossoverOrder::Lr4,
-                crossover_freq_hz: 80.0,
-                delay_ms: 0.0,
-                gain_db: 0.0,
-                mute: false,
-                solo: false,
-                phase_invert: false,
-            });
-            self.send_cmd(IpcCommand::SetProfile(self.profile.clone()));
-        }
-    }
-
-    fn draw_meter_bar(ui: &mut egui::Ui, peak_db: f32, rms_db: f32) {
-        let size = Vec2::new(16.0, 116.0);
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let painter = ui.painter();
-        painter.rect_filled(rect, 3.0, Color32::from_rgb(8, 11, 15));
-
-        let norm = |db: f32| ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-        let rms_h = rect.height() * norm(rms_db);
-        let peak_h = rect.height() * norm(peak_db);
-
-        let rms_rect = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 3.0, rect.bottom() - rms_h),
-            egui::pos2(rect.right() - 3.0, rect.bottom()),
-        );
-        let bar_color = if peak_db > -1.0 {
-            Color32::from_rgb(239, 68, 68)
-        } else if peak_db > -12.0 {
-            Color32::from_rgb(245, 158, 11)
-        } else {
-            Color32::from_rgb(34, 197, 94)
-        };
-        painter.rect_filled(rms_rect, 2.0, bar_color);
-
-        let peak_y = rect.bottom() - peak_h;
-        painter.line_segment(
-            [
-                egui::pos2(rect.left() + 2.0, peak_y),
-                egui::pos2(rect.right() - 2.0, peak_y),
-            ],
-            Stroke::new(2.0_f32, Color32::WHITE),
-        );
-    }
-
-    fn draw_channel_strips(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("Output buses");
-            ui.label(RichText::new("Live gain, crossover, alignment and clock health").weak());
-        });
-        ui.add_space(4.0);
-
-        let devices = self.devices.clone();
-        let sample_rate = self.sample_rate;
-
-        egui::ScrollArea::vertical()
-            // Keep the content constrained to the viewport width. A vertical-only
-            // ScrollArea otherwise gives horizontal_wrapped an unbounded canvas.
-            .auto_shrink([true, false])
-            .show(ui, |ui| {
-                let card_width = 344.0;
-                ui.horizontal_wrapped(|ui| {
-                    for bus_idx in 0..self.profile.buses.len() {
-                        let tel = self.telemetry_for(bus_idx);
-                        let mut bus_changed = false;
-                        let mut gain_changed = false;
-                        let mut mute_changed = false;
-                        let mut solo_changed = false;
-                        let mut delay_changed = false;
-                        let mut xo_changed = false;
-
-                        // Reserve an explicit tile. This is what makes the strip view
-                        // responsive: cards wrap at the current viewport instead of
-                        // expanding into a horizontal scroll surface.
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(card_width, 398.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                egui::Frame::group(ui.style())
-                                    .fill(Color32::from_rgb(22, 29, 39))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(49, 61, 75)))
-                                    .rounding(egui::Rounding::same(7.0))
-                                    .inner_margin(12.0)
-                                    .show(ui, |ui| {
-                                        ui.set_width(card_width - 28.0);
-                                        let bus = &mut self.profile.buses[bus_idx];
-
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "BUS {:02}",
-                                                    bus.bus_index + 1
-                                                ))
-                                                .small()
-                                                .color(Color32::from_rgb(56, 189, 248)),
-                                            );
-                                            ui.strong(&bus.label);
-                                        });
-
-                                        // Target output endpoint & channel selectors
-                                        let selected_dev =
-                                            devices.iter().find(|d| d.id == bus.device_id);
-                                        let selected_dev_name = selected_dev
-                                            .map_or("Unassigned", |d| d.name.as_str())
-                                            .to_string();
-                                        let max_ch = selected_dev
-                                            .map_or(2, |d| d.channels)
-                                            .clamp(2, 8);
-
-                                        ui.horizontal(|ui| {
-                                            egui::ComboBox::from_id_salt(format!(
-                                                "dev_combo_{bus_idx}"
-                                            ))
-                                            .selected_text(selected_dev_name)
-                                            .width(card_width - 108.0)
-                                            .show_ui(
-                                                ui,
-                                                |ui| {
-                                                    if ui
-                                                        .selectable_label(
-                                                            bus.device_id.is_empty(),
-                                                            "Unassigned",
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        bus.device_id.clear();
-                                                        bus_changed = true;
-                                                    }
-                                                    for dev in &devices {
-                                                        if ui
-                                                            .selectable_label(
-                                                                bus.device_id == dev.id,
-                                                                &dev.name,
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            bus.device_id.clone_from(&dev.id);
-                                                            bus.device_channel = bus
-                                                                .device_channel
-                                                                .min(
-                                                                    dev.channels
-                                                                        .clamp(1, 8)
-                                                                        .saturating_sub(1),
-                                                                );
-                                                            bus_changed = true;
-                                                        }
-                                                    }
-                                                },
-                                            );
-
-                                            egui::ComboBox::from_id_salt(format!(
-                                                "ch_combo_{bus_idx}"
-                                            ))
-                                            .selected_text(format!(
-                                                "Ch {}",
-                                                u32::from(bus.device_channel) + 1
-                                            ))
-                                            .width(68.0)
-                                            .show_ui(
-                                                ui,
-                                                |ui| {
-                                                    for ch in 1..=max_ch {
-                                                        let ch_idx = ch - 1;
-                                                        if ui
-                                                            .selectable_label(
-                                                                bus.device_channel == ch_idx,
-                                                                format!("Ch {ch}"),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            bus.device_channel = ch_idx;
-                                                            bus_changed = true;
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                        });
-
-                                        ui.separator();
-
-                                        // Meter + vertical gain fader
-                                        ui.horizontal(|ui| {
-                                            Self::draw_meter_bar(ui, tel.peak_db, tel.rms_db);
-                                            gain_changed |= ui
-                                                .add_sized(
-                                                    [30.0, 116.0],
-                                                    egui::Slider::new(
-                                                        &mut bus.gain_db,
-                                                        -60.0..=12.0,
-                                                    )
-                                                    .vertical()
-                                                    .show_value(false),
-                                                )
-                                                .changed();
-                                            ui.vertical(|ui| {
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{:+.1} dB",
-                                                        bus.gain_db
-                                                    ))
-                                                    .size(18.0)
-                                                    .strong(),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "PEAK  {:>5.1}",
-                                                        tel.peak_db
-                                                    ))
-                                                    .small()
-                                                    .monospace(),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "RMS   {:>5.1}",
-                                                        tel.rms_db
-                                                    ))
-                                                    .small()
-                                                    .monospace()
-                                                    .weak(),
-                                                );
-                                                ui.add_space(4.0);
-
-                                                ui.horizontal(|ui| {
-                                                    if ui
-                                                        .selectable_label(
-                                                            bus.mute,
-                                                            RichText::new("MUTE").strong(),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        bus.mute = !bus.mute;
-                                                        mute_changed = true;
-                                                    }
-                                                    if ui
-                                                        .selectable_label(
-                                                            bus.solo,
-                                                            RichText::new("SOLO").strong(),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        bus.solo = !bus.solo;
-                                                        solo_changed = true;
-                                                    }
-                                                    if ui
-                                                        .selectable_label(bus.phase_invert, "Ø")
-                                                        .on_hover_text("Invert polarity (180°)")
-                                                        .clicked()
-                                                    {
-                                                        bus.phase_invert = !bus.phase_invert;
-                                                        bus_changed = true;
-                                                    }
-                                                });
-                                            });
-                                        });
-
-                                        ui.separator();
-
-                                        // Subwoofer / Mains Linkwitz-Riley Crossover controls
-                                        ui.label(
-                                            RichText::new("CROSSOVER")
-                                                .small()
-                                                .color(Color32::from_rgb(148, 163, 184)),
-                                        );
-                                        ui.horizontal(|ui| {
-                                            for (mode, lbl) in [
-                                                (CrossoverMode::Bypass, "Off"),
-                                                (CrossoverMode::HighPass, "HPF"),
-                                                (CrossoverMode::LowPass, "LPF"),
-                                            ] {
-                                                if ui
-                                                    .selectable_label(
-                                                        bus.crossover_mode == mode,
-                                                        lbl,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    bus.crossover_mode = mode;
-                                                    xo_changed = true;
-                                                }
-                                            }
-                                        });
-                                        ui.horizontal(|ui| {
-                                            for (ord, lbl) in [
-                                                (CrossoverOrder::Lr2, "LR2"),
-                                                (CrossoverOrder::Lr4, "LR4"),
-                                                (CrossoverOrder::Lr8, "LR8"),
-                                            ] {
-                                                if ui
-                                                    .selectable_label(
-                                                        bus.crossover_order == ord,
-                                                        lbl,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    bus.crossover_order = ord;
-                                                    xo_changed = true;
-                                                }
-                                            }
-                                        });
-                                        xo_changed |= ui
-                                            .add_enabled(
-                                                bus.crossover_mode != CrossoverMode::Bypass,
-                                                egui::Slider::new(
-                                                    &mut bus.crossover_freq_hz,
-                                                    40.0..=200.0,
-                                                )
-                                                .logarithmic(true)
-                                                .text("Hz"),
-                                            )
-                                            .changed();
-
-                                        ui.separator();
-
-                                        // Per-output Latency Delay & Clock Drift Sync readout
-                                        ui.label(
-                                            RichText::new("ALIGNMENT & CLOCK")
-                                                .small()
-                                                .color(Color32::from_rgb(148, 163, 184)),
-                                        );
-                                        delay_changed |= ui
-                                            .add(
-                                                egui::Slider::new(&mut bus.delay_ms, 0.0..=2000.0)
-                                                    .text("ms"),
-                                            )
-                                            .changed();
-
-                                        let exact_samples =
-                                            ((bus.delay_ms * 0.001) * sample_rate as f32).round()
-                                                as u32;
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!("{exact_samples} samples"))
-                                                    .small()
-                                                    .monospace(),
-                                            );
-                                            ui.separator();
-                                            ui.label(
-                                                RichText::new(format!("{:+.1} ppm", tel.drift_ppm))
-                                                    .small()
-                                                    .monospace(),
-                                            );
-                                        });
-                                        ui.add(
-                                            egui::ProgressBar::new(
-                                                (tel.buffer_fill_pct / 100.0).clamp(0.0, 1.0),
-                                            )
-                                            .text(
-                                                format!(
-                                                    "Ring {:.0}% (underruns: {})",
-                                                    tel.buffer_fill_pct, tel.underruns
-                                                ),
-                                            ),
-                                        );
-                                    });
-                            },
-                        );
-
-                        // Dispatch live IPC commands immediately upon control change.
-                        let bus_snapshot = self.profile.buses[bus_idx].clone();
-                        if bus_changed {
-                            self.send_cmd(IpcCommand::SetBusConfig {
-                                bus_index: bus_idx,
-                                config: bus_snapshot,
-                            });
-                        } else {
-                            if gain_changed {
-                                self.send_cmd(IpcCommand::SetGain {
-                                    bus_index: bus_idx,
-                                    gain_db: bus_snapshot.gain_db,
-                                });
-                            }
-                            if mute_changed {
-                                self.send_cmd(IpcCommand::SetMute {
-                                    bus_index: bus_idx,
-                                    mute: bus_snapshot.mute,
-                                });
-                            }
-                            if solo_changed {
-                                self.send_cmd(IpcCommand::SetSolo {
-                                    bus_index: bus_idx,
-                                    solo: bus_snapshot.solo,
-                                });
-                            }
-                            if delay_changed {
-                                self.send_cmd(IpcCommand::SetDelay {
-                                    bus_index: bus_idx,
-                                    delay_ms: bus_snapshot.delay_ms,
-                                });
-                            }
-                            if xo_changed {
-                                self.send_cmd(IpcCommand::SetCrossover {
-                                    bus_index: bus_idx,
-                                    mode: bus_snapshot.crossover_mode,
-                                    order: bus_snapshot.crossover_order,
-                                    frequency_hz: bus_snapshot.crossover_freq_hz,
-                                });
-                            }
-                        }
-                    }
-                });
-            });
-    }
-
-    fn draw_parametric_eq(&mut self, ui: &mut egui::Ui) {
-        if self.profile.buses.is_empty() {
-            return;
-        }
-        if self.selected_eq_bus >= self.profile.buses.len() {
-            self.selected_eq_bus = 0;
-        }
-
-        ui.horizontal_wrapped(|ui| {
-            ui.heading("Parametric EQ Editor");
-            ui.separator();
-            for i in 0..self.profile.buses.len() {
-                let lbl = format!("Bus {}: {}", i, self.profile.buses[i].label);
-                if ui
-                    .selectable_label(self.selected_eq_bus == i, lbl)
-                    .clicked()
+            WorkerEvent::Profile(prof) => {
+                self.save_name_input.clone_from(&prof.name);
+                self.sample_rate = prof.sample_rate;
+                self.profile = prof;
+                if !self.profile.buses.is_empty()
+                    && self.selected_eq_bus >= self.profile.buses.len()
                 {
-                    self.selected_eq_bus = i;
+                    self.selected_eq_bus = 0;
                     self.selected_eq_band = 0;
                 }
+                self.chrome_dirty = true;
+                self.routing_dirty = true;
+                self.eq_dirty = true;
             }
-            if ui
-                .button("Flatten selected bus")
-                .on_hover_text("Set every EQ band on the selected bus to 0 dB")
-                .clicked()
-            {
-                for b in &mut self.profile.buses[self.selected_eq_bus].eq_bands {
-                    b.gain_db = 0.0;
-                }
-                self.send_cmd(IpcCommand::SetEq {
-                    bus_index: self.selected_eq_bus,
-                    bands: self.profile.buses[self.selected_eq_bus].eq_bands.clone(),
-                });
+            WorkerEvent::Telemetry(tel) => {
+                self.telemetry = tel;
             }
-        });
-
-        let sr = self.sample_rate as f32;
-        let bus_idx = self.selected_eq_bus;
-        let mut eq_changed = false;
-
-        // Compute composite frequency response across logarithmic 20 Hz .. 20 kHz grid.
-        let coeffs: Vec<BiquadCoeffs> = self.profile.buses[bus_idx]
-            .eq_bands
-            .iter()
-            .map(|b| b.to_coeffs(sr))
-            .collect();
-
-        let num_pts = 240usize;
-        let log_min = 20.0_f64.log10();
-        let log_max = 20_000.0_f64.log10();
-
-        let composite_pts: PlotPoints = (0..num_pts)
-            .map(|i| {
-                let t = i as f64 / (num_pts - 1) as f64;
-                let log_f = log_min + t * (log_max - log_min);
-                let f = 10.0_f64.powf(log_f) as f32;
-                let mut total_db = 0.0_f32;
-                for c in &coeffs {
-                    total_db += c.magnitude_db(f, sr);
-                }
-                [log_f, f64::from(total_db.clamp(-30.0, 30.0))]
-            })
-            .collect();
-
-        let node_pts: Vec<[f64; 2]> = self.profile.buses[bus_idx]
-            .eq_bands
-            .iter()
-            .map(|b| [f64::from(b.freq_hz.max(20.0)).log10(), f64::from(b.gain_db)])
-            .collect();
-
-        // Interactive logarithmic frequency response plot (drag nearest band node directly on graph!)
-        let plot_resp = Plot::new("peq_response_plot")
-            .height(300.0)
-            .allow_zoom(false)
-            .allow_drag(false)
-            .allow_scroll(false)
-            .include_x(log_min)
-            .include_x(log_max)
-            .include_y(-24.0)
-            .include_y(24.0)
-            .x_axis_formatter(|mark, _range| {
-                let hz = 10.0_f64.powf(mark.value);
-                if hz >= 1000.0 {
-                    format!("{:.1}k", hz / 1000.0)
-                } else {
-                    format!("{hz:.0}")
-                }
-            })
-            .y_axis_formatter(|mark, _range| format!("{:+.0} dB", mark.value))
-            .show(ui, |plot_ui| {
-                plot_ui.hline(HLine::new(0.0).color(Color32::from_gray(90)).width(1.0_f32));
-                plot_ui.line(
-                    Line::new(composite_pts)
-                        .name("Composite EQ")
-                        .color(Color32::from_rgb(56, 189, 248))
-                        .width(2.5_f32),
-                );
-                plot_ui.points(
-                    Points::new(PlotPoints::from(node_pts.clone()))
-                        .name("EQ Nodes")
-                        .color(Color32::from_rgb(250, 204, 21))
-                        .radius(6.0_f32),
-                );
-
-                // Support dragging the active EQ node right on the frequency curve!
-                if plot_ui.response().drag_started() {
-                    if let Some(ptr) = plot_ui.pointer_coordinate() {
-                        if let Some((nearest_idx, _)) =
-                            node_pts.iter().enumerate().min_by(|a, b| {
-                                let da = (a.1[0] - ptr.x).hypot((a.1[1] - ptr.y) / 12.0);
-                                let db = (b.1[0] - ptr.x).hypot((b.1[1] - ptr.y) / 12.0);
-                                da.total_cmp(&db)
-                            })
-                        {
-                            self.selected_eq_band = nearest_idx;
-                        }
-                    }
-                }
-                if plot_ui.response().dragged() {
-                    if let Some(ptr) = plot_ui.pointer_coordinate() {
-                        if let Some(band) = self.profile.buses[bus_idx]
-                            .eq_bands
-                            .get_mut(self.selected_eq_band)
-                        {
-                            band.freq_hz = (10.0_f64.powf(ptr.x.clamp(log_min, log_max)) as f32)
-                                .clamp(20.0, 20_000.0);
-                            band.gain_db = (ptr.y as f32).clamp(-24.0, 24.0);
-                            eq_changed = true;
-                        }
-                    }
-                }
-            });
-        let _ = plot_resp;
-
-        ui.add_space(8.0);
-
-        // Per-band parameter strip
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(22, 29, 39))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(49, 61, 75)))
-            .rounding(egui::Rounding::same(7.0))
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                egui::ScrollArea::horizontal().show(ui, |ui| {
-                    egui::Grid::new("eq_bands_grid")
-                        .striped(true)
-                        .spacing([12.0, 8.0])
-                        .show(ui, |ui| {
-                            ui.strong("Band");
-                            ui.strong("On");
-                            ui.strong("Type");
-                            ui.strong("Frequency (Hz)");
-                            ui.strong("Gain (dB)");
-                            ui.strong("Q Factor");
-                            ui.end_row();
-
-                            for (idx, band) in
-                                self.profile.buses[bus_idx].eq_bands.iter_mut().enumerate()
-                            {
-                                let selected = idx == self.selected_eq_band;
-                                if ui
-                                    .selectable_label(selected, format!("B{}", idx + 1))
-                                    .clicked()
-                                {
-                                    self.selected_eq_band = idx;
-                                }
-                                eq_changed |= ui.checkbox(&mut band.enabled, "").changed();
-
-                                egui::ComboBox::from_id_salt(format!("eq_type_{bus_idx}_{idx}"))
-                                    .selected_text(format!("{:?}", band.filter_type))
-                                    .width(105.0)
-                                    .show_ui(ui, |ui| {
-                                        for ft in [
-                                            FilterType::PeakingEq,
-                                            FilterType::LowShelf,
-                                            FilterType::HighShelf,
-                                            FilterType::LowPass,
-                                            FilterType::HighPass,
-                                            FilterType::Notch,
-                                        ] {
-                                            if ui
-                                                .selectable_label(
-                                                    band.filter_type == ft,
-                                                    format!("{ft:?}"),
-                                                )
-                                                .clicked()
-                                            {
-                                                band.filter_type = ft;
-                                                eq_changed = true;
-                                            }
-                                        }
-                                    });
-
-                                eq_changed |= ui
-                                    .add(
-                                        egui::Slider::new(&mut band.freq_hz, 20.0..=20_000.0)
-                                            .logarithmic(true),
-                                    )
-                                    .changed();
-                                eq_changed |= ui
-                                    .add(egui::Slider::new(&mut band.gain_db, -24.0..=24.0))
-                                    .changed();
-                                eq_changed |= ui
-                                    .add(
-                                        egui::Slider::new(&mut band.q, 0.1..=18.0)
-                                            .logarithmic(true),
-                                    )
-                                    .changed();
-                                ui.end_row();
-                            }
-                        });
-                })
-            });
-
-        if eq_changed {
-            self.send_cmd(IpcCommand::SetEq {
-                bus_index: bus_idx,
-                bands: self.profile.buses[bus_idx].eq_bands.clone(),
-            });
+            WorkerEvent::EngineStatus(st) => {
+                self.engine_status = st;
+                self.status_dirty = true;
+            }
+            WorkerEvent::Profiles(list) => {
+                self.saved_profiles = list;
+                self.chrome_dirty = true;
+            }
+            WorkerEvent::Status(msg) => {
+                self.status_line = msg;
+                self.chrome_dirty = true;
+            }
         }
     }
 }
 
-impl eframe::App for SoundMasterApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_worker_events();
-        self.poll_tray_events(ctx);
+thread_local! {
+    static STATE: RefCell<Option<UiState>> = const { RefCell::new(None) };
+}
 
-        // Intercept OS window close button -> minimize to system tray instead of killing app.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit && self.tray.is_some()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.window_visible.store(false, Ordering::Relaxed);
+fn with_state<R>(f: impl FnOnce(&mut UiState) -> R) -> Option<R> {
+    STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        borrow.as_mut().map(f)
+    })
+}
+
+fn sync_vec_model<T: Clone + 'static>(model: &VecModel<T>, items: Vec<T>) {
+    if model.row_count() == items.len() {
+        for (idx, item) in items.into_iter().enumerate() {
+            model.set_row_data(idx, item);
         }
+    } else {
+        model.set_vec(items);
+    }
+}
 
-        self.draw_top_bar(ctx);
-        self.draw_sidebar(ctx);
+fn eq_curve_path(bands: &[EqBandParams], sample_rate: f32) -> SharedString {
+    let coeffs: Vec<BiquadCoeffs> = bands.iter().map(|b| b.to_coeffs(sample_rate)).collect();
+    let num_pts = 240usize;
+    let log_min = 20.0_f64.log10();
+    let log_max = 20_000.0_f64.log10();
 
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&self.status_line).small().weak());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(
-                            "Closing window minimizes to tray · Audio daemon runs independently",
-                        )
-                        .small()
-                        .weak(),
-                    );
-                });
-            });
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
-            ActiveTab::Dashboard => self.draw_dashboard(ui),
-            ActiveTab::RoutingMatrix => self.draw_routing_matrix(ui),
-            ActiveTab::ChannelStrips => self.draw_channel_strips(ui),
-            ActiveTab::ParametricEq => self.draw_parametric_eq(ui),
-        });
-
-        // Smooth meter refresh while visible; near-zero wakeups while hidden in tray.
-        if self.window_visible.load(Ordering::Relaxed) {
-            ctx.request_repaint_after(Duration::from_millis(50));
+    let mut path = String::with_capacity(num_pts * 18);
+    for i in 0..num_pts {
+        let t = i as f64 / (num_pts - 1) as f64;
+        let log_f = log_min + t * (log_max - log_min);
+        let f = 10.0_f64.powf(log_f) as f32;
+        let mut total_db = 0.0_f32;
+        for c in &coeffs {
+            total_db += c.magnitude_db(f, sample_rate);
+        }
+        let x = t * 1000.0;
+        let y = 500.0 - (f64::from(total_db.clamp(-24.0, 24.0)) / 24.0) * 500.0;
+        if i == 0 {
+            let _ = write!(path, "M {x:.2} {y:.2}");
         } else {
-            ctx.request_repaint_after(Duration::from_millis(500));
+            let _ = write!(path, " L {x:.2} {y:.2}");
         }
+    }
+    SharedString::from(path)
+}
+
+struct ChromeSnapshot {
+    connected: bool,
+    backend_name: SharedString,
+    sample_rate_text: SharedString,
+    status_line: SharedString,
+    section_title: SharedString,
+    active_view: i32,
+    sidebar_collapsed: bool,
+    save_name_input: SharedString,
+    profile_name: SharedString,
+    active_profile_index: i32,
+    bus_count: i32,
+    bus_labels: Vec<SharedString>,
+    devices: Vec<DeviceEntry>,
+    device_names: Vec<SharedString>,
+    saved_profiles: Vec<SharedString>,
+    label_model: Rc<VecModel<SharedString>>,
+    device_model: Rc<VecModel<DeviceEntry>>,
+    device_name_model: Rc<VecModel<SharedString>>,
+    saved_profile_model: Rc<VecModel<SharedString>>,
+}
+
+struct StatusSnapshot {
+    signal_path: i32,
+    test_tone_active: bool,
+    capture_device_name: SharedString,
+    capture_mode: SharedString,
+    intercepting_default: bool,
+    previous_default_device: SharedString,
+    capture_frames: i32,
+    non_silent_frames: i32,
+    active_sinks: i32,
+    render_frames: i32,
+    last_error: SharedString,
+}
+
+struct EqSnapshot {
+    selected_bus: i32,
+    selected_band: i32,
+    bands: Vec<EqBandData>,
+    curve: SharedString,
+    eq_model: Rc<VecModel<EqBandData>>,
+}
+
+fn to_i32(v: usize) -> i32 {
+    i32::try_from(v).unwrap_or(i32::MAX)
+}
+
+fn extract_chrome(st: &mut UiState) -> Option<ChromeSnapshot> {
+    if !st.chrome_dirty {
+        return None;
+    }
+    st.chrome_dirty = false;
+    let section_title = match st.active_view {
+        1 => "Routing",
+        2 => "Outputs",
+        3 => "Parametric EQ",
+        _ => "Dashboard",
+    };
+    let active_profile_index = st
+        .saved_profiles
+        .iter()
+        .position(|p| p == &st.profile.name)
+        .map_or(-1, to_i32);
+
+    let bus_labels: Vec<SharedString> = st
+        .profile
+        .buses
+        .iter()
+        .map(|b| SharedString::from(b.label.as_str()))
+        .collect();
+
+    let devices: Vec<DeviceEntry> = st
+        .devices
+        .iter()
+        .map(|d| DeviceEntry {
+            id: SharedString::from(d.id.as_str()),
+            name: SharedString::from(d.name.as_str()),
+            channels: i32::from(d.channels),
+            is_default: d.is_default,
+        })
+        .collect();
+
+    let mut device_names = Vec::with_capacity(st.devices.len() + 1);
+    device_names.push(SharedString::from("Unassigned"));
+    for d in &st.devices {
+        device_names.push(SharedString::from(d.name.as_str()));
+    }
+
+    let saved_profiles: Vec<SharedString> = st
+        .saved_profiles
+        .iter()
+        .map(|p| SharedString::from(p.as_str()))
+        .collect();
+
+    Some(ChromeSnapshot {
+        connected: st.connected,
+        backend_name: SharedString::from(st.backend_name.as_str()),
+        sample_rate_text: SharedString::from(format!("{} kHz", st.sample_rate / 1000)),
+        status_line: SharedString::from(st.status_line.as_str()),
+        section_title: SharedString::from(section_title),
+        active_view: st.active_view,
+        sidebar_collapsed: st.sidebar_collapsed,
+        save_name_input: SharedString::from(st.save_name_input.as_str()),
+        profile_name: SharedString::from(st.profile.name.as_str()),
+        active_profile_index,
+        bus_count: to_i32(st.profile.buses.len()),
+        bus_labels,
+        devices,
+        device_names,
+        saved_profiles,
+        label_model: st.label_model.clone(),
+        device_model: st.device_model.clone(),
+        device_name_model: st.device_name_model.clone(),
+        saved_profile_model: st.saved_profile_model.clone(),
+    })
+}
+
+fn extract_status(st: &mut UiState) -> Option<StatusSnapshot> {
+    if !st.status_dirty {
+        return None;
+    }
+    st.status_dirty = false;
+    let es = &st.engine_status;
+    let pipeline_live = st.connected
+        && es.capture_frames > 0
+        && es.active_sinks > 0
+        && es.render_frames > 0
+        && es.last_error.is_none();
+    let signal_path = if pipeline_live {
+        2
+    } else {
+        i32::from(st.connected)
+    };
+    Some(StatusSnapshot {
+        signal_path,
+        test_tone_active: es.test_tone_active,
+        capture_device_name: SharedString::from(es.capture_device_name.as_str()),
+        capture_mode: SharedString::from(es.capture_mode.as_str()),
+        intercepting_default: es.intercepting_default,
+        previous_default_device: SharedString::from(
+            es.previous_default_device_name.as_deref().unwrap_or(""),
+        ),
+        capture_frames: es.capture_frames.min(i32::MAX as u64) as i32,
+        non_silent_frames: es.non_silent_frames.min(i32::MAX as u64) as i32,
+        active_sinks: to_i32(es.active_sinks),
+        render_frames: es.render_frames.min(i32::MAX as u64) as i32,
+        last_error: SharedString::from(es.last_error.as_deref().unwrap_or("")),
+    })
+}
+
+fn extract_telemetry(st: &mut UiState, now: Instant) -> (Vec<BusStripData>, Rc<VecModel<BusStripData>>) {
+    let bus_len = st.profile.buses.len();
+    if st.peak_hold.len() != bus_len {
+        st.peak_hold.resize(bus_len, (-120.0, now));
+    }
+
+    let mut strips = Vec::with_capacity(bus_len);
+    for (idx, bus) in st.profile.buses.iter().enumerate() {
+        let tel = st.telemetry_for(idx);
+        let (prev_hold, prev_time) = st.peak_hold[idx];
+        let dt = now.duration_since(prev_time).as_secs_f32();
+        let decayed = prev_hold - 24.0 * dt;
+        let hold = if tel.peak_db >= decayed {
+            tel.peak_db
+        } else {
+            decayed.max(-120.0)
+        };
+        st.peak_hold[idx] = (hold, now);
+
+        let selected_dev = st.devices.iter().position(|d| d.id == bus.device_id);
+        let device_index = selected_dev.map_or(0, |i| to_i32(i + 1));
+        let max_channels = selected_dev
+            .map_or(2, |i| st.devices[i].channels)
+            .clamp(2, 8);
+        let delay_samples = ((bus.delay_ms * 0.001) * st.sample_rate as f32).round() as i32;
+
+        strips.push(BusStripData {
+            bus_index: to_i32(bus.bus_index),
+            label: SharedString::from(bus.label.as_str()),
+            device_id: SharedString::from(bus.device_id.as_str()),
+            device_index,
+            device_channel: i32::from(bus.device_channel),
+            max_channels: i32::from(max_channels),
+            gain_db: bus.gain_db,
+            mute: bus.mute,
+            solo: bus.solo,
+            phase_invert: bus.phase_invert,
+            delay_ms: bus.delay_ms,
+            delay_samples,
+            crossover_mode: crossover_mode_to_int(bus.crossover_mode),
+            crossover_order: crossover_order_to_int(bus.crossover_order),
+            crossover_freq_hz: bus.crossover_freq_hz,
+            peak_db: tel.peak_db,
+            rms_db: tel.rms_db,
+            peak_hold_db: hold,
+            drift_ppm: tel.drift_ppm as f32,
+            buffer_fill_pct: tel.buffer_fill_pct,
+            underruns: tel.underruns as i32,
+            route_count: to_i32(bus.routes.len()),
+        });
+    }
+    (strips, st.bus_model.clone())
+}
+
+fn extract_routing(st: &mut UiState) -> Option<(Vec<RouteCellData>, Rc<VecModel<RouteCellData>>)> {
+    if !st.routing_dirty {
+        return None;
+    }
+    st.routing_dirty = false;
+    let mut cells = Vec::with_capacity(INPUT_CHANNELS.len() * 16);
+    for (src_idx, &src_ch) in INPUT_CHANNELS.iter().enumerate() {
+        for bus_idx in 0..16 {
+            let route = st
+                .profile
+                .buses
+                .get(bus_idx)
+                .and_then(|b| b.routes.iter().find(|r| r.source == src_ch));
+            cells.push(match route {
+                Some(r) => RouteCellData {
+                    source_index: to_i32(src_idx),
+                    bus_index: to_i32(bus_idx),
+                    active: true,
+                    gain_db: r.gain_db,
+                    phase_invert: r.phase_invert,
+                },
+                None => RouteCellData {
+                    source_index: to_i32(src_idx),
+                    bus_index: to_i32(bus_idx),
+                    active: false,
+                    gain_db: 0.0,
+                    phase_invert: false,
+                },
+            });
+        }
+    }
+    Some((cells, st.route_model.clone()))
+}
+
+fn extract_eq(st: &mut UiState) -> Option<EqSnapshot> {
+    if !st.eq_dirty {
+        return None;
+    }
+    st.eq_dirty = false;
+    let bus_idx = st
+        .selected_eq_bus
+        .min(st.profile.buses.len().saturating_sub(1));
+    let bands_slice = st
+        .profile
+        .buses
+        .get(bus_idx)
+        .map_or(&[][..], |b| b.eq_bands.as_slice());
+
+    let log_min = 20.0_f32.log10();
+    let log_span = 20_000.0_f32.log10() - log_min;
+    let bands: Vec<EqBandData> = bands_slice
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let x = ((b.freq_hz.clamp(20.0, 20_000.0).log10() - log_min) / log_span)
+                .clamp(0.0, 1.0);
+            let y = ((24.0 - b.gain_db.clamp(-24.0, 24.0)) / 48.0).clamp(0.0, 1.0);
+            EqBandData {
+                index: to_i32(i),
+                enabled: b.enabled,
+                filter_type: filter_type_to_index(b.filter_type),
+                freq_hz: b.freq_hz,
+                gain_db: b.gain_db,
+                q: b.q,
+                selected: i == st.selected_eq_band,
+                x,
+                y,
+            }
+        })
+        .collect();
+
+    let curve = eq_curve_path(bands_slice, st.sample_rate as f32);
+    Some(EqSnapshot {
+        selected_bus: to_i32(bus_idx),
+        selected_band: to_i32(st.selected_eq_band),
+        bands,
+        curve,
+        eq_model: st.eq_model.clone(),
+    })
+}
+
+fn push_all(ui: &MainWindow) {
+    let now = Instant::now();
+
+    // Extract all snapshots while borrowing STATE, then drop the borrow before
+    // invoking any Slint property setters or VecModel updates.
+    let extracted = with_state(|st| {
+        (
+            extract_chrome(st),
+            extract_status(st),
+            extract_telemetry(st, now),
+            extract_routing(st),
+            extract_eq(st),
+        )
+    });
+
+    let Some((chrome, engine_status, (strips, bus_model), routing, eq)) = extracted else {
+        return;
+    };
+
+    if let Some(c) = chrome {
+        ui.set_connected(c.connected);
+        ui.set_backend_name(c.backend_name);
+        ui.set_sample_rate_text(c.sample_rate_text);
+        ui.set_status_line(c.status_line);
+        ui.set_section_title(c.section_title);
+        ui.set_active_view(c.active_view);
+        ui.set_sidebar_collapsed(c.sidebar_collapsed);
+        ui.set_save_name_input(c.save_name_input);
+        ui.set_profile_name(c.profile_name);
+        ui.set_active_profile_index(c.active_profile_index);
+        ui.set_bus_count(c.bus_count);
+        sync_vec_model(&c.label_model, c.bus_labels);
+        sync_vec_model(&c.device_model, c.devices);
+        sync_vec_model(&c.device_name_model, c.device_names);
+        sync_vec_model(&c.saved_profile_model, c.saved_profiles);
+    }
+
+    if let Some(es) = engine_status {
+        ui.set_signal_path(es.signal_path);
+        ui.set_test_tone_active(es.test_tone_active);
+        ui.set_capture_device_name(es.capture_device_name);
+        ui.set_capture_mode(es.capture_mode);
+        ui.set_intercepting_default(es.intercepting_default);
+        ui.set_previous_default_device(es.previous_default_device);
+        ui.set_capture_frames(es.capture_frames);
+        ui.set_non_silent_frames(es.non_silent_frames);
+        ui.set_active_sinks(es.active_sinks);
+        ui.set_render_frames(es.render_frames);
+        ui.set_last_error(es.last_error);
+    }
+
+    sync_vec_model(&bus_model, strips);
+
+    if let Some((cells, route_model)) = routing {
+        sync_vec_model(&route_model, cells);
+    }
+
+    if let Some(eq) = eq {
+        ui.set_selected_eq_bus(eq.selected_bus);
+        ui.set_selected_eq_band(eq.selected_band);
+        ui.set_eq_curve(eq.curve);
+        sync_vec_model(&eq.eq_model, eq.bands);
     }
 }
 
-fn main() -> eframe::Result {
+fn spawn_event_forwarder(evt_rx: Receiver<WorkerEvent>, weak: Weak<MainWindow>) {
+    thread::Builder::new()
+        .name("ui-evt-forwarder".to_string())
+        .spawn(move || {
+            while let Ok(evt) = evt_rx.recv() {
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    with_state(|st| st.apply_event(evt));
+                    push_all(&ui);
+                });
+            }
+        })
+        .expect("spawn UI event forwarder thread");
+}
+
+fn install_tray_timer(
+    ui: &MainWindow,
+    tray: Rc<RefCell<Option<TrayState>>>,
+    window_visible: Arc<AtomicBool>,
+    allow_quit: Arc<AtomicBool>,
+) -> Timer {
+    let weak = ui.as_weak();
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+        let ids = {
+            let borrow = tray.borrow();
+            borrow
+                .as_ref()
+                .map(|t| (t.show_id.clone(), t.refresh_id.clone(), t.quit_id.clone()))
+        };
+        let Some((show_id, refresh_id, quit_id)) = ids else {
+            return;
+        };
+
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            if event.id == show_id {
+                window_visible.store(true, Ordering::Relaxed);
+                if let Some(win) = weak.upgrade() {
+                    let _ = win.show();
+                }
+            } else if event.id == refresh_id {
+                with_state(|st| st.send_cmd(IpcCommand::GetDevices));
+            } else if event.id == quit_id {
+                allow_quit.store(true, Ordering::Relaxed);
+                let _ = slint::quit_event_loop();
+            }
+        }
+    });
+    timer
+}
+
+fn wire_callbacks(ui: &MainWindow, allow_quit: &Arc<AtomicBool>) {
+    let weak = ui.as_weak();
+    ui.on_refresh_devices(move || {
+        with_state(|st| st.send_cmd(IpcCommand::GetDevices));
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    ui.on_reconnect(|| {
+        with_state(|st| {
+            let _ = st.ipc_tx.send(WorkerRequest::Reconnect);
+        });
+    });
+
+    let quit_flag = Arc::clone(allow_quit);
+    ui.on_quit_app(move || {
+        quit_flag.store(true, Ordering::Relaxed);
+        let _ = slint::quit_event_loop();
+    });
+
+    let weak = ui.as_weak();
+    ui.on_navigate(move |view_idx| {
+        with_state(|st| {
+            st.active_view = view_idx;
+            st.chrome_dirty = true;
+            if view_idx == 3 {
+                st.eq_dirty = true;
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_toggle_sidebar(move || {
+        with_state(|st| {
+            st.sidebar_collapsed = !st.sidebar_collapsed;
+            st.chrome_dirty = true;
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    ui.on_save_profile(|name| {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            let owned = trimmed.to_owned();
+            with_state(|st| st.send_cmd(IpcCommand::SaveProfile { name: owned }));
+        }
+    });
+
+    ui.on_load_profile(|name| {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            let owned = trimmed.to_owned();
+            with_state(|st| st.send_cmd(IpcCommand::LoadProfile { name: owned }));
+        }
+    });
+
+    ui.on_run_test_tone(|| {
+        with_state(|st| st.send_cmd(IpcCommand::RunConnectivityTest));
+    });
+
+    ui.on_set_intercept(|enabled| {
+        with_state(|st| st.send_cmd(IpcCommand::SetInterceptDefault { enabled }));
+    });
+
+    let weak = ui.as_weak();
+    ui.on_add_bus(move || {
+        with_state(|st| {
+            if st.profile.buses.len() < 16 {
+                let idx = st.profile.buses.len();
+                st.profile.buses.push(OutputBusProfile {
+                    bus_index: idx,
+                    label: format!("Aux Out {}", idx + 1),
+                    device_id: String::new(),
+                    device_channel: 0,
+                    routes: vec![RouteConfig::new(InputChannel::MonoSum)],
+                    eq_bands: OutputBusProfile::default_eq_bands(),
+                    crossover_mode: CrossoverMode::Bypass,
+                    crossover_order: CrossoverOrder::Lr4,
+                    crossover_freq_hz: 80.0,
+                    delay_ms: 0.0,
+                    gain_db: 0.0,
+                    mute: false,
+                    solo: false,
+                    phase_invert: false,
+                });
+                st.chrome_dirty = true;
+                st.routing_dirty = true;
+                st.send_cmd(IpcCommand::SetProfile(st.profile.clone()));
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    wire_routing_callbacks(ui);
+    wire_output_callbacks(ui);
+    wire_eq_callbacks(ui);
+}
+
+fn wire_routing_callbacks(ui: &MainWindow) {
+    let weak = ui.as_weak();
+    ui.on_set_route(move |bus_idx, src_idx, active| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            let Some(&src_ch) = usize::try_from(src_idx)
+                .ok()
+                .and_then(|i| INPUT_CHANNELS.get(i))
+            else {
+                return;
+            };
+            let Some(bus) = st.profile.buses.get_mut(bus_u) else {
+                return;
+            };
+            let existing = bus.routes.iter().position(|r| r.source == src_ch);
+            if active && existing.is_none() {
+                bus.routes.push(RouteConfig::new(src_ch));
+            } else if !active {
+                if let Some(pos) = existing {
+                    bus.routes.remove(pos);
+                }
+            }
+            let routes = bus.routes.clone();
+            st.routing_dirty = true;
+            st.send_cmd(IpcCommand::SetRouting {
+                bus_index: bus_u,
+                routes,
+            });
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_route_gain(move |bus_idx, src_idx, gain_db| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            let Some(&src_ch) = usize::try_from(src_idx)
+                .ok()
+                .and_then(|i| INPUT_CHANNELS.get(i))
+            else {
+                return;
+            };
+            let Some(bus) = st.profile.buses.get_mut(bus_u) else {
+                return;
+            };
+            if let Some(route) = bus.routes.iter_mut().find(|r| r.source == src_ch) {
+                route.gain_db = gain_db.clamp(-60.0, 12.0);
+                let routes = bus.routes.clone();
+                st.routing_dirty = true;
+                st.send_cmd(IpcCommand::SetRouting {
+                    bus_index: bus_u,
+                    routes,
+                });
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_route_phase(move |bus_idx, src_idx, phase_invert| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            let Some(&src_ch) = usize::try_from(src_idx)
+                .ok()
+                .and_then(|i| INPUT_CHANNELS.get(i))
+            else {
+                return;
+            };
+            let Some(bus) = st.profile.buses.get_mut(bus_u) else {
+                return;
+            };
+            if let Some(route) = bus.routes.iter_mut().find(|r| r.source == src_ch) {
+                route.phase_invert = phase_invert;
+                let routes = bus.routes.clone();
+                st.routing_dirty = true;
+                st.send_cmd(IpcCommand::SetRouting {
+                    bus_index: bus_u,
+                    routes,
+                });
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+}
+
+fn wire_output_callbacks(ui: &MainWindow) {
+    wire_output_level_callbacks(ui);
+    wire_output_dsp_callbacks(ui);
+}
+
+fn wire_output_level_callbacks(ui: &MainWindow) {
+    let weak = ui.as_weak();
+    ui.on_set_bus_device(move |bus_idx, device_id, channel| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            let max_ch = st
+                .devices
+                .iter()
+                .find(|d| d.id == device_id.as_str())
+                .map_or(2, |d| d.channels)
+                .clamp(2, 8);
+            let clamped_ch = (channel.max(0) as u16).min(max_ch.saturating_sub(1));
+            let Some(bus) = st.profile.buses.get_mut(bus_u) else {
+                return;
+            };
+            bus.device_id = device_id.to_string();
+            bus.device_channel = clamped_ch;
+            let config = bus.clone();
+            st.send_cmd(IpcCommand::SetBusConfig {
+                bus_index: bus_u,
+                config,
+            });
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_gain(move |bus_idx, gain_db| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            let clamped = gain_db.clamp(-60.0, 12.0);
+            if let Some(bus) = st.profile.buses.get_mut(bus_u) {
+                bus.gain_db = clamped;
+                st.send_cmd(IpcCommand::SetGain {
+                    bus_index: bus_u,
+                    gain_db: clamped,
+                });
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_mute(move |bus_idx, mute| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            if let Some(bus) = st.profile.buses.get_mut(bus_u) {
+                bus.mute = mute;
+                st.send_cmd(IpcCommand::SetMute {
+                    bus_index: bus_u,
+                    mute,
+                });
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_solo(move |bus_idx, solo| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            if let Some(bus) = st.profile.buses.get_mut(bus_u) {
+                bus.solo = solo;
+                st.send_cmd(IpcCommand::SetSolo {
+                    bus_index: bus_u,
+                    solo,
+                });
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_phase(move |bus_idx, phase_invert| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            if let Some(bus) = st.profile.buses.get_mut(bus_u) {
+                bus.phase_invert = phase_invert;
+                let config = bus.clone();
+                st.send_cmd(IpcCommand::SetBusConfig {
+                    bus_index: bus_u,
+                    config,
+                });
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+}
+
+fn wire_output_dsp_callbacks(ui: &MainWindow) {
+
+    let weak = ui.as_weak();
+    ui.on_set_delay(move |bus_idx, delay_ms| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            let clamped = delay_ms.clamp(0.0, 2000.0);
+            if let Some(bus) = st.profile.buses.get_mut(bus_u) {
+                bus.delay_ms = clamped;
+                st.send_cmd(IpcCommand::SetDelay {
+                    bus_index: bus_u,
+                    delay_ms: clamped,
+                });
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_crossover(move |bus_idx, mode, order, freq_hz| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            let xo_mode = int_to_crossover_mode(mode);
+            let xo_order = int_to_crossover_order(order);
+            let clamped_freq = freq_hz.clamp(40.0, 200.0);
+            if let Some(bus) = st.profile.buses.get_mut(bus_u) {
+                bus.crossover_mode = xo_mode;
+                bus.crossover_order = xo_order;
+                bus.crossover_freq_hz = clamped_freq;
+                st.send_cmd(IpcCommand::SetCrossover {
+                    bus_index: bus_u,
+                    mode: xo_mode,
+                    order: xo_order,
+                    frequency_hz: clamped_freq,
+                });
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+}
+
+fn wire_eq_callbacks(ui: &MainWindow) {
+    let weak = ui.as_weak();
+    ui.on_select_eq_bus(move |bus_idx| {
+        with_state(|st| {
+            if let Ok(bus_u) = usize::try_from(bus_idx) {
+                if bus_u < st.profile.buses.len() {
+                    st.selected_eq_bus = bus_u;
+                    st.selected_eq_band = 0;
+                    st.eq_dirty = true;
+                }
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_select_eq_band(move |band_idx| {
+        with_state(|st| {
+            if let Ok(band_u) = usize::try_from(band_idx) {
+                st.selected_eq_band = band_u;
+                st.eq_dirty = true;
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_eq_band(move |bus_idx, band_idx, enabled, ft, freq_hz, gain_db, q| {
+        with_state(|st| {
+            let (Ok(bus_u), Ok(band_u)) = (usize::try_from(bus_idx), usize::try_from(band_idx))
+            else {
+                return;
+            };
+            let Some(bus) = st.profile.buses.get_mut(bus_u) else {
+                return;
+            };
+            let Some(band) = bus.eq_bands.get_mut(band_u) else {
+                return;
+            };
+            band.enabled = enabled;
+            band.filter_type = index_to_filter_type(ft);
+            band.freq_hz = freq_hz.clamp(20.0, 20_000.0);
+            band.gain_db = gain_db.clamp(-24.0, 24.0);
+            band.q = q.clamp(0.1, 18.0);
+            let bands = bus.eq_bands.clone();
+            st.eq_dirty = true;
+            st.send_cmd(IpcCommand::SetEq {
+                bus_index: bus_u,
+                bands,
+            });
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_flatten_eq(move |bus_idx| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            let Some(bus) = st.profile.buses.get_mut(bus_u) else {
+                return;
+            };
+            for band in &mut bus.eq_bands {
+                band.gain_db = 0.0;
+            }
+            let bands = bus.eq_bands.clone();
+            st.eq_dirty = true;
+            st.send_cmd(IpcCommand::SetEq {
+                bus_index: bus_u,
+                bands,
+            });
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+}
+
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1445,18 +1377,39 @@ fn main() -> eframe::Result {
         )
         .init();
 
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("SoundMaster — Virtual Audio Router & DSP")
-            .with_inner_size([1120.0, 680.0])
-            .with_min_inner_size([840.0, 520.0])
-            .with_icon(load_icon_data().expect("failed to load embedded application icon")),
-        ..Default::default()
-    };
+    let window_visible = Arc::new(AtomicBool::new(true));
+    let allow_quit = Arc::new(AtomicBool::new(false));
 
-    eframe::run_native(
-        "SoundMaster",
-        native_options,
-        Box::new(|cc| Ok(Box::new(SoundMasterApp::new(cc)))),
-    )
+    let ui = MainWindow::new()?;
+    let tray = Rc::new(RefCell::new(TrayState::try_new()));
+    let (ipc_tx, evt_rx) = spawn_ipc_worker(Arc::clone(&window_visible));
+
+    STATE.with(|cell| {
+        *cell.borrow_mut() = Some(UiState::new(ipc_tx, &ui));
+    });
+
+    wire_callbacks(&ui, &allow_quit);
+    push_all(&ui);
+    spawn_event_forwarder(evt_rx, ui.as_weak());
+    let _tray_timer = install_tray_timer(
+        &ui,
+        Rc::clone(&tray),
+        Arc::clone(&window_visible),
+        Arc::clone(&allow_quit),
+    );
+
+    let vis_close = Arc::clone(&window_visible);
+    let quit_close = Arc::clone(&allow_quit);
+    ui.window().on_close_requested(move || {
+        if quit_close.load(Ordering::Relaxed) {
+            let _ = slint::quit_event_loop();
+        } else {
+            vis_close.store(false, Ordering::Relaxed);
+        }
+        CloseRequestResponse::HideWindow
+    });
+
+    ui.show()?;
+    slint::run_event_loop_until_quit()?;
+    Ok(())
 }
