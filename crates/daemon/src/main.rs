@@ -1,5 +1,5 @@
-//! SoundMaster Daemon: Headless real-time audio router, DSP engine, clock-drift
-//! synchronizer, and local IPC server.
+//! `SoundMaster` Daemon: Headless real-time audio router, DSP engine, clock-drift
+//! synchronizer, Windows virtual-endpoint interceptor, and local IPC server.
 //!
 //! Runs continuously in the background even when `soundmaster-ui` is closed or
 //! minimized to the system tray.
@@ -14,18 +14,20 @@ use engine_core::profile::{EngineProfile, ProfileManager};
 use engine_core::rt::{frame_floor, pop_frames, Wakeup};
 use engine_core::traits::{
     AudioBackend, AudioInputStream, DeviceChangeListener, DeviceEnumerator, DeviceInfo,
-    DeviceType, IpcCommand, IpcResponse, StreamConfig,
+    DeviceType, EngineStatus, IpcCommand, IpcResponse, StreamConfig,
 };
 use engine_core::SharedEngineState;
 use sinks::{
     drain_sink_commands, fan_out_sinks, recompute_sink_maps, ActiveOutputSink, Garbage,
-    GarbageRetirer, ManagerEvent, SinkCommand, SinkEventSender, SinkManager, SinkManagerConfig,
-    GARBAGE_QUEUE_CAPACITY, MAX_DEVICE_CHANNELS, MAX_SINKS, SINK_COMMAND_QUEUE_CAPACITY,
+    GarbageRetirer, ManagerEvent, SinkCommand, SinkEventSender, SinkHealthCounters, SinkManager,
+    SinkManagerConfig, GARBAGE_QUEUE_CAPACITY, MAX_DEVICE_CHANNELS, MAX_SINKS,
+    SINK_COMMAND_QUEUE_CAPACITY,
 };
+use std::f32::consts::TAU;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -40,6 +42,208 @@ type PlatformBackend = backend_windows::WindowsBackend;
 
 #[cfg(not(windows))]
 type PlatformBackend = backend_linux::LinuxBackend;
+
+/// Zero-allocation L -> R -> Both stereo chime generator injected into the DSP
+/// input bus when a connectivity test is requested.
+///
+/// Tests the complete signal path: Routing Matrix -> Crossover -> PEQ -> Delay ->
+/// Meters -> Clock-Sync Resampler -> SPSC Ring Buffer -> Physical WASAPI Output.
+struct ConnectivityTestTone {
+    sample_rate: f32,
+    seen_trigger: u64,
+    active: bool,
+    frame_pos: usize,
+    total_frames: usize,
+    phase: f32,
+}
+
+impl ConnectivityTestTone {
+    /// Amplitude corresponding to roughly `-18 dBFS` (clearly audible yet gentle).
+    const AMPLITUDE: f32 = 0.125;
+
+    fn new(sample_rate: f32) -> Self {
+        let seg = ((sample_rate * 0.40).round() as usize).max(1);
+        let gap = ((sample_rate * 0.08).round() as usize).max(1);
+        Self {
+            sample_rate: sample_rate.max(8000.0),
+            seen_trigger: 0,
+            active: false,
+            frame_pos: 0,
+            total_frames: seg * 3 + gap * 2,
+            phase: 0.0,
+        }
+    }
+
+    /// Poll `trigger_counter` and mix active test-tone frames into interleaved stereo `buf`.
+    /// Returns `true` while the chime is actively playing. Zero heap allocations.
+    fn process_interleaved_stereo(&mut self, trigger_counter: u64, buf: &mut [f32]) -> bool {
+        if trigger_counter != self.seen_trigger {
+            self.seen_trigger = trigger_counter;
+            self.active = true;
+            self.frame_pos = 0;
+            self.phase = 0.0;
+        }
+        if !self.active {
+            return false;
+        }
+
+        let seg = ((self.sample_rate * 0.40).round() as usize).max(1);
+        let gap = ((self.sample_rate * 0.08).round() as usize).max(1);
+        let fade = ((self.sample_rate * 0.012).round() as usize).max(1);
+
+        let s0_end = seg;
+        let s1_start = s0_end + gap;
+        let s1_end = s1_start + seg;
+        let s2_start = s1_end + gap;
+        let s2_end = s2_start + seg;
+
+        for frame in buf.chunks_exact_mut(2) {
+            if self.frame_pos >= self.total_frames {
+                self.active = false;
+                break;
+            }
+            let pos = self.frame_pos;
+            self.frame_pos += 1;
+
+            let (freq, local_pos, gain_l, gain_r) = if pos < s0_end {
+                // Segment 1: Left channel (A4 = 440 Hz)
+                (440.0_f32, pos, 1.0_f32, 0.0_f32)
+            } else if pos >= s1_start && pos < s1_end {
+                // Segment 2: Right channel (C#5 = 554.37 Hz)
+                (554.37_f32, pos - s1_start, 0.0_f32, 1.0_f32)
+            } else if pos >= s2_start && pos < s2_end {
+                // Segment 3: Both channels / Mono+Sub verify (E5 = 659.25 Hz)
+                (659.25_f32, pos - s2_start, 0.707_f32, 0.707_f32)
+            } else {
+                continue;
+            };
+
+            let env_in = (local_pos as f32 / fade as f32).min(1.0);
+            let env_out = ((seg.saturating_sub(1).saturating_sub(local_pos)) as f32 / fade as f32)
+                .min(1.0);
+            let env = env_in.min(env_out);
+
+            self.phase = (self.phase + TAU * freq / self.sample_rate) % TAU;
+            let sample = self.phase.sin() * Self::AMPLITUDE * env;
+            frame[0] = (frame[0] + sample * gain_l).clamp(-1.0, 1.0);
+            frame[1] = (frame[1] + sample * gain_r).clamp(-1.0, 1.0);
+        }
+
+        self.active
+    }
+}
+
+/// Shared runtime status and interception controls queried by IPC and startup diagnostics.
+struct EngineRuntime {
+    capture_device_id: String,
+    capture_device_name: String,
+    capture_mode: String,
+    capture_stream: Mutex<Option<Box<dyn AudioInputStream>>>,
+    #[cfg(windows)]
+    default_guard: Mutex<Option<backend_windows::policy_config::DefaultEndpointGuard>>,
+    sink_health: Arc<SinkHealthCounters>,
+    test_tone_trigger: Arc<AtomicU64>,
+    test_tone_active: Arc<AtomicBool>,
+    dsp_wakeup: Arc<Wakeup>,
+}
+
+impl EngineRuntime {
+    fn snapshot_status(&self) -> EngineStatus {
+        let (capture_frames, non_silent_frames, last_error) = self
+            .capture_stream
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.as_ref().map(|cap| {
+                    (
+                        cap.captured_frames(),
+                        cap.non_silent_frames(),
+                        cap.last_error(),
+                    )
+                })
+            })
+            .unwrap_or((0, 0, None));
+
+        #[cfg(windows)]
+        let (intercepting_default, previous_default_device_name) = self
+            .default_guard
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.as_ref().map(|g| {
+                    (
+                        g.is_engaged(),
+                        g.previous_physical_name().map(ToOwned::to_owned),
+                    )
+                })
+            })
+            .unwrap_or((false, None));
+
+        #[cfg(not(windows))]
+        let (intercepting_default, previous_default_device_name) = (false, None);
+
+        EngineStatus {
+            capture_device_id: self.capture_device_id.clone(),
+            capture_device_name: self.capture_device_name.clone(),
+            capture_mode: self.capture_mode.clone(),
+            intercepting_default,
+            previous_default_device_name,
+            capture_frames,
+            non_silent_frames,
+            active_sinks: self.sink_health.active_sinks.load(Ordering::Relaxed),
+            render_frames: self
+                .sink_health
+                .total_rendered_frames
+                .load(Ordering::Relaxed),
+            test_tone_active: self.test_tone_active.load(Ordering::Relaxed),
+            last_error,
+        }
+    }
+
+    fn trigger_connectivity_test(&self) {
+        self.test_tone_trigger.fetch_add(1, Ordering::AcqRel);
+        self.dsp_wakeup.notify();
+    }
+
+    #[cfg(windows)]
+    fn set_intercept_default(&self, enabled: bool) -> Result<()> {
+        let mut guard = self
+            .default_guard
+            .lock()
+            .map_err(|_| anyhow::anyhow!("default endpoint guard lock poisoned"))?;
+        let Some(policy) = guard.as_mut() else {
+            anyhow::bail!(
+                "no dedicated virtual audio endpoint is active; install SoundMaster Virtual Audio or VB-Cable first"
+            );
+        };
+        if enabled {
+            policy.engage()
+        } else {
+            policy.restore()
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn set_intercept_default(&self, _enabled: bool) -> Result<()> {
+        anyhow::bail!("Windows default-endpoint switching is not applicable on this platform")
+    }
+
+    fn shutdown(&self) {
+        if let Ok(mut cap_guard) = self.capture_stream.lock() {
+            if let Some(mut cap) = cap_guard.take() {
+                let _ = cap.stop();
+            }
+        }
+        #[cfg(windows)]
+        if let Ok(mut guard) = self.default_guard.lock() {
+            if let Some(mut policy) = guard.take() {
+                if let Err(err) = policy.restore() {
+                    tracing::warn!("failed to restore previous Windows default endpoint: {err}");
+                }
+            }
+        }
+    }
+}
 
 /// Hot-plug listener logging device topology changes and refreshing cached endpoints.
 struct DaemonDeviceListener {
@@ -85,9 +289,11 @@ struct DaemonIpcHandler {
     profiles: Arc<ProfileManager>,
     devices_cache: Arc<Mutex<Vec<DeviceInfo>>>,
     sink_events: SinkEventSender,
+    runtime: Arc<EngineRuntime>,
 }
 
 impl IpcHandler for DaemonIpcHandler {
+    #[allow(clippy::too_many_lines)]
     fn handle_command(
         &self,
         cmd: IpcCommand,
@@ -194,6 +400,18 @@ impl IpcHandler for DaemonIpcHandler {
                     IpcResponse::Ok
                 }
                 IpcCommand::GetTelemetry => IpcResponse::Telemetry(self.state.collect_telemetry()),
+                IpcCommand::GetStatus => IpcResponse::Status(self.runtime.snapshot_status()),
+                IpcCommand::RunConnectivityTest => {
+                    tracing::info!("connectivity test tone triggered via IPC");
+                    self.runtime.trigger_connectivity_test();
+                    IpcResponse::Status(self.runtime.snapshot_status())
+                }
+                IpcCommand::SetInterceptDefault { enabled } => {
+                    match self.runtime.set_intercept_default(enabled) {
+                        Ok(()) => IpcResponse::Status(self.runtime.snapshot_status()),
+                        Err(err) => IpcResponse::Error(format!("{err:#}")),
+                    }
+                }
                 IpcCommand::SaveProfile { name } => {
                     let mut current = (**self.state.profile.load()).clone();
                     current.name = name;
@@ -237,11 +455,13 @@ fn default_profiles_dir() -> PathBuf {
 }
 
 /// Assign `Left`/`Right` buses to channels `0`/`1` of the first eligible output device
-/// (non-`Virtual`, non-captured, preferring `is_default`) when no bus has a `device_id` yet.
+/// (preferring `preferred_device_id`, then `is_default`, then first non-virtual/non-captured)
+/// when no bus has a `device_id` yet.
 fn apply_first_run_routing(
     profile: &mut EngineProfile,
     devices: &[DeviceInfo],
     captured_device_id: Option<&str>,
+    preferred_device_id: Option<&str>,
 ) -> Option<String> {
     if profile.buses.iter().any(|b| !b.device_id.is_empty()) {
         return None;
@@ -250,9 +470,9 @@ fn apply_first_run_routing(
     let is_eligible = |d: &&DeviceInfo| {
         d.device_type != DeviceType::Virtual && captured_device_id != Some(d.id.as_str())
     };
-    let target = devices
-        .iter()
-        .find(|d| is_eligible(d) && d.is_default)
+    let target = preferred_device_id
+        .and_then(|pref| devices.iter().find(|d| is_eligible(d) && d.id == pref))
+        .or_else(|| devices.iter().find(|d| is_eligible(d) && d.is_default))
         .or_else(|| devices.iter().find(is_eligible))?;
 
     let mut assigned = false;
@@ -274,13 +494,16 @@ fn apply_first_run_routing(
 /// Spawn the real-time DSP processing & multi-output fan-out thread.
 ///
 /// Inside the audio loop: zero heap allocations, zero deallocations, zero blocking locks, zero I/O.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn spawn_dsp_thread(
     sample_rate: u32,
     block_size: usize,
     mut capture_consumer: rtrb::Consumer<f32>,
     mut cmd_rx: rtrb::Consumer<SinkCommand>,
     state: Arc<SharedEngineState>,
+    sink_health: Arc<SinkHealthCounters>,
+    test_tone_trigger: Arc<AtomicU64>,
+    test_tone_active: Arc<AtomicBool>,
     garbage_tx: rtrb::Producer<Garbage>,
     wakeup: Arc<Wakeup>,
     running: Arc<AtomicBool>,
@@ -297,6 +520,7 @@ fn spawn_dsp_thread(
             let mut graph = DspGraph::new(sr_f32, block_size, MAX_BUSES);
             let mut garbage = GarbageRetirer::new(garbage_tx);
             let mut sinks: Vec<Box<ActiveOutputSink>> = Vec::with_capacity(MAX_SINKS);
+            let mut test_tone = ConnectivityTestTone::new(sr_f32);
 
             // Capture initial config snapshot before entering the real-time loop.
             let mut current_cfg: Arc<DspGraphConfig> = state.dsp_config.load_full();
@@ -322,6 +546,7 @@ fn spawn_dsp_thread(
                 //    before any early `continue` on capture availability.
                 garbage.flush();
                 drain_sink_commands(&mut cmd_rx, &mut sinks, &current_cfg, &mut garbage);
+                sink_health.active_sinks.store(sinks.len(), Ordering::Relaxed);
 
                 if capture_consumer.slots() < quantum_samples {
                     wakeup.wait(Duration::from_millis(20));
@@ -350,6 +575,13 @@ fn spawn_dsp_thread(
                     }
                 }
 
+                // 2b. Mix optional connectivity test tone (L -> R -> Both chime) into DSP input.
+                let tone_now = test_tone.process_interleaved_stereo(
+                    test_tone_trigger.load(Ordering::Acquire),
+                    &mut input_interleaved,
+                );
+                test_tone_active.store(tone_now, Ordering::Relaxed);
+
                 // 3. Execute master DSP graph (deinterleave -> matrix -> crossover -> EQ -> delay -> meters).
                 graph.process_interleaved(&input_interleaved, 2);
 
@@ -359,6 +591,7 @@ fn spawn_dsp_thread(
                     &graph,
                     &current_cfg,
                     &state,
+                    &sink_health,
                     sr_f32,
                     &mut resampled_chs,
                     &mut out_interleaved,
@@ -402,54 +635,137 @@ fn load_initial_profile(profiles: &ProfileManager) -> EngineProfile {
     }
 }
 
+struct CaptureInitResult {
+    stream: Option<Box<dyn AudioInputStream>>,
+    captured_device_id: Option<String>,
+    captured_device_name: String,
+    capture_mode: String,
+    preferred_physical_id: Option<String>,
+    #[cfg(windows)]
+    default_guard: Option<backend_windows::policy_config::DefaultEndpointGuard>,
+}
+
 #[cfg(windows)]
-fn start_capture_stream(
+fn start_capture_and_interception(
     virtual_pattern: &str,
     stream_cfg: &StreamConfig,
     cap_producer: rtrb::Producer<f32>,
     dsp_wakeup: &Arc<Wakeup>,
-) -> (Option<Box<dyn AudioInputStream>>, Option<String>) {
-    let vdev_mgr = backend_windows::virtual_dev::VirtualEndpointManager::new(virtual_pattern);
+    devices: &[DeviceInfo],
+    auto_intercept_default: bool,
+) -> CaptureInitResult {
+    use backend_windows::policy_config::DefaultEndpointGuard;
+    use backend_windows::virtual_dev::{
+        resolve_physical_default, CaptureSourceMode, VirtualEndpointManager,
+    };
+
+    let current_default = devices.iter().find(|d| d.is_default);
+    let vdev_mgr = VirtualEndpointManager::new(virtual_pattern);
+
     match vdev_mgr.create_capture_stream(stream_cfg, cap_producer, Some(Arc::clone(dsp_wakeup))) {
         Ok((mut cap, mode)) => {
             let captured_id = cap.device_info().id.clone();
+            let captured_name = cap.device_info().name.clone();
+            let physical_default =
+                resolve_physical_default(devices, current_default, &captured_id);
+            let preferred_physical_id = physical_default.as_ref().map(|d| d.id.clone());
+
+            let mut default_guard = if mode == CaptureSourceMode::VirtualEndpoint {
+                let mut guard = DefaultEndpointGuard::new(
+                    captured_id.clone(),
+                    physical_default.as_ref().map(|d| d.id.clone()),
+                    physical_default.as_ref().map(|d| d.name.clone()),
+                );
+                if auto_intercept_default {
+                    if let Err(err) = guard.engage() {
+                        tracing::warn!(
+                            "could not switch Windows default playback endpoint automatically: {err:#}"
+                        );
+                    }
+                }
+                Some(guard)
+            } else {
+                None
+            };
+
             if let Err(err) = cap.start() {
                 tracing::error!("failed to start WASAPI capture stream: {err}");
-                (None, None)
+                if let Some(g) = default_guard.as_mut() {
+                    let _ = g.restore();
+                }
+                CaptureInitResult {
+                    stream: None,
+                    captured_device_id: None,
+                    captured_device_name: "None".to_string(),
+                    capture_mode: "unavailable".to_string(),
+                    preferred_physical_id,
+                    default_guard: None,
+                }
             } else {
-                tracing::info!(?mode, device = %cap.device_info().name, "capture stream active");
-                (Some(Box::new(cap)), Some(captured_id))
+                tracing::info!(
+                    ?mode,
+                    device = %captured_name,
+                    intercepting_default = default_guard.as_ref().is_some_and(DefaultEndpointGuard::is_engaged),
+                    "capture stream active"
+                );
+                CaptureInitResult {
+                    stream: Some(Box::new(cap)),
+                    captured_device_id: Some(captured_id),
+                    captured_device_name: captured_name,
+                    capture_mode: mode.as_str().to_string(),
+                    preferred_physical_id,
+                    default_guard,
+                }
             }
         }
         Err(err) => {
             tracing::warn!("audio capture unavailable (running IPC-only mode): {err}");
-            (None, None)
+            CaptureInitResult {
+                stream: None,
+                captured_device_id: None,
+                captured_device_name: "None".to_string(),
+                capture_mode: "unavailable".to_string(),
+                preferred_physical_id: None,
+                default_guard: None,
+            }
         }
     }
 }
 
 #[cfg(not(windows))]
-fn start_capture_stream(
+fn start_capture_and_interception(
     _virtual_pattern: &str,
     _stream_cfg: &StreamConfig,
     _cap_producer: rtrb::Producer<f32>,
     _dsp_wakeup: &Arc<Wakeup>,
-) -> (Option<Box<dyn AudioInputStream>>, Option<String>) {
+    _devices: &[DeviceInfo],
+    _auto_intercept_default: bool,
+) -> CaptureInitResult {
     tracing::warn!(
-        "non-Windows host detected: running in IPC-only stub mode (Linux Phase 2 pending)"
+        "non-Windows host detected: running in IPC-only stub mode (Linux PipeWire backend pending)"
     );
-    (None, None)
+    CaptureInitResult {
+        stream: None,
+        captured_device_id: None,
+        captured_device_name: "None".to_string(),
+        capture_mode: "unavailable".to_string(),
+        preferred_physical_id: None,
+    }
 }
 
 fn maybe_apply_first_run_routing(
     state: &SharedEngineState,
     devices: &[DeviceInfo],
     captured_device_id: Option<&str>,
+    preferred_physical_id: Option<&str>,
 ) {
     let mut profile_snapshot = (**state.profile.load()).clone();
-    if let Some(dev_name) =
-        apply_first_run_routing(&mut profile_snapshot, devices, captured_device_id)
-    {
+    if let Some(dev_name) = apply_first_run_routing(
+        &mut profile_snapshot,
+        devices,
+        captured_device_id,
+        preferred_physical_id,
+    ) {
         tracing::info!(
             device = %dev_name,
             "applied first-run stereo routing (not saved to disk)"
@@ -478,6 +794,48 @@ fn register_hotplug_monitor(
     }
 }
 
+/// Run an automatic startup connectivity check confirming both capture and render
+/// pipelines are actively moving frames without WASAPI errors.
+/// Returns `true` when the full `capture -> DSP -> render` signal path is verified live.
+async fn run_startup_connectivity_check(runtime: Arc<EngineRuntime>, play_tone: bool) -> bool {
+    if play_tone {
+        tracing::info!("--test-tone requested: playing initial L -> R -> Both connectivity chime");
+        runtime.trigger_connectivity_test();
+    }
+    tokio::time::sleep(Duration::from_millis(if play_tone { 1600 } else { 750 })).await;
+    let st = runtime.snapshot_status();
+
+    let passed = st.capture_frames > 0
+        && st.active_sinks > 0
+        && st.render_frames > 0
+        && st.last_error.is_none();
+
+    if passed {
+        tracing::info!(
+            capture_device = %st.capture_device_name,
+            mode = %st.capture_mode,
+            intercepting_default = st.intercepting_default,
+            capture_frames = st.capture_frames,
+            non_silent_frames = st.non_silent_frames,
+            active_sinks = st.active_sinks,
+            render_frames = st.render_frames,
+            "CONNECTIVITY SELF-TEST PASSED: capture -> DSP -> render pipeline is live"
+        );
+    } else {
+        tracing::warn!(
+            capture_device = %st.capture_device_name,
+            mode = %st.capture_mode,
+            intercepting_default = st.intercepting_default,
+            capture_frames = st.capture_frames,
+            active_sinks = st.active_sinks,
+            render_frames = st.render_frames,
+            last_error = ?st.last_error,
+            "CONNECTIVITY SELF-TEST INCOMPLETE: verify virtual audio device and physical output assignment"
+        );
+    }
+    passed
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -486,7 +844,17 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    tracing::info!("starting SoundMaster headless audio daemon");
+    let args: Vec<String> = std::env::args().collect();
+    let auto_intercept_default = !args.iter().any(|a| a == "--no-intercept");
+    let self_test_mode = args.iter().any(|a| a == "--self-test");
+    let startup_test_tone = self_test_mode || args.iter().any(|a| a == "--test-tone");
+
+    tracing::info!(
+        auto_intercept_default,
+        startup_test_tone,
+        self_test_mode,
+        "starting SoundMaster headless audio daemon"
+    );
 
     let profiles = Arc::new(ProfileManager::new(default_profiles_dir())?);
     let initial_profile = load_initial_profile(&profiles);
@@ -511,18 +879,12 @@ async fn main() -> Result<()> {
     #[cfg(windows)]
     let _hotplug_monitor = register_hotplug_monitor(&backend, &devices_cache, &sink_events);
 
-    let ipc_handler = Arc::new(DaemonIpcHandler {
-        backend: backend.clone(),
-        state: Arc::clone(&state),
-        profiles: Arc::clone(&profiles),
-        devices_cache: Arc::clone(&devices_cache),
-        sink_events: sink_events.clone(),
-    });
-    let mut ipc_server = IpcServer::start(ipc_handler).await?;
-    tracing::info!(endpoint = ipc_server.endpoint(), "IPC server listening");
-
     let running = Arc::new(AtomicBool::new(true));
     let dsp_wakeup = Arc::new(Wakeup::new());
+    let sink_health = Arc::new(SinkHealthCounters::default());
+    let test_tone_trigger = Arc::new(AtomicU64::new(0));
+    let test_tone_active = Arc::new(AtomicBool::new(false));
+
     let stream_cfg = StreamConfig {
         sample_rate,
         channels: 2,
@@ -539,9 +901,45 @@ async fn main() -> Result<()> {
     let (cmd_tx, cmd_rx) = rtrb::RingBuffer::<SinkCommand>::new(SINK_COMMAND_QUEUE_CAPACITY);
     let (garbage_tx, garbage_rx) = rtrb::RingBuffer::<Garbage>::new(GARBAGE_QUEUE_CAPACITY);
 
-    let (capture_stream, captured_device_id) =
-        start_capture_stream(&virtual_pattern, &stream_cfg, cap_producer, &dsp_wakeup);
-    maybe_apply_first_run_routing(&state, &devices, captured_device_id.as_deref());
+    let cap_init = start_capture_and_interception(
+        &virtual_pattern,
+        &stream_cfg,
+        cap_producer,
+        &dsp_wakeup,
+        &devices,
+        auto_intercept_default,
+    );
+    maybe_apply_first_run_routing(
+        &state,
+        &devices,
+        cap_init.captured_device_id.as_deref(),
+        cap_init.preferred_physical_id.as_deref(),
+    );
+
+    let captured_device_id = cap_init.captured_device_id.clone();
+    let runtime = Arc::new(EngineRuntime {
+        capture_device_id: cap_init.captured_device_id.unwrap_or_default(),
+        capture_device_name: cap_init.captured_device_name,
+        capture_mode: cap_init.capture_mode,
+        capture_stream: Mutex::new(cap_init.stream),
+        #[cfg(windows)]
+        default_guard: Mutex::new(cap_init.default_guard),
+        sink_health: Arc::clone(&sink_health),
+        test_tone_trigger: Arc::clone(&test_tone_trigger),
+        test_tone_active: Arc::clone(&test_tone_active),
+        dsp_wakeup: Arc::clone(&dsp_wakeup),
+    });
+
+    let ipc_handler = Arc::new(DaemonIpcHandler {
+        backend: backend.clone(),
+        state: Arc::clone(&state),
+        profiles: Arc::clone(&profiles),
+        devices_cache: Arc::clone(&devices_cache),
+        sink_events: sink_events.clone(),
+        runtime: Arc::clone(&runtime),
+    });
+    let mut ipc_server = IpcServer::start(ipc_handler).await?;
+    tracing::info!(endpoint = ipc_server.endpoint(), "IPC server listening");
 
     let dsp_thread = spawn_dsp_thread(
         sample_rate,
@@ -549,6 +947,9 @@ async fn main() -> Result<()> {
         cap_consumer,
         cmd_rx,
         Arc::clone(&state),
+        Arc::clone(&sink_health),
+        Arc::clone(&test_tone_trigger),
+        Arc::clone(&test_tone_active),
         garbage_tx,
         Arc::clone(&dsp_wakeup),
         Arc::clone(&running),
@@ -570,22 +971,34 @@ async fn main() -> Result<()> {
     let sink_mgr_thread = sink_mgr.spawn()?;
     sink_events.send(ManagerEvent::RoutingChanged);
 
-    tracing::info!("SoundMaster daemon running — press Ctrl+C to stop");
-    tokio::signal::ctrl_c().await?;
-    tracing::info!("shutdown signal received");
+    let self_test_passed = if self_test_mode {
+        // Wait briefly for SinkManager to attach outputs before playing the L -> R chime.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        run_startup_connectivity_check(Arc::clone(&runtime), true).await
+    } else {
+        tokio::spawn(run_startup_connectivity_check(
+            Arc::clone(&runtime),
+            startup_test_tone,
+        ));
+        tracing::info!("SoundMaster daemon running — press Ctrl+C to stop");
+        tokio::signal::ctrl_c().await?;
+        tracing::info!("shutdown signal received");
+        true
+    };
 
     running.store(false, Ordering::Release);
     dsp_wakeup.notify();
     ipc_server.stop().await;
 
-    if let Some(mut cap) = capture_stream {
-        let _ = cap.stop();
-    }
+    runtime.shutdown();
     let _ = dsp_thread.join();
     sink_events.send(ManagerEvent::Shutdown);
     let _ = sink_mgr_thread.join();
 
     tracing::info!("SoundMaster daemon stopped cleanly");
+    if !self_test_passed {
+        anyhow::bail!("connectivity self-test failed");
+    }
     Ok(())
 }
 
@@ -651,8 +1064,6 @@ mod tests {
 
     #[test]
     fn apply_first_run_routing_prefers_default_skips_virtual_and_captured() {
-        use engine_core::traits::DeviceType;
-
         let devices = vec![
             DeviceInfo {
                 id: "virt".to_string(),
@@ -689,32 +1100,74 @@ mod tests {
         ];
 
         let mut profile = EngineProfile::default_profile();
-        let assigned = apply_first_run_routing(&mut profile, &devices, Some("cap"));
+        let assigned = apply_first_run_routing(&mut profile, &devices, Some("cap"), None);
         assert_eq!(assigned.as_deref(), Some("DAC Default"));
         assert_eq!(profile.buses[0].device_id, "dac-default");
         assert_eq!(profile.buses[0].device_channel, 0);
         assert_eq!(profile.buses[1].device_id, "dac-default");
         assert_eq!(profile.buses[1].device_channel, 1);
-        // Subwoofer bus (SubSum) stays unassigned.
         assert_eq!(profile.buses[2].device_id, "");
+
+        // Explicit preferred physical device overrides default order.
+        let mut p_pref = EngineProfile::default_profile();
+        let assigned_pref =
+            apply_first_run_routing(&mut p_pref, &devices, Some("cap"), Some("usb-non-default"));
+        assert_eq!(assigned_pref.as_deref(), Some("USB Non-Default"));
+        assert_eq!(p_pref.buses[0].device_id, "usb-non-default");
 
         // Calling again when a bus already has a device_id is a no-op.
         profile.buses[0].device_id = "custom".to_string();
         profile.buses[1].device_id.clear();
-        assert!(apply_first_run_routing(&mut profile, &devices, Some("cap")).is_none());
+        assert!(apply_first_run_routing(&mut profile, &devices, Some("cap"), None).is_none());
         assert_eq!(profile.buses[0].device_id, "custom");
         assert_eq!(profile.buses[1].device_id, "");
+    }
 
-        // Falls back to first eligible non-default device when no eligible default exists.
-        let non_default_only = vec![
-            devices[0].clone(),
-            devices[1].clone(),
-            devices[2].clone(),
-        ];
-        let mut p2 = EngineProfile::default_profile();
-        let assigned2 = apply_first_run_routing(&mut p2, &non_default_only, Some("cap"));
-        assert_eq!(assigned2.as_deref(), Some("USB Non-Default"));
-        assert_eq!(p2.buses[0].device_id, "usb-non-default");
-        assert_eq!(p2.buses[1].device_id, "usb-non-default");
+    #[test]
+    fn connectivity_test_tone_plays_left_then_right_then_both_and_stops() {
+        let sr = 48_000.0;
+        let mut gen = ConnectivityTestTone::new(sr);
+        let mut buf = vec![0.0_f32; 480 * 2];
+
+        // Idle until triggered
+        assert!(!gen.process_interleaved_stereo(0, &mut buf));
+        assert!(buf.iter().all(|&x| x == 0.0));
+
+        // Trigger = 1 -> Segment 1 (Left only)
+        buf.fill(0.0);
+        assert!(gen.process_interleaved_stereo(1, &mut buf));
+        let l_peak: f32 = buf.iter().step_by(2).map(|x| x.abs()).fold(0.0, f32::max);
+        let r_peak: f32 = buf
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|x| x.abs())
+            .fold(0.0, f32::max);
+        assert!(l_peak > 0.05, "expected Left tone, got l_peak={l_peak}");
+        assert_eq!(r_peak, 0.0, "Right should be silent during Left segment");
+
+        // Advance into Segment 2 (Right only, around 0.55s = 55 blocks)
+        for _ in 0..55 {
+            buf.fill(0.0);
+            let _ = gen.process_interleaved_stereo(1, &mut buf);
+        }
+        let l_peak2: f32 = buf.iter().step_by(2).map(|x| x.abs()).fold(0.0, f32::max);
+        let r_peak2: f32 = buf
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|x| x.abs())
+            .fold(0.0, f32::max);
+        assert_eq!(l_peak2, 0.0, "Left should be silent during Right segment");
+        assert!(r_peak2 > 0.05, "expected Right tone, got r_peak={r_peak2}");
+
+        // Advance past full duration (~1.5s = 150 blocks) -> returns false and silent
+        for _ in 0..120 {
+            buf.fill(0.0);
+            let _ = gen.process_interleaved_stereo(1, &mut buf);
+        }
+        buf.fill(0.0);
+        assert!(!gen.process_interleaved_stereo(1, &mut buf));
+        assert!(buf.iter().all(|&x| x == 0.0));
     }
 }

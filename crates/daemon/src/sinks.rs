@@ -11,9 +11,18 @@ use engine_core::traits::{
 };
 use engine_core::SharedEngineState;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+/// Lock-free counters updated by the DSP thread on every audio block so control/IPC
+/// queries (`GetStatus`, startup connectivity self-test) can verify live audio flow.
+#[derive(Debug, Default)]
+pub struct SinkHealthCounters {
+    pub active_sinks: AtomicUsize,
+    pub total_rendered_frames: AtomicU64,
+}
 
 /// Maximum number of channels supported per output hardware device.
 pub const MAX_DEVICE_CHANNELS: usize = 8;
@@ -247,16 +256,20 @@ pub fn drain_sink_commands(
 
 /// Resample, interleave, and push audio frames to all active output sinks, and update
 /// lock-free per-bus telemetry (including meter-only telemetry for unattached buses).
+#[allow(clippy::too_many_arguments)]
 pub fn fan_out_sinks(
     sinks: &mut [Box<ActiveOutputSink>],
     graph: &DspGraph,
     current_cfg: &DspGraphConfig,
     state: &SharedEngineState,
+    health: &SinkHealthCounters,
     sample_rate: f32,
     resampled_chs: &mut [Vec<f32>; MAX_DEVICE_CHANNELS],
     out_interleaved: &mut [f32],
 ) {
+    let mut rendered_sum = 0u64;
     for sink in sinks.iter_mut() {
+        rendered_sum = rendered_sum.saturating_add(sink.stream.rendered_frames());
         let channels = sink.channels.clamp(1, MAX_DEVICE_CHANNELS);
         let fill_samples = sink.ring_capacity.saturating_sub(sink.producer.slots());
         let ratio = sink.drift_ctrl.update(fill_samples);
@@ -320,6 +333,11 @@ pub fn fan_out_sinks(
             }
         }
     }
+
+    health.active_sinks.store(sinks.len(), Ordering::Relaxed);
+    health
+        .total_rendered_frames
+        .store(rendered_sum, Ordering::Relaxed);
 
     // Publish meter-only telemetry for buses not currently mapped to any active sink.
     for (bus_idx, bcfg) in current_cfg
@@ -883,11 +901,13 @@ mod tests {
             std::array::from_fn(|_| vec![0.0_f32; block_size + 32]);
         let mut out_interleaved = vec![0.0_f32; (block_size + 32) * MAX_DEVICE_CHANNELS];
 
+        let health = SinkHealthCounters::default();
         fan_out_sinks(
             &mut sinks,
             &graph,
             &cfg,
             &state,
+            &health,
             sample_rate,
             &mut resampled_chs,
             &mut out_interleaved,
@@ -1127,6 +1147,7 @@ mod tests {
         let mut sine_block = vec![0.0_f32; block_size];
         let mut scratch = vec![0.0_f32; ring_cap];
 
+        let health = SinkHealthCounters::default();
         // Warm up channel 0 for 3 blocks at ratio = 1.0005 so its resampler phase is non-zero.
         for _ in 0..3 {
             for s in &mut sine_block {
@@ -1139,6 +1160,7 @@ mod tests {
                 &graph,
                 &cfg1,
                 &state,
+                &health,
                 sample_rate,
                 &mut resampled_chs,
                 &mut out_interleaved,
@@ -1174,6 +1196,7 @@ mod tests {
                 &graph,
                 &cfg2,
                 &state,
+                &health,
                 sample_rate,
                 &mut resampled_chs,
                 &mut out_interleaved,
