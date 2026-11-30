@@ -5,6 +5,8 @@ pub mod enumerator;
 #[cfg(windows)]
 pub mod mmcss;
 #[cfg(windows)]
+pub mod policy_config;
+#[cfg(windows)]
 pub mod virtual_dev;
 #[cfg(windows)]
 pub mod wasapi_cap;

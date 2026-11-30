@@ -1,23 +1,20 @@
-//! Virtual Audio Endpoint integration layer.
+//! Virtual Audio Endpoint discovery, priority selection, and capture binding.
 //!
-//! # Why a Virtual Driver Is Needed on Windows
-//! Windows Core Audio (`MMDevice` / WASAPI) does not expose a user-mode API to register
-//! a brand-new playback device in the Sound Control Panel. To act as the OS default
-//! soundcard and intercept all application audio cleanly before it reaches physical
-//! hardware, SoundMaster pairs with a lightweight SysVAD-derived WDM/UMDF virtual audio
-//! render endpoint (see `docs/WINDOWS_DRIVER_GUIDE.md`) — or a compatible virtual audio
-//! cable driver (e.g., VB-Cable).
-//!
-//! # Two Operating Modes
-//! 1. **Production Virtual Endpoint Mode:** Locates the installed virtual playback device
-//!    matching `name_pattern` (default `"SoundMaster Virtual"`) and opens a low-latency
-//!    WASAPI loopback capture session on it. System apps play into the virtual sink, and
-//!    our engine routes the processed audio to every physical output.
-//! 2. **Immediate-Testing Fallback Mode:** If no virtual driver is installed yet, falls
-//!    back to WASAPI loopback capture on the current default playback endpoint so DSP,
-//!    routing, and multi-output fan-out can be developed and tested on day one.
+//! # Operating Modes
+//! 1. **Production Virtual Endpoint Mode (`VirtualEndpoint`):**
+//!    Locates a virtual playback device in strict priority order:
+//!    - Priority 1: First-party `"SoundMaster Virtual"` driver endpoint (`ROOT\SoundMasterVAD`).
+//!    - Priority 2: A standard signed stereo virtual cable (e.g., `"CABLE Input (VB-Audio Virtual Cable)"`),
+//!      explicitly preferring 2-channel endpoints over `16ch` variants and ignoring GPU virtual stubs.
+//!    System apps play into the virtual sink (automatically promoted to Windows Default via
+//!    [`crate::policy_config::DefaultEndpointGuard`]), and SoundMaster captures and routes the
+//!    processed audio to physical speakers/DACs/headsets.
+//! 2. **Fallback Mode (`LoopbackFallback`):**
+//!    If no virtual driver is installed yet, falls back to WASAPI loopback capture on the current
+//!    default playback endpoint.
 
 use crate::enumerator::WasapiDeviceEnumerator;
+use crate::policy_config::{default_recovery_state_path, load_saved_physical_default};
 use crate::wasapi_cap::WasapiLoopbackCapture;
 use anyhow::{bail, Result};
 use engine_core::rt::Wakeup;
@@ -27,10 +24,150 @@ use std::sync::Arc;
 /// Indicates whether capture is bound to a dedicated virtual soundcard or the fallback loopback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureSourceMode {
-    /// Dedicated virtual playback endpoint (SysVAD / Virtual Cable).
+    /// Dedicated virtual playback endpoint (`SoundMaster Virtual Audio` / VB-Cable).
     VirtualEndpoint,
     /// Fallback WASAPI loopback on the OS default playback endpoint.
     LoopbackFallback,
+}
+
+impl CaptureSourceMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::VirtualEndpoint => "virtual-intercept",
+            Self::LoopbackFallback => "loopback-fallback",
+        }
+    }
+}
+
+/// Score a virtual endpoint candidate so stereo first-party and standard VB-Cable
+/// endpoints beat 16-channel variants and unrelated virtual devices.
+fn rank_virtual_candidate(dev: &DeviceInfo, needle: &str) -> Option<u32> {
+    let lower = dev.name.to_ascii_lowercase();
+    if lower.contains("nvidia") {
+        return None;
+    }
+
+    let mut score = 0u32;
+    let matches_pattern = !needle.is_empty() && lower.contains(needle);
+    if matches_pattern {
+        score += 1000;
+    } else if dev.device_type == DeviceType::Virtual {
+        score += 500;
+    } else {
+        return None;
+    }
+
+    // Strongly prefer stereo (2-channel) endpoints over 16ch / multi-channel virtual cables.
+    if dev.channels == 2 {
+        score += 200;
+    } else if dev.channels <= 8 {
+        score += 50;
+    }
+
+    if lower.contains("16ch") {
+        score = score.saturating_sub(150);
+    }
+    if lower.contains("cable input") {
+        score += 100;
+    }
+    if dev.is_default {
+        score += 25;
+    }
+
+    Some(score)
+}
+
+/// Pick the highest-priority virtual endpoint from an enumerated render device list.
+#[must_use]
+pub fn select_best_virtual_endpoint(
+    outputs: &[DeviceInfo],
+    name_pattern: &str,
+) -> Option<DeviceInfo> {
+    let needle = name_pattern.trim().to_ascii_lowercase();
+    outputs
+        .iter()
+        .filter_map(|dev| rank_virtual_candidate(dev, &needle).map(|score| (score, dev)))
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, dev)| dev.clone())
+}
+
+/// Determine the user's real physical default playback device before engaging
+/// virtual default-endpoint interception (with crash-recovery fallback if Windows
+/// was left pointing at the virtual device from a previous ungraceful exit).
+#[must_use]
+pub fn resolve_physical_default(
+    outputs: &[DeviceInfo],
+    current_default: Option<&DeviceInfo>,
+    virtual_device_id: &str,
+) -> Option<DeviceInfo> {
+    // 1. If the current Windows default is already a real physical device, use it.
+    if let Some(def) = current_default {
+        if def.device_type != DeviceType::Virtual && def.id != virtual_device_id {
+            return Some(def.clone());
+        }
+    }
+
+    // 2. If a previous crash left Windows pointing at the virtual endpoint, recover
+    //    the persisted physical default ID from disk if that device is still connected.
+    if let Some(saved_id) = load_saved_physical_default(&default_recovery_state_path()) {
+        if let Some(dev) = outputs
+            .iter()
+            .find(|d| d.id == saved_id && d.device_type != DeviceType::Virtual)
+        {
+            return Some(dev.clone());
+        }
+    }
+
+    // 3. Otherwise pick the best available physical playback endpoint (Speakers / Headphones / USB DAC first).
+    outputs
+        .iter()
+        .filter(|d| d.device_type != DeviceType::Virtual && d.id != virtual_device_id)
+        .max_by_key(|d| match d.device_type {
+            DeviceType::UsbDac => 5,
+            DeviceType::Speakers => 4,
+            DeviceType::Headphones => 3,
+            DeviceType::Bluetooth => 2,
+            DeviceType::Hdmi => 1,
+            DeviceType::Unknown | DeviceType::Virtual => 0,
+        })
+        .cloned()
+}
+
+/// Find the paired `eCapture` endpoint for a duplex virtual audio cable render endpoint
+/// (for example, `CABLE Input (VB-Audio Virtual Cable)` -> `CABLE Output (VB-Audio Virtual Cable)`).
+///
+/// Duplex virtual cable drivers route rendered audio straight to their paired capture
+/// endpoint rather than exposing signal on render loopback.
+#[must_use]
+pub fn find_paired_capture_endpoint(
+    render_device: &DeviceInfo,
+    captures: &[DeviceInfo],
+) -> Option<DeviceInfo> {
+    let r_lower = render_device.name.to_ascii_lowercase();
+
+    // Exact VB-Audio Virtual Cable pairing: "CABLE Input (...)" -> "CABLE Output (...)"
+    if r_lower.contains("cable input") || r_lower.contains("vb-audio") {
+        if let Some(cap) = captures.iter().find(|c| {
+            let cl = c.name.to_ascii_lowercase();
+            cl.contains("cable output") && cl.contains("vb-audio")
+        }) {
+            return Some(cap.clone());
+        }
+    }
+
+    // Generic duplex virtual cable pairing: match parenthetical driver name (e.g. "(Virtual Audio Cable)")
+    if let Some(paren_start) = render_device.name.find('(') {
+        let suffix = render_device.name[paren_start..].to_ascii_lowercase();
+        if let Some(cap) = captures.iter().find(|c| {
+            let cl = c.name.to_ascii_lowercase();
+            cl.contains(&suffix) && (cl.contains("output") || cl.contains("line"))
+        }) {
+            return Some(cap.clone());
+        }
+    }
+
+    None
 }
 
 /// Manages discovery and capture binding for SoundMaster's virtual audio input endpoint.
@@ -57,36 +194,20 @@ impl VirtualEndpointManager {
         }
     }
 
-    /// Search active Windows render endpoints for a matching virtual audio endpoint.
+    /// Search active Windows render endpoints for the best matching virtual audio endpoint.
     pub fn find_virtual_endpoint(&self) -> Result<Option<DeviceInfo>> {
         let outputs = self.enumerator.enumerate_outputs()?;
-        let needle = self.name_pattern.to_ascii_lowercase();
-
-        // Priority 1: Exact substring match on configured pattern (e.g., "SoundMaster Virtual").
-        if let Some(dev) = outputs
-            .iter()
-            .find(|d| d.name.to_ascii_lowercase().contains(&needle))
-        {
-            return Ok(Some(dev.clone()));
-        }
-
-        // Priority 2: Any known virtual audio cable endpoint installed on the host.
-        if let Some(dev) = outputs
-            .iter()
-            .find(|d| d.device_type == DeviceType::Virtual)
-        {
-            return Ok(Some(dev.clone()));
-        }
-
-        Ok(None)
+        Ok(select_best_virtual_endpoint(&outputs, &self.name_pattern))
     }
 
-    /// Resolve the best capture endpoint: prefers the dedicated virtual audio endpoint,
+    /// Resolve the best capture endpoint: prefers a dedicated virtual audio endpoint,
     /// falling back to the OS default playback device if none is installed.
     pub fn resolve_capture_endpoint(&self) -> Result<(DeviceInfo, CaptureSourceMode)> {
         if let Some(vdev) = self.find_virtual_endpoint()? {
             tracing::info!(
                 device = %vdev.name,
+                channels = vdev.channels,
+                sample_rate = vdev.sample_rate,
                 "bound to dedicated Windows virtual audio endpoint"
             );
             return Ok((vdev, CaptureSourceMode::VirtualEndpoint));
@@ -97,7 +218,7 @@ impl VirtualEndpointManager {
                 device = %default_dev.name,
                 pattern = %self.name_pattern,
                 "virtual audio endpoint not found; falling back to WASAPI loopback on default device \
-                 (see docs/WINDOWS_DRIVER_GUIDE.md to install the SysVAD virtual endpoint)"
+                 (run drivers/windows-vad/scripts/install_driver.ps1 or install VB-Cable for full interception)"
             );
             return Ok((default_dev, CaptureSourceMode::LoopbackFallback));
         }
@@ -107,6 +228,10 @@ impl VirtualEndpointManager {
 
     /// Create a [`WasapiLoopbackCapture`] stream bound to the resolved virtual or fallback
     /// endpoint, feeding captured `f32` audio into `producer` and optionally notifying `wakeup`.
+    ///
+    /// Automatically uses native event-driven `eCapture` when a duplex virtual cable
+    /// exposes a paired output endpoint (e.g., `CABLE Input` -> `CABLE Output`), falling
+    /// back to render loopback for render-only virtual endpoints (e.g., `SoundMaster Virtual Audio`).
     pub fn create_capture_stream(
         &self,
         config: &StreamConfig,
@@ -114,10 +239,124 @@ impl VirtualEndpointManager {
         wakeup: Option<Arc<Wakeup>>,
     ) -> Result<(WasapiLoopbackCapture, CaptureSourceMode)> {
         let (device, mode) = self.resolve_capture_endpoint()?;
-        let mut stream = WasapiLoopbackCapture::new(device, config.clone(), producer);
+        let mut stream = if mode == CaptureSourceMode::VirtualEndpoint {
+            let captures = self.enumerator.enumerate_captures().unwrap_or_default();
+            if let Some(paired_cap) = find_paired_capture_endpoint(&device, &captures) {
+                tracing::info!(
+                    playback_device = %device.name,
+                    capture_device = %paired_cap.name,
+                    "paired duplex virtual cable detected; using native event-driven WASAPI capture"
+                );
+                WasapiLoopbackCapture::new_paired_capture(
+                    device,
+                    &paired_cap,
+                    config.clone(),
+                    producer,
+                )
+            } else {
+                WasapiLoopbackCapture::new(device, config.clone(), producer)
+            }
+        } else {
+            WasapiLoopbackCapture::new(device, config.clone(), producer)
+        };
         if let Some(w) = wakeup {
             stream = stream.with_wakeup(w);
         }
         Ok((stream, mode))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(id: &str, name: &str, ch: u16, is_default: bool, dt: DeviceType) -> DeviceInfo {
+        DeviceInfo {
+            id: id.to_string(),
+            name: name.to_string(),
+            sample_rate: 48_000,
+            channels: ch,
+            is_default,
+            device_type: dt,
+        }
+    }
+
+    #[test]
+    fn prefers_soundmaster_virtual_then_stereo_vb_cable_over_16ch() {
+        let devices = vec![
+            dev("realtek", "Speaker / Headphone (Realtek(R) Audio)", 2, true, DeviceType::Speakers),
+            dev("vb16", "CABLE In 16ch (VB-Audio Virtual Cable)", 16, false, DeviceType::Virtual),
+            dev("vb2", "CABLE Input (VB-Audio Virtual Cable)", 2, false, DeviceType::Virtual),
+        ];
+
+        // Without SoundMaster Virtual, picks stereo CABLE Input over CABLE In 16ch.
+        let picked = select_best_virtual_endpoint(&devices, "SoundMaster Virtual")
+            .expect("should pick vb-cable stereo");
+        assert_eq!(picked.id, "vb2");
+
+        // With SoundMaster Virtual installed, prefers first-party driver over VB-Cable.
+        let mut with_sm = devices;
+        with_sm.push(dev(
+            "sm",
+            "SoundMaster Virtual Audio",
+            2,
+            false,
+            DeviceType::Virtual,
+        ));
+        let picked_sm = select_best_virtual_endpoint(&with_sm, "SoundMaster Virtual")
+            .expect("should pick SoundMaster Virtual");
+        assert_eq!(picked_sm.id, "sm");
+    }
+
+    #[test]
+    fn resolves_physical_default_even_when_os_default_is_already_virtual() {
+        let realtek = dev(
+            "realtek",
+            "Speaker / Headphone (Realtek(R) Audio)",
+            2,
+            false,
+            DeviceType::Speakers,
+        );
+        let cable = dev(
+            "vb2",
+            "CABLE Input (VB-Audio Virtual Cable)",
+            2,
+            true,
+            DeviceType::Virtual,
+        );
+        let devices = vec![cable.clone(), realtek.clone()];
+
+        let phys = resolve_physical_default(&devices, Some(&cable), "vb2")
+            .expect("should find Realtek physical speaker");
+        assert_eq!(phys.id, "realtek");
+    }
+
+    #[test]
+    fn pairs_vb_cable_input_with_cable_output_capture() {
+        let cable_in = dev(
+            "vb-in",
+            "CABLE Input (VB-Audio Virtual Cable)",
+            2,
+            true,
+            DeviceType::Virtual,
+        );
+        let captures = vec![
+            dev("mic", "Microphone Array (Realtek(R) Audio)", 2, true, DeviceType::Unknown),
+            dev("vb-out", "CABLE Output (VB-Audio Virtual Cable)", 2, false, DeviceType::Virtual),
+        ];
+
+        let paired = find_paired_capture_endpoint(&cable_in, &captures)
+            .expect("should pair CABLE Input with CABLE Output");
+        assert_eq!(paired.id, "vb-out");
+
+        // Render-only SoundMaster Virtual Audio has no paired capture endpoint -> uses loopback.
+        let sm_vad = dev(
+            "sm-vad",
+            "SoundMaster Virtual Audio",
+            2,
+            true,
+            DeviceType::Virtual,
+        );
+        assert!(find_paired_capture_endpoint(&sm_vad, &captures).is_none());
     }
 }

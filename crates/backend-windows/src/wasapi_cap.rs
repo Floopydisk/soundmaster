@@ -1,8 +1,16 @@
-//! Event-driven WASAPI Loopback / Virtual Endpoint capture reader.
+//! WASAPI Virtual Endpoint & Loopback Capture Reader.
 //!
-//! Captures interleaved `f32` audio from either our custom SysVAD virtual playback
-//! endpoint or a fallback physical endpoint via `AUDCLNT_STREAMFLAGS_LOOPBACK`,
-//! pushing frames into an SPSC `rtrb::Producer<f32>` on an MMCSS `"Pro Audio"` thread.
+//! Supports two Windows capture modes:
+//! 1. **Native Virtual Cable Capture (`CaptureStreamKind::NativeCapture`)**:
+//!    Used when a duplex virtual audio cable exposes a paired `eCapture` endpoint
+//!    (e.g., `CABLE Input` -> `CABLE Output (VB-Audio Virtual Cable)`). Opens an
+//!    event-driven shared-mode WASAPI capture stream (`AUDCLNT_STREAMFLAGS_EVENTCALLBACK`)
+//!    for bit-exact, low-latency audio clocked natively by the virtual driver.
+//! 2. **Render Endpoint Loopback (`CaptureStreamKind::RenderLoopback`)**:
+//!    Used for render-only virtual endpoints (such as `SoundMaster Virtual Audio`
+//!    WaveRT) or physical loopback fallback. Uses `AUDCLNT_STREAMFLAGS_LOOPBACK`
+//!    (without `EVENTCALLBACK`, which Windows rejects with `E_INVALIDARG`) paired
+//!    with a silent render keepalive and elapsed-time idle guard.
 
 use crate::enumerator::{find_imm_device, ComGuard};
 use crate::mmcss::MmcssGuard;
@@ -10,38 +18,220 @@ use crate::wasapi_out::build_f32_waveformat;
 use anyhow::{Context, Result};
 use engine_core::rt::{frame_floor, Wakeup};
 use engine_core::traits::{AudioInputStream, DeviceInfo, StreamConfig};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    IAudioCaptureClient, IAudioClient, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
 };
-use windows::Win32::System::Com::CLSCTX_ALL;
+use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
+use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
+use windows::Win32::System::Com::{CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-/// WASAPI loopback capture stream reading from a render endpoint into an SPSC ring buffer.
+/// How the capture stream reads audio from Windows Core Audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureStreamKind {
+    /// Direct event-driven `eCapture` on a paired virtual cable output (e.g. `CABLE Output`).
+    NativeCapture,
+    /// Shared-mode `AUDCLNT_STREAMFLAGS_LOOPBACK` on a render endpoint (e.g. `SoundMaster Virtual Audio`).
+    RenderLoopback,
+}
+
+/// Native sample encoding discovered from `IAudioClient::GetMixFormat()` during fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureSampleFormat {
+    F32,
+    I16,
+    I32,
+}
+
+/// Active capture format descriptor (either autoconverted stereo `f32` or native mix format).
+#[derive(Debug, Clone, Copy)]
+struct ActiveCaptureFormat {
+    src_channels: usize,
+    sample_format: CaptureSampleFormat,
+}
+
+/// RAII wrapper keeping a silent shared-mode render client running on a loopback
+/// endpoint so Windows continuously clocks the loopback engine even during idle gaps.
+struct LoopbackKeepalive {
+    client: IAudioClient,
+}
+
+impl LoopbackKeepalive {
+    fn try_start(device: &IMMDevice) -> Option<Self> {
+        let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
+        let fmt_ptr = unsafe { client.GetMixFormat() }.ok()?;
+        if fmt_ptr.is_null() {
+            return None;
+        }
+        let init_res = unsafe {
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 200_000, 0, fmt_ptr, None)
+        };
+        unsafe { CoTaskMemFree(Some(fmt_ptr.cast())) };
+        init_res.ok()?;
+
+        let buffer_frames = unsafe { client.GetBufferSize() }.ok()?;
+        let render: IAudioRenderClient = unsafe { client.GetService() }.ok()?;
+        unsafe {
+            let _ptr = render.GetBuffer(buffer_frames).ok()?;
+            render
+                .ReleaseBuffer(buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
+                .ok()?;
+            client.Start().ok()?;
+        }
+        Some(Self { client })
+    }
+}
+
+impl Drop for LoopbackKeepalive {
+    fn drop(&mut self) {
+        let _ = unsafe { self.client.Stop() };
+    }
+}
+
+struct EventGuard(HANDLE);
+
+impl Drop for EventGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Valid handle created by `CreateEventW`.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Inspect a `WAVEFORMATEX` (potentially `WAVEFORMATEXTENSIBLE`) returned by `GetMixFormat`.
+///
+/// # Safety
+/// `fmt_ptr` must be a valid non-null pointer returned by `IAudioClient::GetMixFormat`.
+unsafe fn parse_mix_format(fmt_ptr: *const WAVEFORMATEX) -> Option<ActiveCaptureFormat> {
+    let wfx = unsafe { std::ptr::read_unaligned(fmt_ptr) };
+    let src_channels = usize::from(wfx.nChannels.max(1));
+    let bits = wfx.wBitsPerSample;
+    let tag = u32::from(wfx.wFormatTag);
+
+    let sample_format = if tag == WAVE_FORMAT_IEEE_FLOAT && bits == 32 {
+        CaptureSampleFormat::F32
+    } else if tag == WAVE_FORMAT_PCM && bits == 16 {
+        CaptureSampleFormat::I16
+    } else if tag == WAVE_FORMAT_PCM && bits == 32 {
+        CaptureSampleFormat::I32
+    } else if tag == WAVE_FORMAT_EXTENSIBLE && wfx.cbSize >= 22 {
+        let ext = unsafe { std::ptr::read_unaligned(fmt_ptr.cast::<WAVEFORMATEXTENSIBLE>()) };
+        let sub = ext.SubFormat;
+        if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
+            CaptureSampleFormat::F32
+        } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 16 {
+            CaptureSampleFormat::I16
+        } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 32 {
+            CaptureSampleFormat::I32
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    Some(ActiveCaptureFormat {
+        src_channels,
+        sample_format,
+    })
+}
+
+/// Decode one sample `(frame, ch)` from raw WASAPI capture bytes into normalized `f32`.
+///
+/// # Safety
+/// `data_ptr` must cover at least `num_frames * fmt.src_channels` samples of `fmt.sample_format`.
+#[inline]
+unsafe fn read_capture_sample(
+    data_ptr: *const u8,
+    frame: usize,
+    ch: usize,
+    fmt: ActiveCaptureFormat,
+) -> f32 {
+    let idx = frame * fmt.src_channels + ch;
+    match fmt.sample_format {
+        CaptureSampleFormat::F32 => unsafe {
+            std::ptr::read_unaligned(data_ptr.cast::<f32>().add(idx))
+        },
+        CaptureSampleFormat::I16 => {
+            let raw = unsafe { std::ptr::read_unaligned(data_ptr.cast::<i16>().add(idx)) };
+            f32::from(raw) * (1.0 / 32_768.0)
+        }
+        CaptureSampleFormat::I32 => {
+            let raw = unsafe { std::ptr::read_unaligned(data_ptr.cast::<i32>().add(idx)) };
+            (raw as f32) * (1.0 / 2_147_483_648.0)
+        }
+    }
+}
+
+/// WASAPI capture / loopback stream reading into an SPSC ring buffer.
 pub struct WasapiLoopbackCapture {
+    /// The virtual/render playback endpoint being intercepted (shown in UI and used for `IPolicyConfig`).
     device: DeviceInfo,
+    /// The actual IMMDevice ID opened for WASAPI capture (equals `device.id` in loopback mode,
+    /// or the paired `eCapture` endpoint ID such as `CABLE Output` in native capture mode).
+    capture_device_id: String,
+    capture_device_name: String,
+    kind: CaptureStreamKind,
     config: StreamConfig,
     running: Arc<AtomicBool>,
+    captured_frames: Arc<AtomicU64>,
+    non_silent_frames: Arc<AtomicU64>,
+    last_error: Arc<Mutex<Option<String>>>,
     producer: Option<rtrb::Producer<f32>>,
     wakeup: Option<Arc<Wakeup>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl WasapiLoopbackCapture {
-    /// Create a stopped WASAPI loopback capture stream targeting `device`.
+    /// Create a stopped WASAPI loopback capture stream targeting render endpoint `device`.
     #[must_use]
     pub fn new(device: DeviceInfo, config: StreamConfig, producer: rtrb::Producer<f32>) -> Self {
+        let cap_id = device.id.clone();
+        let cap_name = device.name.clone();
         Self {
             device,
+            capture_device_id: cap_id,
+            capture_device_name: cap_name,
+            kind: CaptureStreamKind::RenderLoopback,
             config,
             running: Arc::new(AtomicBool::new(false)),
+            captured_frames: Arc::new(AtomicU64::new(0)),
+            non_silent_frames: Arc::new(AtomicU64::new(0)),
+            last_error: Arc::new(Mutex::new(None)),
+            producer: Some(producer),
+            wakeup: None,
+            thread: None,
+        }
+    }
+
+    /// Create a stopped WASAPI native capture stream reading from paired `eCapture` endpoint
+    /// `capture_device` while tracking `playback_device` as the intercepted render endpoint.
+    #[must_use]
+    pub fn new_paired_capture(
+        playback_device: DeviceInfo,
+        capture_device: &DeviceInfo,
+        config: StreamConfig,
+        producer: rtrb::Producer<f32>,
+    ) -> Self {
+        Self {
+            device: playback_device,
+            capture_device_id: capture_device.id.clone(),
+            capture_device_name: capture_device.name.clone(),
+            kind: CaptureStreamKind::NativeCapture,
+            config,
+            running: Arc::new(AtomicBool::new(false)),
+            captured_frames: Arc::new(AtomicU64::new(0)),
+            non_silent_frames: Arc::new(AtomicU64::new(0)),
+            last_error: Arc::new(Mutex::new(None)),
             producer: Some(producer),
             wakeup: None,
             thread: None,
@@ -56,91 +246,148 @@ impl WasapiLoopbackCapture {
         self
     }
 
-    /// Borrow the endpoint metadata being captured.
+    /// Borrow the intercepted playback endpoint metadata.
     #[must_use]
     pub fn device_info(&self) -> &DeviceInfo {
         &self.device
     }
+
+    /// Capture stream mechanism currently configured.
+    #[must_use]
+    pub const fn kind(&self) -> CaptureStreamKind {
+        self.kind
+    }
+
+    /// Friendly name of the actual WASAPI capture source endpoint.
+    #[must_use]
+    pub fn capture_source_name(&self) -> &str {
+        &self.capture_device_name
+    }
 }
 
-/// Run a single loopback capture session until `running` turns false or the device invalidates.
-fn run_capture_session(
-    device_id: &str,
+/// Initialize `client` for either native event-driven `eCapture` or timer-driven `LOOPBACK`.
+fn initialize_capture_client(
+    client: &IAudioClient,
     config: &StreamConfig,
-    running: &AtomicBool,
-    producer: &mut rtrb::Producer<f32>,
-    wakeup: Option<&Wakeup>,
-) -> Result<bool> {
-    let device = find_imm_device(device_id)?;
-
-    // SAFETY: Activating `IAudioClient` on a valid `IMMDevice`.
-    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
-        .context("IAudioClient activation failed for loopback capture")?;
-
+    kind: CaptureStreamKind,
+) -> Result<(ActiveCaptureFormat, Option<EventGuard>)> {
     let wfx = build_f32_waveformat(config.sample_rate, config.channels);
     let hns_duration: i64 = ((u64::from(config.buffer_size) * 10_000_000)
         / u64::from(config.sample_rate.max(1))) as i64;
 
-    // Request IEEE float stereo via WASAPI's built-in high-quality format converter + loopback.
-    let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
-        | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    let (base_flags, buf_hns) = match kind {
+        CaptureStreamKind::NativeCapture => (AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0),
+        CaptureStreamKind::RenderLoopback => (AUDCLNT_STREAMFLAGS_LOOPBACK, hns_duration.max(200_000)),
+    };
 
-    // SAFETY: `wfx` is a valid `WAVEFORMATEX`.
-    unsafe {
+    let autoconvert_flags =
+        base_flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+    let active_fmt = if unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
-            flags,
-            hns_duration.max(200_000),
+            autoconvert_flags,
+            buf_hns,
             0,
             &wfx,
             None,
         )
     }
-    .context("IAudioClient::Initialize(LOOPBACK) failed")?;
-
-    // SAFETY: Auto-reset Win32 event handle.
-    let event: HANDLE = unsafe { CreateEventW(None, false, false, None) }
-        .context("CreateEventW failed for loopback capture")?;
-
-    struct EventGuard(HANDLE);
-    impl Drop for EventGuard {
-        fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                // SAFETY: Valid handle created by `CreateEventW`.
-                let _ = unsafe { CloseHandle(self.0) };
-            }
+    .is_ok()
+    {
+        ActiveCaptureFormat {
+            src_channels: usize::from(config.channels.max(1)),
+            sample_format: CaptureSampleFormat::F32,
         }
-    }
-    let _event_guard = EventGuard(event);
+    } else {
+        // Fallback to native device mix format without AUTOCONVERTPCM.
+        let mix_ptr = unsafe { client.GetMixFormat() }.context("GetMixFormat failed")?;
+        if mix_ptr.is_null() {
+            anyhow::bail!("GetMixFormat returned null pointer");
+        }
+        let parsed = unsafe { parse_mix_format(mix_ptr) };
+        let init_res = unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                base_flags,
+                buf_hns,
+                0,
+                mix_ptr,
+                None,
+            )
+        };
+        unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+        init_res.context("IAudioClient::Initialize(native mix format) failed")?;
+        parsed.context("unsupported native WASAPI capture mix format")?
+    };
 
-    // SAFETY: `event` outlives `client` in this function.
-    unsafe { client.SetEventHandle(event) }.context("SetEventHandle failed")?;
+    let event_guard = if kind == CaptureStreamKind::NativeCapture {
+        let event: HANDLE =
+            unsafe { CreateEventW(None, false, false, None) }.context("CreateEventW failed")?;
+        let guard = EventGuard(event);
+        unsafe { client.SetEventHandle(event) }.context("IAudioClient::SetEventHandle failed")?;
+        Some(guard)
+    } else {
+        None
+    };
 
-    // SAFETY: `client` is initialized.
+    Ok((active_fmt, event_guard))
+}
+
+/// Run a single capture session until `running` turns false or the device invalidates.
+#[allow(clippy::too_many_arguments)]
+fn run_capture_session(
+    capture_device_id: &str,
+    kind: CaptureStreamKind,
+    config: &StreamConfig,
+    running: &AtomicBool,
+    captured_frames: &AtomicU64,
+    non_silent_frames: &AtomicU64,
+    last_error: &Mutex<Option<String>>,
+    producer: &mut rtrb::Producer<f32>,
+    wakeup: Option<&Wakeup>,
+) -> Result<bool> {
+    let device = find_imm_device(capture_device_id)?;
+
+    // Only loopback mode needs a silent render keepalive; native `eCapture` is clocked directly.
+    let _keepalive = if kind == CaptureStreamKind::RenderLoopback {
+        LoopbackKeepalive::try_start(&device)
+    } else {
+        None
+    };
+
+    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .context("IAudioClient activation failed for capture")?;
+
+    let (active_fmt, event_guard) = initialize_capture_client(&client, config, kind)?;
+
     let capture_client: IAudioCaptureClient =
         unsafe { client.GetService() }.context("GetService::<IAudioCaptureClient> failed")?;
 
-    // SAFETY: Start loopback capture.
     unsafe { client.Start() }.context("IAudioClient::Start failed")?;
 
-    let channels = usize::from(config.channels.max(1));
-    let silence_quantum_samples = config.buffer_size as usize * channels;
+    if let Ok(mut err_guard) = last_error.lock() {
+        *err_guard = None;
+    }
+
+    let out_channels = usize::from(config.channels.max(1));
+    let fast_f32_passthrough = active_fmt.sample_format == CaptureSampleFormat::F32
+        && active_fmt.src_channels == out_channels;
+    let silence_quantum_samples = config.buffer_size as usize * out_channels;
+    let mut last_packet_at = Instant::now();
     let mut invalidated = false;
 
     // --- Real-time capture loop: ZERO heap allocations, ZERO locks ---
     while running.load(Ordering::Acquire) {
-        // NOTE: In Windows WASAPI loopback, when no app is actively playing audio,
-        // the audio engine pauses signaling the loopback event. Using a short 10 ms
-        // timeout keeps our master DSP clock ticking with clean silence frames so
-        // follower devices never underrun during idle gaps.
-        // SAFETY: `event` is valid.
-        let _ = unsafe { WaitForSingleObject(event, 10) };
+        if let Some(ev) = &event_guard {
+            // Event-driven wait for native `eCapture` (e.g. `CABLE Output`).
+            let wait = unsafe { WaitForSingleObject(ev.0, 50) };
+            if wait != WAIT_OBJECT_0 {
+                continue;
+            }
+        }
 
-        let mut received_packet = false;
         loop {
-            // SAFETY: Valid `IAudioCaptureClient`.
             let packet_frames = match unsafe { capture_client.GetNextPacketSize() } {
                 Ok(n) => n,
                 Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => {
@@ -153,13 +400,12 @@ fn run_capture_session(
             if packet_frames == 0 {
                 break;
             }
-            received_packet = true;
+            last_packet_at = Instant::now();
 
             let mut data_ptr: *mut u8 = std::ptr::null_mut();
             let mut num_frames: u32 = 0;
             let mut buffer_flags: u32 = 0;
 
-            // SAFETY: Pointers are valid stack variables for `GetBuffer`.
             if let Err(e) = unsafe {
                 capture_client.GetBuffer(
                     &mut data_ptr,
@@ -175,29 +421,67 @@ fn run_capture_session(
                 break;
             }
 
-            let total_samples = num_frames as usize * channels;
+            let frames_in = num_frames as usize;
+            let total_out_samples = frames_in * out_channels;
             let is_silent = (buffer_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
 
-            if total_samples > 0 {
-                let writable = frame_floor(producer.slots().min(total_samples), channels);
+            if total_out_samples > 0 {
+                let writable = frame_floor(producer.slots().min(total_out_samples), out_channels);
+                let writable_frames = writable / out_channels;
                 if writable > 0 {
                     if let Ok(mut chunk) = producer.write_chunk(writable) {
                         let (s1, s2) = chunk.as_mut_slices();
+                        let mut packet_has_signal = false;
+
                         if is_silent || data_ptr.is_null() {
                             s1.fill(0.0);
                             s2.fill(0.0);
-                        } else {
-                            // SAFETY: WASAPI guarantees `data_ptr` holds `num_frames * channels` `f32` samples.
+                        } else if fast_f32_passthrough {
                             let src = unsafe {
-                                std::slice::from_raw_parts(data_ptr.cast::<f32>(), total_samples)
+                                std::slice::from_raw_parts(
+                                    data_ptr.cast::<f32>(),
+                                    total_out_samples,
+                                )
                             };
                             let n1 = s1.len();
                             s1.copy_from_slice(&src[..n1]);
                             if !s2.is_empty() {
                                 s2.copy_from_slice(&src[n1..n1 + s2.len()]);
                             }
+                            packet_has_signal = src[..writable].iter().any(|&v| v.abs() > 1e-6);
+                        } else {
+                            let n1 = s1.len();
+                            for f in 0..writable_frames {
+                                let l = unsafe { read_capture_sample(data_ptr, f, 0, active_fmt) };
+                                let r = if active_fmt.src_channels >= 2 {
+                                    unsafe { read_capture_sample(data_ptr, f, 1, active_fmt) }
+                                } else {
+                                    l
+                                };
+                                if l.abs() > 1e-6 || r.abs() > 1e-6 {
+                                    packet_has_signal = true;
+                                }
+                                for ch in 0..out_channels {
+                                    let val = match ch {
+                                        0 => l,
+                                        1 => r,
+                                        _ => 0.0,
+                                    };
+                                    let pos = f * out_channels + ch;
+                                    if pos < n1 {
+                                        s1[pos] = val;
+                                    } else {
+                                        s2[pos - n1] = val;
+                                    }
+                                }
+                            }
                         }
+
                         chunk.commit_all();
+                        captured_frames.fetch_add(writable_frames as u64, Ordering::Relaxed);
+                        if packet_has_signal {
+                            non_silent_frames.fetch_add(writable_frames as u64, Ordering::Relaxed);
+                        }
                         if let Some(w) = wakeup {
                             w.notify();
                         }
@@ -205,7 +489,6 @@ fn run_capture_session(
                 }
             }
 
-            // SAFETY: Matches `GetBuffer` with exact `num_frames`.
             if let Err(e) = unsafe { capture_client.ReleaseBuffer(num_frames) } {
                 if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
                     invalidated = true;
@@ -218,27 +501,34 @@ fn run_capture_session(
             break;
         }
 
-        // If loopback was idle for this 10 ms tick, push frame-aligned silence to keep master cadence alive.
-        if !received_packet {
-            let silence_writable = frame_floor(
-                producer.slots().min(silence_quantum_samples),
-                channels,
-            );
-            if silence_writable >= silence_quantum_samples && silence_writable > 0 {
-                if let Ok(mut chunk) = producer.write_chunk(silence_writable) {
-                    let (s1, s2) = chunk.as_mut_slices();
-                    s1.fill(0.0);
-                    s2.fill(0.0);
-                    chunk.commit_all();
-                    if let Some(w) = wakeup {
-                        w.notify();
+        if kind == CaptureStreamKind::RenderLoopback {
+            thread::sleep(Duration::from_millis(4));
+
+            // Only synthesize silence if Windows truly paused loopback for >= 25 ms
+            // (prevents ever double-feeding samples on top of active WASAPI packets).
+            if last_packet_at.elapsed() >= Duration::from_millis(25) {
+                last_packet_at = Instant::now();
+                let silence_writable =
+                    frame_floor(producer.slots().min(silence_quantum_samples), out_channels);
+                if silence_writable >= silence_quantum_samples && silence_writable > 0 {
+                    if let Ok(mut chunk) = producer.write_chunk(silence_writable) {
+                        let (s1, s2) = chunk.as_mut_slices();
+                        s1.fill(0.0);
+                        s2.fill(0.0);
+                        chunk.commit_all();
+                        captured_frames.fetch_add(
+                            (silence_writable / out_channels) as u64,
+                            Ordering::Relaxed,
+                        );
+                        if let Some(w) = wakeup {
+                            w.notify();
+                        }
                     }
                 }
             }
         }
     }
 
-    // SAFETY: Stop capture cleanly.
     let _ = unsafe { client.Stop() };
     Ok(invalidated)
 }
@@ -251,23 +541,31 @@ impl AudioInputStream for WasapiLoopbackCapture {
         let mut producer = self
             .producer
             .take()
-            .context("loopback capture ring-buffer producer already moved")?;
+            .context("capture ring-buffer producer already moved")?;
 
-        let device_id = self.device.id.clone();
-        let device_name = self.device.name.clone();
+        let capture_device_id = self.capture_device_id.clone();
+        let capture_device_name = self.capture_device_name.clone();
+        let kind = self.kind;
         let config = self.config.clone();
         let running = Arc::clone(&self.running);
+        let captured_frames = Arc::clone(&self.captured_frames);
+        let non_silent_frames = Arc::clone(&self.non_silent_frames);
+        let last_error = Arc::clone(&self.last_error);
         let wakeup = self.wakeup.clone();
 
         running.store(true, Ordering::Release);
 
         let handle = thread::Builder::new()
-            .name("wasapi-loopback-cap".to_string())
+            .name("wasapi-capture".to_string())
             .spawn(move || {
                 let _com = match ComGuard::init_mta() {
                     Ok(c) => c,
                     Err(e) => {
-                        tracing::error!("WASAPI capture COM init failed: {e}");
+                        let msg = format!("WASAPI capture COM init failed: {e}");
+                        tracing::error!("{msg}");
+                        if let Ok(mut g) = last_error.lock() {
+                            *g = Some(msg);
+                        }
                         running.store(false, Ordering::Release);
                         return;
                     }
@@ -276,30 +574,39 @@ impl AudioInputStream for WasapiLoopbackCapture {
 
                 while running.load(Ordering::Acquire) {
                     match run_capture_session(
-                        &device_id,
+                        &capture_device_id,
+                        kind,
                         &config,
                         &running,
+                        &captured_frames,
+                        &non_silent_frames,
+                        &last_error,
                         &mut producer,
                         wakeup.as_deref(),
                     ) {
                         Ok(true) => {
                             tracing::warn!(
-                                device = %device_name,
+                                device = %capture_device_name,
                                 "WASAPI capture endpoint invalidated; retrying in 500 ms"
                             );
                             thread::sleep(Duration::from_millis(500));
                         }
                         Ok(false) => break,
                         Err(err) => {
+                            let msg = format!("{err:#}");
                             tracing::error!(
-                                device = %device_name,
-                                "WASAPI capture error (retrying in 1 s): {err}"
+                                device = %capture_device_name,
+                                ?kind,
+                                "WASAPI capture error (retrying in 1 s): {msg}"
                             );
+                            if let Ok(mut g) = last_error.lock() {
+                                *g = Some(msg);
+                            }
                             thread::sleep(Duration::from_secs(1));
                         }
                     }
                 }
-                tracing::info!(device = %device_name, "WASAPI capture thread exited");
+                tracing::info!(device = %capture_device_name, ?kind, "WASAPI capture thread exited");
             })
             .context("failed to spawn WASAPI capture thread")?;
 
@@ -321,6 +628,18 @@ impl AudioInputStream for WasapiLoopbackCapture {
 
     fn stream_config(&self) -> &StreamConfig {
         &self.config
+    }
+
+    fn captured_frames(&self) -> u64 {
+        self.captured_frames.load(Ordering::Relaxed)
+    }
+
+    fn non_silent_frames(&self) -> u64 {
+        self.non_silent_frames.load(Ordering::Relaxed)
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|g| g.clone())
     }
 }
 

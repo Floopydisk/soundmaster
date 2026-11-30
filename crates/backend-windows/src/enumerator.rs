@@ -7,7 +7,7 @@ use std::sync::Arc;
 use windows::core::{implement, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, EDataFlow, ERole, IAudioClient, IMMDevice, IMMDeviceEnumerator,
+    eCapture, eConsole, eRender, EDataFlow, ERole, IAudioClient, IMMDevice, IMMDeviceEnumerator,
     IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, DEVICE_STATE,
     DEVICE_STATE_ACTIVE,
 };
@@ -75,14 +75,24 @@ unsafe fn pwstr_to_string_and_free(ptr: PWSTR) -> String {
 /// and `EndpointFormFactor` property.
 fn classify_device(name: &str, form_factor: Option<u32>) -> DeviceType {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("virtual")
-        || lower.contains("cable")
-        || lower.contains("soundmaster")
+    // NVIDIA Virtual Audio Device is a GPU/display stub, not a loopback virtual soundcard.
+    if lower.contains("nvidia") {
+        return DeviceType::Hdmi;
+    }
+    if lower.contains("soundmaster")
+        || lower.contains("vb-audio")
+        || lower.contains("cable input")
+        || lower.contains("cable in ")
         || lower.contains("voicemeeter")
+        || lower.contains("virtual audio cable")
+        || lower.contains("virtual")
+        || lower.contains("cable")
     {
         return DeviceType::Virtual;
     }
     if lower.contains("bluetooth")
+        || lower.contains("bt-")
+        || lower.contains("bt ")
         || lower.contains("hands-free")
         || lower.contains("airpods")
         || lower.contains("bose")
@@ -94,7 +104,8 @@ fn classify_device(name: &str, form_factor: Option<u32>) -> DeviceType {
     if lower.contains("usb") || lower.contains("dac") || lower.contains("focusrite") {
         return DeviceType::UsbDac;
     }
-    if lower.contains("hdmi") || lower.contains("displayport") || lower.contains("nvidia") {
+    if lower.contains("hdmi") || lower.contains("displayport") || lower.contains("intel(r) display")
+    {
         return DeviceType::Hdmi;
     }
 
@@ -203,6 +214,41 @@ impl WasapiDeviceEnumerator {
     #[must_use]
     pub const fn new() -> Self {
         Self
+    }
+
+    /// Enumerate all active Windows capture (`eCapture`) audio endpoints (used to find
+    /// paired virtual cable outputs such as `"CABLE Output (VB-Audio Virtual Cable)"`).
+    pub fn enumerate_captures(&self) -> Result<Vec<DeviceInfo>> {
+        let _com = ComGuard::init_mta()?;
+        let enumerator = create_enumerator()?;
+
+        // SAFETY: Valid COM enumerator.
+        let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
+            .ok()
+            .and_then(|dev| {
+                // SAFETY: Valid `IMMDevice`.
+                unsafe { dev.GetId().ok().map(|p| pwstr_to_string_and_free(p)) }
+            });
+
+        // SAFETY: Valid COM enumerator.
+        let collection = unsafe { enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) }
+            .context("EnumAudioEndpoints(eCapture, ACTIVE) failed")?;
+
+        // SAFETY: Valid `IMMDeviceCollection`.
+        let count = unsafe { collection.GetCount() }.context("GetCount failed")?;
+        let mut devices = Vec::with_capacity(count as usize);
+
+        for i in 0..count {
+            // SAFETY: `i < count` on valid collection.
+            if let Ok(dev) = unsafe { collection.Item(i) } {
+                match inspect_device(&dev, default_id.as_deref()) {
+                    Ok(info) => devices.push(info),
+                    Err(err) => tracing::warn!("skipping capture device index {i}: {err}"),
+                }
+            }
+        }
+
+        Ok(devices)
     }
 }
 

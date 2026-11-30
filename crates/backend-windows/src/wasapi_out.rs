@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use engine_core::rt::pop_frames;
 use engine_core::traits::{AudioOutputStream, DeviceInfo, StreamConfig};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -33,6 +33,8 @@ pub struct WasapiOutputStream {
     config: StreamConfig,
     running: Arc<AtomicBool>,
     underruns: Arc<AtomicU64>,
+    rendered_frames: Arc<AtomicU64>,
+    last_error: Arc<Mutex<Option<String>>>,
     consumer: Option<rtrb::Consumer<f32>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -46,6 +48,8 @@ impl WasapiOutputStream {
             config,
             running: Arc::new(AtomicBool::new(false)),
             underruns: Arc::new(AtomicU64::new(0)),
+            rendered_frames: Arc::new(AtomicU64::new(0)),
+            last_error: Arc::new(Mutex::new(None)),
             consumer: Some(consumer),
             thread: None,
         }
@@ -131,11 +135,14 @@ pub(crate) fn build_f32_output_format(sample_rate: u32, channels: u16) -> F32Out
 
 /// Run one WASAPI render session until `running` becomes false or the device invalidates.
 /// Returns `Ok(true)` if the device was invalidated and should be reconnected, `Ok(false)` on clean stop.
+#[allow(clippy::too_many_arguments)]
 fn run_render_session(
     device_id: &str,
     config: &StreamConfig,
     running: &AtomicBool,
     underruns: &AtomicU64,
+    rendered_frames: &AtomicU64,
+    last_error: &Mutex<Option<String>>,
     consumer: &mut rtrb::Consumer<f32>,
 ) -> Result<bool> {
     let device = find_imm_device(device_id)?;
@@ -168,11 +175,17 @@ fn run_render_session(
 
     // SAFETY: `fmt` stays alive on the stack for `Initialize`, and `as_waveformat_ptr()`
     // points to either a plain `WAVEFORMATEX` or the `Format` header of `WAVEFORMATEXTENSIBLE`.
+    // In shared mode, passing `0` lets Windows pick the exact hardware engine period cleanly.
+    let requested_buf = if config.exclusive_mode {
+        hns_duration.max(100_000)
+    } else {
+        0
+    };
     unsafe {
         client.Initialize(
             share_mode,
             flags,
-            hns_duration.max(100_000),
+            requested_buf,
             periodicity,
             fmt.as_waveformat_ptr(),
             None,
@@ -211,6 +224,10 @@ fn run_render_session(
         std::ptr::write_bytes(ptr, 0, total_samples * std::mem::size_of::<f32>());
         render_client.ReleaseBuffer(buffer_frames, 0)?;
         client.Start()?;
+    }
+
+    if let Ok(mut err_guard) = last_error.lock() {
+        *err_guard = None;
     }
 
     let channels = usize::from(config.channels.max(1));
@@ -266,6 +283,7 @@ fn run_render_session(
             }
             break;
         }
+        rendered_frames.fetch_add(u64::from(avail_frames), Ordering::Relaxed);
     }
 
     // SAFETY: Stop stream cleanly on exit.
@@ -290,6 +308,8 @@ impl AudioOutputStream for WasapiOutputStream {
         let config = self.config.clone();
         let running = Arc::clone(&self.running);
         let underruns = Arc::clone(&self.underruns);
+        let rendered_frames = Arc::clone(&self.rendered_frames);
+        let last_error = Arc::clone(&self.last_error);
 
         running.store(true, Ordering::Release);
 
@@ -299,7 +319,11 @@ impl AudioOutputStream for WasapiOutputStream {
                 let _com = match ComGuard::init_mta() {
                     Ok(c) => c,
                     Err(e) => {
-                        tracing::error!("WASAPI output COM init failed for {device_name}: {e}");
+                        let msg = format!("WASAPI output COM init failed for {device_name}: {e}");
+                        tracing::error!("{msg}");
+                        if let Ok(mut g) = last_error.lock() {
+                            *g = Some(msg);
+                        }
                         running.store(false, Ordering::Release);
                         return;
                     }
@@ -312,6 +336,8 @@ impl AudioOutputStream for WasapiOutputStream {
                         &config,
                         &running,
                         &underruns,
+                        &rendered_frames,
+                        &last_error,
                         &mut consumer,
                     ) {
                         Ok(true) => {
@@ -323,10 +349,14 @@ impl AudioOutputStream for WasapiOutputStream {
                         }
                         Ok(false) => break,
                         Err(err) => {
+                            let msg = format!("{err:#}");
                             tracing::error!(
                                 device = %device_name,
-                                "WASAPI render session error (retrying in 1 s): {err}"
+                                "WASAPI render session error (retrying in 1 s): {msg}"
                             );
+                            if let Ok(mut g) = last_error.lock() {
+                                *g = Some(msg);
+                            }
                             thread::sleep(Duration::from_secs(1));
                         }
                     }
@@ -361,6 +391,14 @@ impl AudioOutputStream for WasapiOutputStream {
 
     fn underrun_count(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)
+    }
+
+    fn rendered_frames(&self) -> u64 {
+        self.rendered_frames.load(Ordering::Relaxed)
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|g| g.clone())
     }
 }
 
