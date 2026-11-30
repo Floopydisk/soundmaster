@@ -55,6 +55,11 @@ impl EqBandParams {
             return BiquadCoeffs::UNITY;
         }
         match self.filter_type {
+            FilterType::PeakingEq | FilterType::LowShelf | FilterType::HighShelf
+                if self.gain_db.abs() < 1e-3 =>
+            {
+                BiquadCoeffs::UNITY
+            }
             FilterType::PeakingEq => {
                 BiquadCoeffs::peaking_eq(sample_rate, self.freq_hz, self.gain_db, self.q)
             }
@@ -459,12 +464,25 @@ impl SmoothedBiquad {
         self.target_coeffs
     }
 
+    /// True when no ramp is running and both current and target coefficients are `UNITY`.
+    #[inline]
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        self.ramp_remaining == 0
+            && self.target_coeffs == BiquadCoeffs::UNITY
+            && self.filter.coefficients() == BiquadCoeffs::UNITY
+    }
+
     /// Schedule a smooth transition to `new_coeffs`.
     /// No-op if `new_coeffs` already equals the current target.
     #[inline]
     pub fn set_target_coefficients(&mut self, new_coeffs: BiquadCoeffs) {
         if self.target_coeffs == new_coeffs {
             return;
+        }
+        // Clear any stale TDF-II delay state held over while this slot was skipped at identity.
+        if self.is_identity() {
+            self.filter.reset();
         }
         self.start_coeffs = self.filter.coefficients();
         self.target_coeffs = new_coeffs;
@@ -624,5 +642,80 @@ mod tests {
             max_delta < 0.35,
             "smoothed transition should stay click-free, max_delta={max_delta}"
         );
+    }
+
+    #[test]
+    fn flat_gain_bands_map_to_unity() {
+        let sr = 48_000.0;
+        for ft in [FilterType::PeakingEq, FilterType::LowShelf, FilterType::HighShelf] {
+            for gain in [0.0_f32, 0.0009, -0.0009] {
+                let p = EqBandParams {
+                    filter_type: ft,
+                    freq_hz: 1000.0,
+                    gain_db: gain,
+                    q: 1.0,
+                    enabled: true,
+                };
+                assert_eq!(
+                    p.to_coeffs(sr),
+                    BiquadCoeffs::UNITY,
+                    "{ft:?} at {gain} dB should map to UNITY"
+                );
+            }
+            let active = EqBandParams {
+                filter_type: ft,
+                freq_hz: 1000.0,
+                gain_db: 0.01,
+                q: 1.0,
+                enabled: true,
+            };
+            assert_ne!(
+                active.to_coeffs(sr),
+                BiquadCoeffs::UNITY,
+                "{ft:?} at 0.01 dB should not be UNITY"
+            );
+        }
+
+        let lp = EqBandParams {
+            filter_type: FilterType::LowPass,
+            freq_hz: 1000.0,
+            gain_db: 0.0,
+            q: 0.707_106_77,
+            enabled: true,
+        };
+        assert_ne!(lp.to_coeffs(sr), BiquadCoeffs::UNITY);
+    }
+
+    #[test]
+    fn is_identity_lifecycle_and_reset_from_identity() {
+        let sr = 48_000.0;
+        let mut smooth = SmoothedBiquad::new(BiquadCoeffs::UNITY, 64);
+        assert!(smooth.is_identity());
+
+        let boost = BiquadCoeffs::peaking_eq(sr, 1000.0, 6.0, 1.0);
+        smooth.set_target_coefficients(boost);
+        assert!(!smooth.is_identity());
+
+        let mut sig = generate_sine(1000.0, sr, 256);
+        smooth.process_block_smoothed(&mut sig);
+        assert!(!smooth.is_identity());
+        assert!(smooth.filter.s1 != 0.0 || smooth.filter.s2 != 0.0);
+
+        smooth.set_target_coefficients(BiquadCoeffs::UNITY);
+        assert!(!smooth.is_identity());
+
+        // Process fewer than 64 samples: still ramping -> not identity.
+        let mut ramp_part = vec![0.1_f32; 32];
+        smooth.process_block_smoothed(&mut ramp_part);
+        assert!(!smooth.is_identity());
+
+        // Finish the remaining 32 samples of the 64-sample ramp.
+        smooth.process_block_smoothed(&mut ramp_part);
+        assert!(smooth.is_identity());
+
+        // Re-enabling from identity must reset stale filter state before ramping.
+        smooth.set_target_coefficients(boost);
+        assert_eq!(smooth.filter.s1, 0.0);
+        assert_eq!(smooth.filter.s2, 0.0);
     }
 }
