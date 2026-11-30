@@ -112,6 +112,7 @@ pub struct SmoothedDelayLine {
     step_per_sample: f32,
     ramp_samples: usize,
     ramp_remaining: usize,
+    stale: bool,
 }
 
 impl SmoothedDelayLine {
@@ -127,6 +128,7 @@ impl SmoothedDelayLine {
             step_per_sample: 0.0,
             ramp_samples: ramp_samples.max(1),
             ramp_remaining: 0,
+            stale: false,
         }
     }
 
@@ -151,6 +153,10 @@ impl SmoothedDelayLine {
         if (self.target_delay - clamped).abs() < 1e-4 {
             return;
         }
+        if self.stale {
+            self.inner.reset();
+            self.stale = false;
+        }
         self.target_delay = clamped;
         let current = self.inner.delay_samples();
         self.step_per_sample = (clamped - current) / self.ramp_samples as f32;
@@ -168,6 +174,10 @@ impl SmoothedDelayLine {
     #[inline]
     pub fn set_delay_immediate(&mut self, delay_samples: f32) {
         let clamped = delay_samples.clamp(0.0, self.inner.max_delay_samples() as f32);
+        if self.stale {
+            self.inner.reset();
+            self.stale = false;
+        }
         self.target_delay = clamped;
         self.ramp_remaining = 0;
         self.step_per_sample = 0.0;
@@ -179,6 +189,7 @@ impl SmoothedDelayLine {
         self.inner.reset();
         self.inner.set_delay_samples(self.target_delay);
         self.ramp_remaining = 0;
+        self.stale = false;
     }
 
     /// Process one sample with delay smoothing. Zero allocations.
@@ -197,7 +208,15 @@ impl SmoothedDelayLine {
     }
 
     /// Process a block in-place with delay smoothing. Zero allocations.
+    #[allow(clippy::float_cmp)] // `target_delay` and `inner.delay_samples` are assigned exact 0.0.
     pub fn process_block(&mut self, buf: &mut [f32]) {
+        if self.ramp_remaining == 0
+            && self.target_delay == 0.0
+            && self.inner.delay_samples() == 0.0
+        {
+            self.stale = true;
+            return;
+        }
         if self.ramp_remaining == 0 {
             self.inner.process_block(buf);
             return;
@@ -276,5 +295,36 @@ mod tests {
         for (a, b) in out_s.iter().zip(out_b.iter()) {
             assert!((a - b).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn zero_delay_bypass_then_raise_outputs_zeros_not_stale_audio() {
+        let mut dl = SmoothedDelayLine::new(1024, SmoothedDelayLine::DEFAULT_RAMP_SAMPLES);
+        dl.set_delay_immediate(100.0);
+
+        // Fill the entire circular buffer with 1.0.
+        let mut ones = vec![1.0_f32; 2048];
+        dl.process_block(&mut ones);
+
+        // Ramp delay back down to 0.0 (256-sample ramp completes inside 512 samples).
+        dl.set_delay_samples(0.0);
+        let mut ramp_buf = vec![1.0_f32; 512];
+        dl.process_block(&mut ramp_buf);
+
+        // Next block at steady-state 0 delay must bypass untouched and mark stale.
+        let input = vec![1.0_f32; 512];
+        let mut bypass_buf = input.clone();
+        dl.process_block(&mut bypass_buf);
+        assert_eq!(bypass_buf, input);
+        assert!(dl.stale);
+
+        // Raising delay back above 0 must reset stale audio first so zeros produce only zeros.
+        dl.set_delay_samples(100.0);
+        let mut zeros = vec![0.0_f32; 512];
+        dl.process_block(&mut zeros);
+        assert!(
+            zeros.iter().all(|&s| s == 0.0),
+            "stale audio leaked after zero-delay bypass"
+        );
     }
 }

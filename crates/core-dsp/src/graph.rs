@@ -7,11 +7,11 @@
 
 #![forbid(unsafe_code)]
 
-use crate::biquad::{EqBandParams, SmoothedBiquad};
+use crate::biquad::{BiquadCoeffs, EqBandParams, SmoothedBiquad};
 use crate::crossover::{CrossoverMode, CrossoverOrder, LinkwitzRileyCrossover};
 use crate::db_to_linear;
 use crate::delay_line::SmoothedDelayLine;
-use crate::matrix::{InputChannel, RouteConfig, RoutingMatrix};
+use crate::matrix::{InputChannel, RouteConfig, RoutingMatrix, MAX_ROUTES_PER_BUS};
 use crate::metering::LevelMeter;
 use serde::{Deserialize, Serialize};
 
@@ -89,9 +89,9 @@ impl DspGraphConfig {
 
 /// Pre-allocated per-bus real-time DSP processing chain.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct OutputBus {
     eq_chain: [SmoothedBiquad; MAX_EQ_BANDS],
-    active_eq_count: usize,
     crossover: LinkwitzRileyCrossover,
     crossover_mode: CrossoverMode,
     delay: SmoothedDelayLine,
@@ -100,6 +100,9 @@ pub struct OutputBus {
     target_gain_linear: f32,
     mute: bool,
     phase_invert: bool,
+    config_active: bool,
+    has_audible_route: bool,
+    silent: bool,
     output_buffer: Vec<f32>,
 }
 
@@ -110,12 +113,8 @@ impl OutputBus {
         let max_delay_samples = ((MAX_DELAY_MS * 0.001) * sample_rate).ceil() as usize;
         Self {
             eq_chain: std::array::from_fn(|_| {
-                SmoothedBiquad::new(
-                    crate::biquad::BiquadCoeffs::UNITY,
-                    SmoothedBiquad::DEFAULT_RAMP_SAMPLES,
-                )
+                SmoothedBiquad::new(BiquadCoeffs::UNITY, SmoothedBiquad::DEFAULT_RAMP_SAMPLES)
             }),
-            active_eq_count: 0,
             crossover: LinkwitzRileyCrossover::new(CrossoverOrder::Lr4, 80.0, sample_rate),
             crossover_mode: CrossoverMode::Bypass,
             delay: SmoothedDelayLine::new(
@@ -127,19 +126,21 @@ impl OutputBus {
             target_gain_linear: 1.0,
             mute: false,
             phase_invert: false,
+            config_active: false,
+            has_audible_route: false,
+            silent: true,
             output_buffer: vec![0.0; block_size],
         }
     }
 
     /// Apply configuration in-place without allocating.
     pub fn apply_config(&mut self, cfg: &OutputBusConfig, sample_rate: f32) {
-        let band_count = cfg.eq_bands.len().min(MAX_EQ_BANDS);
-        self.active_eq_count = band_count;
-        for (i, band) in cfg.eq_bands.iter().take(MAX_EQ_BANDS).enumerate() {
-            self.eq_chain[i].set_target_coefficients(band.to_coeffs(sample_rate));
-        }
-        for i in band_count..MAX_EQ_BANDS {
-            self.eq_chain[i].set_target_coefficients(crate::biquad::BiquadCoeffs::UNITY);
+        for (i, slot) in self.eq_chain.iter_mut().enumerate() {
+            let target = cfg
+                .eq_bands
+                .get(i)
+                .map_or(BiquadCoeffs::UNITY, |band| band.to_coeffs(sample_rate));
+            slot.set_target_coefficients(target);
         }
 
         self.crossover_mode = cfg.crossover_mode;
@@ -160,6 +161,42 @@ impl OutputBus {
             }
         };
         self.target_gain_linear = lin;
+
+        self.config_active = cfg.active;
+        self.has_audible_route = cfg
+            .routes
+            .iter()
+            .take(MAX_ROUTES_PER_BUS)
+            .any(|r| r.effective_gain() != 0.0);
+    }
+
+    /// Mark a bus slot beyond `config.buses.len()` as inactive.
+    pub fn deactivate(&mut self) {
+        self.config_active = false;
+        self.has_audible_route = false;
+    }
+
+    /// Whether this bus needs DSP processing on the current block.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::float_cmp)] // `gain_linear` is assigned exact `0.0` at mute/silence completion.
+    pub fn is_active(&self) -> bool {
+        self.config_active && self.has_audible_route && !(self.mute && self.gain_linear == 0.0)
+    }
+
+    /// Whether this bus has already transitioned to silent and cleared its state.
+    #[inline]
+    #[must_use]
+    pub fn is_silent(&self) -> bool {
+        self.silent
+    }
+
+    /// Transition an inactive bus to silence once: clear filters/buffer and set `gain_linear = 0.0`
+    /// so any subsequent reactivation fades in over one block rather than clicking.
+    fn go_silent(&mut self) {
+        self.reset();
+        self.gain_linear = 0.0;
+        self.silent = true;
     }
 
     /// Process the bus's `output_buffer[..frames]` in-place:
@@ -172,9 +209,11 @@ impl OutputBus {
         // 1. Crossover (Bypass / HighPass / LowPass)
         self.crossover.process_in_place(buf, self.crossover_mode);
 
-        // 2. Multi-band Parametric EQ (de-zippered)
-        for i in 0..self.active_eq_count {
-            self.eq_chain[i].process_block_smoothed(buf);
+        // 2. Multi-band Parametric EQ (de-zippered, skipping identity slots)
+        for eq in &mut self.eq_chain {
+            if !eq.is_identity() {
+                eq.process_block_smoothed(buf);
+            }
         }
 
         // 3. Smoothed bus gain / mute / polarity invert
@@ -300,6 +339,7 @@ impl DspGraph {
         }
         for idx in count..self.output_buses.len() {
             self.routing_matrix.clear_routes(idx);
+            self.output_buses[idx].deactivate();
         }
     }
 
@@ -362,6 +402,13 @@ impl DspGraph {
         let r = &self.scratch_right[..frames];
 
         for (bus_idx, bus) in self.output_buses.iter_mut().enumerate() {
+            if !bus.is_active() {
+                if !bus.silent {
+                    bus.go_silent();
+                }
+                continue;
+            }
+            bus.silent = false;
             self.routing_matrix
                 .process_single_bus(bus_idx, l, r, &mut bus.output_buffer[..frames]);
             bus.process_in_place(frames);
@@ -540,5 +587,222 @@ mod tests {
         convert_i32_stereo_to_planar(&[i32::MIN, 1_073_741_824], &mut l[..1], &mut r[..1]);
         assert!((l[0] + 1.0).abs() < 1e-6);
         assert!((r[0] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn inactive_bus_outputs_zeros_and_neighbor_unaffected() {
+        let sr = 48_000.0;
+        let frames = 256;
+        let mut graph = DspGraph::new(sr, frames, 3);
+        let mut cfg = DspGraphConfig::stereo_passthrough();
+        cfg.generation = 1;
+        cfg.buses[1].active = false;
+        graph.apply_config(&cfg);
+
+        let left: Vec<f32> = (0..frames)
+            .map(|i| (2.0 * PI * 440.0 * i as f32 / sr).sin())
+            .collect();
+        let right: Vec<f32> = (0..frames)
+            .map(|i| (2.0 * PI * 880.0 * i as f32 / sr).sin())
+            .collect();
+
+        graph.process_planar(&left, &right);
+        assert_eq!(graph.get_output_buffer(0), &left[..]);
+        assert!(graph.get_output_buffer(1).iter().all(|&s| s == 0.0));
+        assert!(graph.get_output_buffer(2).iter().all(|&s| s == 0.0));
+        assert!(graph.output_buses[1].is_silent());
+        assert!(graph.output_buses[2].is_silent());
+
+        // Reactivate bus 1 -> process blocks until fade-in finishes, then exact match.
+        cfg.generation = 2;
+        cfg.buses[1].active = true;
+        graph.apply_config(&cfg);
+        for _ in 0..3 {
+            graph.process_planar(&left, &right);
+        }
+        assert_eq!(graph.get_output_buffer(1), &right[..]);
+        assert!(!graph.output_buses[1].is_silent());
+
+        // Deactivate bus 1 again -> immediate silence on next block, bus 0 still exact.
+        cfg.generation = 3;
+        cfg.buses[1].active = false;
+        graph.apply_config(&cfg);
+        graph.process_planar(&left, &right);
+        assert!(graph.get_output_buffer(1).iter().all(|&s| s == 0.0));
+        assert!(graph.output_buses[1].is_silent());
+        assert_eq!(graph.get_output_buffer(0), &left[..]);
+
+        // Bus with only a zero-gain route (muted route or -120 dB) is also inactive/silent.
+        cfg.generation = 4;
+        cfg.buses[1].active = true;
+        cfg.buses[1].routes = vec![RouteConfig {
+            source: InputChannel::Right,
+            gain_db: -120.0,
+            mute: false,
+            phase_invert: false,
+        }];
+        graph.apply_config(&cfg);
+        graph.process_planar(&left, &right);
+        assert!(graph.get_output_buffer(1).iter().all(|&s| s == 0.0));
+        assert!(graph.output_buses[1].is_silent());
+    }
+
+    #[test]
+    fn muted_bus_fades_then_goes_silent() {
+        let sr = 48_000.0;
+        let frames = 256;
+        let mut graph = DspGraph::new(sr, frames, 2);
+        let mut cfg = DspGraphConfig::stereo_passthrough();
+        cfg.generation = 1;
+        graph.apply_config(&cfg);
+
+        let left: Vec<f32> = (0..frames)
+            .map(|i| (2.0 * PI * 440.0 * i as f32 / sr).sin())
+            .collect();
+        let right: Vec<f32> = (0..frames)
+            .map(|i| (2.0 * PI * 880.0 * i as f32 / sr).sin())
+            .collect();
+
+        graph.process_planar(&left, &right);
+        assert_eq!(graph.get_output_buffer(0), &left[..]);
+        assert_eq!(graph.get_output_buffer(1), &right[..]);
+
+        // Mute bus 1: block A fades smoothly to 0, still not silent during ramp.
+        cfg.generation = 2;
+        cfg.buses[1].mute = true;
+        graph.apply_config(&cfg);
+        graph.process_planar(&left, &right);
+        assert!(graph.get_output_buffer(1).iter().any(|&s| s != 0.0));
+        assert!(!graph.output_buses[1].is_silent());
+        assert_eq!(graph.get_output_buffer(0), &left[..]);
+
+        // Block B: gain_linear == 0.0 + mute -> transitions to silent and zeros buffer.
+        graph.process_planar(&left, &right);
+        assert!(graph.get_output_buffer(1).iter().all(|&s| s == 0.0));
+        assert!(graph.output_buses[1].is_silent());
+        assert_eq!(graph.get_output_buffer(0), &left[..]);
+    }
+
+    #[test]
+    fn flat_or_disabled_eq_bands_are_exact_passthrough() {
+        let sr = 48_000.0;
+        let frames = 256;
+        let mut graph = DspGraph::new(sr, frames, 2);
+        let mut cfg = DspGraphConfig::stereo_passthrough();
+        cfg.generation = 1;
+        cfg.buses[0].eq_bands = vec![
+            EqBandParams {
+                filter_type: FilterType::PeakingEq,
+                freq_hz: 200.0,
+                gain_db: 0.0,
+                q: 1.0,
+                enabled: true,
+            },
+            EqBandParams {
+                filter_type: FilterType::LowShelf,
+                freq_hz: 80.0,
+                gain_db: 0.0005,
+                q: 0.707,
+                enabled: true,
+            },
+            EqBandParams {
+                filter_type: FilterType::HighShelf,
+                freq_hz: 10_000.0,
+                gain_db: -0.0005,
+                q: 0.707,
+                enabled: true,
+            },
+            EqBandParams {
+                filter_type: FilterType::PeakingEq,
+                freq_hz: 1000.0,
+                gain_db: 0.0,
+                q: 1.0,
+                enabled: true,
+            },
+            EqBandParams {
+                filter_type: FilterType::PeakingEq,
+                freq_hz: 4000.0,
+                gain_db: 0.0,
+                q: 1.0,
+                enabled: true,
+            },
+        ];
+        cfg.buses[1].eq_bands = vec![
+            EqBandParams {
+                filter_type: FilterType::PeakingEq,
+                freq_hz: 1000.0,
+                gain_db: 6.0,
+                q: 1.0,
+                enabled: false,
+            },
+            EqBandParams {
+                filter_type: FilterType::LowShelf,
+                freq_hz: 120.0,
+                gain_db: 6.0,
+                q: 0.707,
+                enabled: false,
+            },
+        ];
+        graph.apply_config(&cfg);
+
+        let left: Vec<f32> = (0..frames)
+            .map(|i| (2.0 * PI * 330.0 * i as f32 / sr).sin())
+            .collect();
+        let right: Vec<f32> = (0..frames)
+            .map(|i| (2.0 * PI * 660.0 * i as f32 / sr).cos())
+            .collect();
+
+        for _ in 0..3 {
+            graph.process_planar(&left, &right);
+        }
+        assert_eq!(graph.get_output_buffer(0), &left[..]);
+        assert_eq!(graph.get_output_buffer(1), &right[..]);
+        assert!(graph.output_buses[0]
+            .eq_chain
+            .iter()
+            .all(SmoothedBiquad::is_identity));
+        assert!(graph.output_buses[1]
+            .eq_chain
+            .iter()
+            .all(SmoothedBiquad::is_identity));
+    }
+
+    #[test]
+    fn disabling_band_ramps_to_identity_then_skips() {
+        let sr = 48_000.0;
+        let frames = 512;
+        let mut graph = DspGraph::new(sr, frames, 2);
+        let mut cfg = DspGraphConfig::stereo_passthrough();
+        cfg.generation = 1;
+        cfg.buses[0].eq_bands.push(EqBandParams {
+            filter_type: FilterType::PeakingEq,
+            freq_hz: 1000.0,
+            gain_db: 6.0,
+            q: 1.0,
+            enabled: true,
+        });
+        graph.apply_config(&cfg);
+
+        let sine: Vec<f32> = (0..frames)
+            .map(|i| (2.0 * PI * 1000.0 * i as f32 / sr).sin())
+            .collect();
+        for _ in 0..4 {
+            graph.process_planar(&sine, &sine);
+        }
+        assert_ne!(graph.get_output_buffer(0), &sine[..]);
+
+        // Disable band: right after apply_config, it is still ramping to identity.
+        cfg.generation = 2;
+        cfg.buses[0].eq_bands[0].enabled = false;
+        graph.apply_config(&cfg);
+        assert!(!graph.output_buses[0].eq_chain[0].is_identity());
+
+        // One 512-sample block completes the 64-sample ramp to identity.
+        graph.process_planar(&sine, &sine);
+        assert!(graph.output_buses[0].eq_chain[0].is_identity());
+
+        // Subsequent block skips EQ completely and outputs exact input.
+        graph.process_planar(&sine, &sine);
+        assert_eq!(graph.get_output_buffer(0), &sine[..]);
     }
 }
