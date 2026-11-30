@@ -118,6 +118,14 @@ pub trait AudioOutputStream: Send {
     fn underrun_count(&self) -> u64 {
         0
     }
+    /// Cumulative audio frames successfully submitted to the OS render endpoint.
+    fn rendered_frames(&self) -> u64 {
+        0
+    }
+    /// Most recent stream initialization or runtime error, if any.
+    fn last_error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Active audio capture / loopback stream pushing interleaved `f32` frames into an SPSC ring buffer.
@@ -126,6 +134,18 @@ pub trait AudioInputStream: Send {
     fn stop(&mut self) -> anyhow::Result<()>;
     fn is_running(&self) -> bool;
     fn stream_config(&self) -> &StreamConfig;
+    /// Cumulative audio frames captured (including idle keepalive frames).
+    fn captured_frames(&self) -> u64 {
+        0
+    }
+    /// Cumulative non-silent audio frames observed from system applications.
+    fn non_silent_frames(&self) -> u64 {
+        0
+    }
+    /// Most recent capture initialization or runtime error, if any.
+    fn last_error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Platform factory for creating output render streams and virtual/loopback capture streams.
@@ -161,6 +181,51 @@ pub struct BusTelemetry {
     pub delay_samples: u32,
     /// Cumulative render underrun count.
     pub underruns: u64,
+}
+
+/// Live capture, interception, and connectivity status reported by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineStatus {
+    /// Endpoint ID currently being captured (empty if capture is unavailable).
+    pub capture_device_id: String,
+    /// Human-readable friendly name of the capture endpoint.
+    pub capture_device_name: String,
+    /// Capture operating mode (`"virtual-intercept"`, `"loopback-fallback"`, `"unavailable"`).
+    pub capture_mode: String,
+    /// True when the daemon is actively managing the OS default playback device.
+    pub intercepting_default: bool,
+    /// Previous physical default playback endpoint that will be restored on stop.
+    pub previous_default_device_name: Option<String>,
+    /// Cumulative frames delivered by capture into the DSP pipeline.
+    pub capture_frames: u64,
+    /// Cumulative non-silent frames received from applications.
+    pub non_silent_frames: u64,
+    /// Number of active follower render sinks currently open.
+    pub active_sinks: usize,
+    /// Cumulative frames rendered across active physical output sinks.
+    pub render_frames: u64,
+    /// True while the built-in L/R connectivity test tone is playing.
+    pub test_tone_active: bool,
+    /// Latest capture or initialization error, if any.
+    pub last_error: Option<String>,
+}
+
+impl Default for EngineStatus {
+    fn default() -> Self {
+        Self {
+            capture_device_id: String::new(),
+            capture_device_name: "None".to_string(),
+            capture_mode: "unavailable".to_string(),
+            intercepting_default: false,
+            previous_default_device_name: None,
+            capture_frames: 0,
+            non_silent_frames: 0,
+            active_sinks: 0,
+            render_frames: 0,
+            test_tone_active: false,
+            last_error: None,
+        }
+    }
 }
 
 /// Commands sent from the UI client to the background audio daemon over local IPC.
@@ -205,6 +270,11 @@ pub enum IpcCommand {
         gain_db: f32,
     },
     GetTelemetry,
+    GetStatus,
+    RunConnectivityTest,
+    SetInterceptDefault {
+        enabled: bool,
+    },
     SaveProfile {
         name: String,
     },
@@ -221,6 +291,7 @@ pub enum IpcResponse {
     Devices(Vec<DeviceInfo>),
     Profile(EngineProfile),
     Telemetry(Vec<BusTelemetry>),
+    Status(EngineStatus),
     Profiles(Vec<String>),
     Ok,
     Error(String),
