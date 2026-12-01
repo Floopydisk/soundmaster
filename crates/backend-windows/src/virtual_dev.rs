@@ -170,6 +170,20 @@ pub fn find_paired_capture_endpoint(
     None
 }
 
+/// Clamp a virtual/loopback capture endpoint's native channel count to `SoundMaster`'s
+/// supported DSP input layout (`2..=8`, supporting stereo through 5.1/7.1).
+#[must_use]
+pub const fn capture_channels_for_device(device: &DeviceInfo) -> u16 {
+    let ch = device.channels;
+    if ch < 2 {
+        2
+    } else if ch > 8 {
+        8
+    } else {
+        ch
+    }
+}
+
 /// Manages discovery and capture binding for SoundMaster's virtual audio input endpoint.
 #[derive(Debug, Clone)]
 pub struct VirtualEndpointManager {
@@ -358,5 +372,33 @@ mod tests {
             DeviceType::Virtual,
         );
         assert!(find_paired_capture_endpoint(&sm_vad, &captures).is_none());
+    }
+
+    #[test]
+    fn multichannel_virtual_endpoint_clamps_to_supported_input_channels() {
+        let sm_8ch = dev(
+            "sm-71",
+            "SoundMaster Virtual Audio (7.1)",
+            8,
+            false,
+            DeviceType::Virtual,
+        );
+        let vb_16 = dev(
+            "vb16",
+            "CABLE In 16ch (VB-Audio Virtual Cable)",
+            16,
+            false,
+            DeviceType::Virtual,
+        );
+        let devices = vec![vb_16.clone(), sm_8ch.clone()];
+        let picked = select_best_virtual_endpoint(&devices, "SoundMaster Virtual")
+            .expect("should select SoundMaster 8ch");
+        assert_eq!(picked.id, "sm-71");
+        assert_eq!(capture_channels_for_device(&picked), 8);
+        assert_eq!(capture_channels_for_device(&vb_16), 8);
+        assert_eq!(
+            capture_channels_for_device(&dev("mono", "Mono", 1, false, DeviceType::Virtual)),
+            2
+        );
     }
 }
