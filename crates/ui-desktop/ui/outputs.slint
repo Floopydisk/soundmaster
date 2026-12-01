@@ -247,7 +247,7 @@ component BusStripCard inherits SurfaceCard {
         HorizontalSlider {
             horizontal-stretch: 1;
             value: root.bus.delay-ms;
-            minimum: 0.0;
+            minimum: -2000.0;
             maximum: 2000.0;
             default-value: 0.0;
             changed(d) => { root.delay-changed(d); }
@@ -255,8 +255,8 @@ component BusStripCard inherits SurfaceCard {
         }
 
         Text {
-            width: 64px;
-            text: (Math.round(root.bus.delay-ms * 10.0) / 10.0) + " ms";
+            width: 72px;
+            text: (root.bus.delay-ms > 0.05 ? "+" : "") + (Math.round(root.bus.delay-ms * 10.0) / 10.0) + " ms";
             font-family: Theme.font-mono;
             font-size: 12px;
             color: Theme.text;
