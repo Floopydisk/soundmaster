@@ -11,6 +11,7 @@ use crate::biquad::{BiquadCoeffs, EqBandParams, SmoothedBiquad};
 use crate::crossover::{CrossoverMode, CrossoverOrder, LinkwitzRileyCrossover};
 use crate::db_to_linear;
 use crate::delay_line::SmoothedDelayLine;
+use crate::limiter::PeakLimiter;
 use crate::matrix::{InputChannel, RouteConfig, RoutingMatrix, MAX_ROUTES_PER_BUS};
 use crate::metering::LevelMeter;
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,10 @@ pub struct OutputBusConfig {
     pub device_id: String,
     pub device_channel: u16,
     pub active: bool,
+    #[serde(default)]
+    pub auto_sync: bool,
+    #[serde(default)]
+    pub calibrated_os_latency_ms: f32,
 }
 
 impl Default for OutputBusConfig {
@@ -53,6 +58,8 @@ impl Default for OutputBusConfig {
             device_id: String::new(),
             device_channel: 0,
             active: true,
+            auto_sync: false,
+            calibrated_os_latency_ms: 0.0,
         }
     }
 }
@@ -64,7 +71,15 @@ pub struct DspGraphConfig {
     /// Monotonically increasing generation counter so the audio thread skips
     /// redundant coefficient recalculations when nothing changed.
     pub generation: u64,
+    #[serde(default)]
+    pub master_gain_db: f32,
+    #[serde(default = "default_limiter_enabled")]
+    pub limiter_enabled: bool,
     pub buses: Vec<OutputBusConfig>,
+}
+
+const fn default_limiter_enabled() -> bool {
+    true
 }
 
 impl DspGraphConfig {
@@ -73,6 +88,8 @@ impl DspGraphConfig {
     pub fn stereo_passthrough() -> Self {
         Self {
             generation: 1,
+            master_gain_db: 0.0,
+            limiter_enabled: false,
             buses: vec![
                 OutputBusConfig {
                     routes: vec![RouteConfig::new(InputChannel::Left)],
@@ -95,7 +112,12 @@ pub struct OutputBus {
     crossover: LinkwitzRileyCrossover,
     crossover_mode: CrossoverMode,
     delay: SmoothedDelayLine,
+    base_delay_ms: f32,
+    auto_align_delay_ms: f32,
+    sample_rate: f32,
     meter: LevelMeter,
+    limiter: PeakLimiter,
+    limiter_enabled: bool,
     gain_linear: f32,
     target_gain_linear: f32,
     mute: bool,
@@ -121,7 +143,12 @@ impl OutputBus {
                 max_delay_samples,
                 SmoothedDelayLine::DEFAULT_RAMP_SAMPLES,
             ),
+            base_delay_ms: 0.0,
+            auto_align_delay_ms: 0.0,
+            sample_rate,
             meter: LevelMeter::new(sample_rate, 0.300),
+            limiter: PeakLimiter::new(sample_rate),
+            limiter_enabled: true,
             gain_linear: 1.0,
             target_gain_linear: 1.0,
             mute: false,
@@ -134,7 +161,16 @@ impl OutputBus {
     }
 
     /// Apply configuration in-place without allocating.
-    pub fn apply_config(&mut self, cfg: &OutputBusConfig, sample_rate: f32) {
+    pub fn apply_config(
+        &mut self,
+        cfg: &OutputBusConfig,
+        master_gain_linear: f32,
+        limiter_enabled: bool,
+        sample_rate: f32,
+    ) {
+        self.sample_rate = sample_rate;
+        self.limiter.set_sample_rate(sample_rate);
+        self.limiter_enabled = limiter_enabled;
         for (i, slot) in self.eq_chain.iter_mut().enumerate() {
             let target = cfg
                 .eq_bands
@@ -146,14 +182,20 @@ impl OutputBus {
         self.crossover_mode = cfg.crossover_mode;
         self.crossover
             .reconfigure(cfg.crossover_order, cfg.crossover_freq_hz, sample_rate);
-        self.delay.set_delay_ms(cfg.delay_ms, sample_rate);
+
+        self.base_delay_ms = cfg.delay_ms.clamp(0.0, MAX_DELAY_MS);
+        if !cfg.auto_sync {
+            self.auto_align_delay_ms = 0.0;
+        }
+        let effective_delay_ms = (self.base_delay_ms + self.auto_align_delay_ms).clamp(0.0, MAX_DELAY_MS);
+        self.delay.set_delay_ms(effective_delay_ms, sample_rate);
 
         self.mute = cfg.mute;
         self.phase_invert = cfg.phase_invert;
         let lin = if cfg.mute {
             0.0
         } else {
-            let g = db_to_linear(cfg.gain_db);
+            let g = db_to_linear(cfg.gain_db) * master_gain_linear;
             if cfg.phase_invert {
                 -g
             } else {
@@ -189,6 +231,31 @@ impl OutputBus {
     #[must_use]
     pub fn is_silent(&self) -> bool {
         self.silent
+    }
+
+    /// Dynamically adjust cross-output auto-alignment delay (`extra_delay_ms`) on top
+    /// of the user-configured base delay. Zero allocations.
+    pub fn set_auto_align_delay_ms(&mut self, extra_delay_ms: f32) {
+        let clamped = extra_delay_ms.clamp(0.0, MAX_DELAY_MS);
+        if (self.auto_align_delay_ms - clamped).abs() > 0.01 {
+            self.auto_align_delay_ms = clamped;
+            let total = (self.base_delay_ms + clamped).clamp(0.0, MAX_DELAY_MS);
+            self.delay.set_delay_ms(total, self.sample_rate);
+        }
+    }
+
+    /// Current dynamic cross-output alignment delay in milliseconds.
+    #[inline]
+    #[must_use]
+    pub fn auto_align_delay_ms(&self) -> f32 {
+        self.auto_align_delay_ms
+    }
+
+    /// Effective total delay (`base_delay_ms + auto_align_delay_ms`) clamped to `[0, MAX_DELAY_MS]`.
+    #[inline]
+    #[must_use]
+    pub fn total_delay_ms(&self) -> f32 {
+        (self.base_delay_ms + self.auto_align_delay_ms).clamp(0.0, MAX_DELAY_MS)
     }
 
     /// Transition an inactive bus to silence once: clear filters/buffer and set `gain_linear = 0.0`
@@ -239,7 +306,12 @@ impl OutputBus {
         // 4. Latency alignment delay line
         self.delay.process_block(buf);
 
-        // 5. Lock-free Peak & RMS meter update
+        // 5. Optional brickwall safety peak limiter (-0.3 dBFS)
+        if self.limiter_enabled {
+            self.limiter.process_in_place(buf);
+        }
+
+        // 6. Lock-free Peak & RMS meter update
         self.meter.update(buf);
     }
 
@@ -264,6 +336,7 @@ impl OutputBus {
         }
         self.crossover.reset();
         self.delay.reset();
+        self.limiter.reset();
         self.meter.reset();
         self.output_buffer.fill(0.0);
     }
@@ -280,6 +353,7 @@ pub struct DspGraph {
     output_buses: Vec<OutputBus>,
     scratch_left: Vec<f32>,
     scratch_right: Vec<f32>,
+    viz_buffer: Vec<f32>,
     last_frames: usize,
 }
 
@@ -299,6 +373,7 @@ impl DspGraph {
             output_buses,
             scratch_left: vec![0.0; max_block_size],
             scratch_right: vec![0.0; max_block_size],
+            viz_buffer: vec![0.0; max_block_size],
             last_frames: 0,
         }
     }
@@ -332,10 +407,16 @@ impl DspGraph {
         }
         self.applied_generation = config.generation;
 
+        let master_lin = db_to_linear(config.master_gain_db.clamp(-60.0, 24.0));
         let count = config.buses.len().min(self.output_buses.len());
         for (idx, bus_cfg) in config.buses.iter().take(count).enumerate() {
             self.routing_matrix.set_routes_slice(idx, &bus_cfg.routes);
-            self.output_buses[idx].apply_config(bus_cfg, self.sample_rate);
+            self.output_buses[idx].apply_config(
+                bus_cfg,
+                master_lin,
+                config.limiter_enabled,
+                self.sample_rate,
+            );
         }
         for idx in count..self.output_buses.len() {
             self.routing_matrix.clear_routes(idx);
@@ -400,6 +481,8 @@ impl DspGraph {
         self.last_frames = frames;
         let l = &self.scratch_left[..frames];
         let r = &self.scratch_right[..frames];
+        self.viz_buffer[..frames].fill(0.0);
+        let mut active_viz_buses = 0usize;
 
         for (bus_idx, bus) in self.output_buses.iter_mut().enumerate() {
             if !bus.is_active() {
@@ -412,7 +495,37 @@ impl DspGraph {
             self.routing_matrix
                 .process_single_bus(bus_idx, l, r, &mut bus.output_buffer[..frames]);
             bus.process_in_place(frames);
+
+            active_viz_buses += 1;
+            for (dst, &src) in self.viz_buffer[..frames]
+                .iter_mut()
+                .zip(bus.output_buffer[..frames].iter())
+            {
+                *dst += src;
+            }
         }
+
+        if active_viz_buses > 0 {
+            let inv = 1.0 / active_viz_buses as f32;
+            for s in &mut self.viz_buffer[..frames] {
+                *s *= inv;
+            }
+        } else {
+            for ((dst, &sl), &sr) in self.viz_buffer[..frames]
+                .iter_mut()
+                .zip(l.iter())
+                .zip(r.iter())
+            {
+                *dst = 0.5 * (sl + sr);
+            }
+        }
+    }
+
+    /// Processed mono mix from the most recent audio block for real-time visualization.
+    #[inline]
+    #[must_use]
+    pub fn viz_mix(&self) -> &[f32] {
+        &self.viz_buffer[..self.last_frames]
     }
 
     /// Retrieve the processed planar output slice for `bus_index` from the last block.
@@ -430,6 +543,31 @@ impl DspGraph {
     #[must_use]
     pub fn bus_meter(&self, bus_index: usize) -> Option<&LevelMeter> {
         self.output_buses.get(bus_index).map(OutputBus::meter)
+    }
+
+    /// Set dynamic cross-output alignment delay (`extra_delay_ms`) for `bus_index`. Zero allocations.
+    pub fn set_bus_auto_align_delay_ms(&mut self, bus_index: usize, extra_delay_ms: f32) {
+        if let Some(bus) = self.output_buses.get_mut(bus_index) {
+            bus.set_auto_align_delay_ms(extra_delay_ms);
+        }
+    }
+
+    /// Current dynamic cross-output alignment delay for `bus_index` in milliseconds.
+    #[inline]
+    #[must_use]
+    pub fn bus_auto_align_delay_ms(&self, bus_index: usize) -> f32 {
+        self.output_buses
+            .get(bus_index)
+            .map_or(0.0, OutputBus::auto_align_delay_ms)
+    }
+
+    /// Current total delay (`base + auto_align`) for `bus_index` in milliseconds.
+    #[inline]
+    #[must_use]
+    pub fn bus_total_delay_ms(&self, bus_index: usize) -> f32 {
+        self.output_buses
+            .get(bus_index)
+            .map_or(0.0, OutputBus::total_delay_ms)
     }
 }
 
@@ -804,5 +942,48 @@ mod tests {
         // Subsequent block skips EQ completely and outputs exact input.
         graph.process_planar(&sine, &sine);
         assert_eq!(graph.get_output_buffer(0), &sine[..]);
+    }
+
+    #[test]
+    fn master_gain_and_limiter_apply_across_buses_cleanly() {
+        let sr = 48_000.0;
+        let frames = 256;
+        let mut graph = DspGraph::new(sr, frames, 2);
+        let mut cfg = DspGraphConfig::stereo_passthrough();
+        cfg.generation = 2;
+        cfg.master_gain_db = 12.0; // ~4x gain on 0.5 sine => ~2.0 amplitude before limiter
+        cfg.limiter_enabled = true;
+        graph.apply_config(&cfg);
+
+        let sine: Vec<f32> = (0..frames)
+            .map(|i| 0.5 * (2.0 * PI * 220.0 * i as f32 / sr).sin())
+            .collect();
+        for _ in 0..3 {
+            graph.process_planar(&sine, &sine);
+        }
+        let max_sample = graph
+            .get_output_buffer(0)
+            .iter()
+            .fold(0.0_f32, |m, &x| m.max(x.abs()));
+        assert!(
+            max_sample <= 0.967,
+            "expected limiter to keep bus output <= -0.3 dBFS, got {max_sample}"
+        );
+
+        // Disable limiter and attenuate -6 dB master; run one ramp block then verify steady state.
+        cfg.generation = 3;
+        cfg.limiter_enabled = false;
+        cfg.master_gain_db = -6.0206;
+        graph.apply_config(&cfg);
+        graph.process_planar(&sine, &sine);
+        graph.process_planar(&sine, &sine);
+        let attenuated_peak = graph
+            .get_output_buffer(0)
+            .iter()
+            .fold(0.0_f32, |m, &x| m.max(x.abs()));
+        assert!(
+            (attenuated_peak - 0.25).abs() < 0.02,
+            "expected ~0.25 peak after -6 dB master gain, got {attenuated_peak}"
+        );
     }
 }

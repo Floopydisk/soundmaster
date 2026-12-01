@@ -10,12 +10,15 @@
 #![forbid(unsafe_code)]
 
 pub mod biquad;
+pub mod calibration;
 pub mod crossover;
 pub mod delay_line;
 pub mod graph;
+pub mod limiter;
 pub mod matrix;
 pub mod metering;
 pub mod resampler;
+pub mod spectrum;
 
 /// Convert decibels to linear amplitude gain.
 /// Values at or below `-120.0` dB map cleanly to `0.0` (hard silence).
