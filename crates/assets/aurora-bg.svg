@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" width="1440" height="900" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="base" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#071214"/>
+      <stop offset="45%" stop-color="#070C10"/>
+      <stop offset="100%" stop-color="#05080B"/>
+    </linearGradient>
+    <radialGradient id="auroraTopLeft" cx="14%" cy="14%" r="42%">
+      <stop offset="0%" stop-color="#19B589" stop-opacity="0.34"/>
+      <stop offset="45%" stop-color="#0E6B58" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#070C10" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="auroraBottomLeft" cx="8%" cy="76%" r="36%">
+      <stop offset="0%" stop-color="#1EE3A3" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#0C5D52" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#070C10" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="auroraTopRight" cx="86%" cy="8%" r="34%">
+      <stop offset="0%" stop-color="#137C68" stop-opacity="0.18"/>
+      <stop offset="60%" stop-color="#0A3A36" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#070C10" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ribbon1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2AF5B4" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#138E72" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#070C10" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="ribbon2" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22E5A8" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#10776A" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#070C10" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="1440" height="900" fill="url(#base)"/>
+  <rect width="1440" height="900" fill="url(#auroraTopLeft)"/>
+  <rect width="1440" height="900" fill="url(#auroraBottomLeft)"/>
+  <rect width="1440" height="900" fill="url(#auroraTopRight)"/>
+  <path d="M -80,760 C 120,620 260,590 480,680 C 660,750 820,640 1040,560 L 1040,940 L -80,940 Z" fill="url(#ribbon2)"/>
+  <path d="M -60,260 C 140,140 280,190 460,110 C 640,30 820,80 980,20 L 980,-40 L -60,-40 Z" fill="url(#ribbon1)"/>
+  <path d="M -40,680 C 90,590 190,560 310,610 C 190,610 95,655 -40,740 Z" fill="#2EF2AC" opacity="0.10"/>
+  <path d="M -40,720 C 110,635 220,610 350,655 C 210,650 110,695 -40,775 Z" fill="#18B88E" opacity="0.08"/>
+</svg>
