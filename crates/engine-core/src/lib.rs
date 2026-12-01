@@ -5,6 +5,7 @@ pub mod clock_sync;
 pub mod ipc;
 pub mod profile;
 pub mod rt;
+pub mod single_instance;
 pub mod traits;
 
 use arc_swap::ArcSwap;

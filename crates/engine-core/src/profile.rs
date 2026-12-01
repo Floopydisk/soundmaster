@@ -35,6 +35,9 @@ pub struct OutputBusProfile {
     /// Baseline OS/wireless latency measured by Acoustic Calibration Mode (ms).
     #[serde(default)]
     pub calibrated_os_latency_ms: f32,
+    /// Prefer WASAPI Exclusive Mode for physical devices assigned to this bus.
+    #[serde(default)]
+    pub exclusive_mode: bool,
 }
 
 impl OutputBusProfile {
@@ -140,6 +143,7 @@ impl EngineProfile {
                     phase_invert: false,
                     auto_sync: false,
                     calibrated_os_latency_ms: 0.0,
+                    exclusive_mode: false,
                 },
                 OutputBusProfile {
                     bus_index: 1,
@@ -158,6 +162,7 @@ impl EngineProfile {
                     phase_invert: false,
                     auto_sync: false,
                     calibrated_os_latency_ms: 0.0,
+                    exclusive_mode: false,
                 },
                 OutputBusProfile {
                     bus_index: 2,
@@ -176,6 +181,7 @@ impl EngineProfile {
                     phase_invert: false,
                     auto_sync: false,
                     calibrated_os_latency_ms: 0.0,
+                    exclusive_mode: false,
                 },
             ],
         }
@@ -226,7 +232,7 @@ impl EngineProfile {
                 crossover_mode: b.crossover_mode,
                 crossover_order: b.crossover_order,
                 crossover_freq_hz: b.crossover_freq_hz,
-                delay_ms: b.delay_ms.clamp(0.0, 2000.0),
+                delay_ms: b.delay_ms.clamp(-2000.0, 2000.0),
                 gain_db: b.gain_db.clamp(-120.0, 24.0),
                 mute: b.mute || (any_solo && !b.solo),
                 phase_invert: b.phase_invert,
@@ -235,6 +241,7 @@ impl EngineProfile {
                 active: active_flags[i],
                 auto_sync: b.auto_sync,
                 calibrated_os_latency_ms: b.calibrated_os_latency_ms,
+                exclusive_mode: b.exclusive_mode,
             })
             .collect();
 
@@ -534,5 +541,24 @@ mod tests {
         assert!(cfg.buses[0].active);
         assert!(cfg.buses[1].active);
         assert!(!cfg.buses[2].active);
+    }
+
+    #[test]
+    fn old_toml_profile_without_exclusive_mode_loads_with_false() {
+        let mut p = EngineProfile::default_profile();
+        p.buses[0].device_id = "dac-1".to_string();
+        p.buses[0].exclusive_mode = true;
+        let toml_full = p.to_toml_string().expect("serialize");
+        let old_toml: String = toml_full
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("exclusive_mode"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!old_toml.contains("exclusive_mode"));
+
+        let parsed = EngineProfile::from_toml_str(&old_toml).expect("parse legacy TOML");
+        assert!(parsed.buses.iter().all(|b| !b.exclusive_mode));
+        let cfg = parsed.to_dsp_config(2);
+        assert!(cfg.buses.iter().all(|b| !b.exclusive_mode));
     }
 }

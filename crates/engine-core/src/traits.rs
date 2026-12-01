@@ -328,6 +328,10 @@ pub enum IpcCommand {
         bus_index: usize,
         enabled: bool,
     },
+    SetExclusiveMode {
+        bus_index: usize,
+        enabled: bool,
+    },
     SetCrossover {
         bus_index: usize,
         mode: CrossoverMode,

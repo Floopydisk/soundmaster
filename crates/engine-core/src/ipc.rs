@@ -23,6 +23,87 @@ pub const DEFAULT_IPC_ENDPOINT: &str = r"\\.\pipe\soundmaster-engine";
 #[cfg(unix)]
 pub const DEFAULT_IPC_ENDPOINT: &str = "/tmp/soundmaster-engine.sock";
 
+/// Hardened Windows DACL SDDL for the `SoundMaster` local IPC Named Pipe:
+/// grants full access only to `LocalSystem` (`SY`), `Administrators` (`BA`),
+/// `Interactive User` (`IU` — allows the desktop UI to talk to a `LocalSystem` service),
+/// and `Creator Owner` (`OW` — covers non-interactive test runners).
+#[cfg(windows)]
+const PIPE_DACL_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)(A;;GA;;;OW)";
+
+#[cfg(windows)]
+struct PipeSecurityDescriptor {
+    sd: windows::Win32::Security::PSECURITY_DESCRIPTOR,
+}
+
+#[cfg(windows)]
+impl PipeSecurityDescriptor {
+    fn new_hardened() -> std::io::Result<Self> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::PSECURITY_DESCRIPTOR;
+
+        let wide: Vec<u16> = PIPE_DACL_SDDL
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `sd` is an out-pointer populated by Win32.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        }
+        .map_err(|e| std::io::Error::other(format!("SDDL conversion failed: {e}")))?;
+
+        Ok(Self { sd })
+    }
+
+    fn as_ptr(&self) -> *mut core::ffi::c_void {
+        self.sd.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PipeSecurityDescriptor {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        if !self.sd.0.is_null() {
+            // SAFETY: Descriptor buffer was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+            let _ = unsafe { LocalFree(HLOCAL(self.sd.0)) };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn create_hardened_pipe_server(
+    pipe_name: &str,
+    first_instance: bool,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows::Win32::Foundation::FALSE;
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
+
+    let desc = PipeSecurityDescriptor::new_hardened()?;
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: desc.as_ptr(),
+        bInheritHandle: FALSE,
+    };
+
+    let mut opts = ServerOptions::new();
+    opts.first_pipe_instance(first_instance)
+        .reject_remote_clients(true);
+
+    // SAFETY: `sa` points to a valid `SECURITY_ATTRIBUTES` whose security descriptor
+    // stays alive for the synchronous `CreateNamedPipeW` call inside Tokio.
+    unsafe { opts.create_with_security_attributes_raw(pipe_name, std::ptr::addr_of_mut!(sa).cast()) }
+}
+
 /// Command handler implemented by the daemon to service IPC requests.
 pub trait IpcHandler: Send + Sync {
     fn handle_command(
@@ -113,17 +194,14 @@ impl IpcServer {
         endpoint: impl Into<String>,
         handler: Arc<dyn IpcHandler>,
     ) -> Result<Self> {
-        use tokio::net::windows::named_pipe::ServerOptions;
-
         let endpoint = endpoint.into();
         let shutdown = Arc::new(Notify::new());
         let shutdown_rx = Arc::clone(&shutdown);
         let pipe_name = endpoint.clone();
 
-        // Create initial pipe instance synchronously so callers know the server is ready immediately.
-        let initial_server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&pipe_name)
+        // Create initial pipe instance synchronously with explicit DACL + remote rejection
+        // so callers know the server is ready immediately.
+        let initial_server = create_hardened_pipe_server(&pipe_name, true)
             .with_context(|| format!("failed to create named pipe {pipe_name}"))?;
 
         let task = tokio::spawn(async move {
@@ -141,7 +219,7 @@ impl IpcServer {
                                 let h = Arc::clone(&handler);
                                 tokio::spawn(serve_connection(connected, h));
 
-                                match ServerOptions::new().create(&pipe_name) {
+                                match create_hardened_pipe_server(&pipe_name, false) {
                                     Ok(next) => server = next,
                                     Err(err) => {
                                         tracing::error!("failed to recreate pipe instance: {err}");
@@ -381,5 +459,14 @@ mod tests {
 
         client.disconnect().await;
         server.stop().await;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hardened_pipe_sddl_descriptor_builds_and_drops_cleanly() {
+        let desc = PipeSecurityDescriptor::new_hardened()
+            .expect("SDDL pipe security descriptor must construct cleanly");
+        assert!(!desc.as_ptr().is_null());
+        drop(desc);
     }
 }

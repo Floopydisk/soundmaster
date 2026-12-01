@@ -62,12 +62,12 @@ pub struct DriftController {
 }
 
 impl DriftController {
-    /// Default proportional gain — gentle enough to avoid audible pitch wobble.
+    /// Default proportional gain — gentle enough to avoid audible pitch wobble and keep BT lock stable.
     pub const DEFAULT_KP: f64 = 1.0e-6;
-    /// Default integral gain — eliminates steady-state crystal offset (e.g. ±50 ppm).
+    /// Default integral gain — eliminates steady-state crystal offset (e.g. ±50..500 ppm).
     pub const DEFAULT_KI: f64 = 1.0e-8;
-    /// Default maximum clock pull (`±500 ppm` = `±0.05%`, well below pitch perception threshold).
-    pub const DEFAULT_MAX_ADJUSTMENT: f64 = 0.0005;
+    /// Default maximum clock pull (`±1500 ppm` = `±0.15%`, below pitch JND while handling wireless/virtual clocks).
+    pub const DEFAULT_MAX_ADJUSTMENT: f64 = 0.0015;
     /// Startup ticks during which zero-fill does not ratchet `target_watermark` upward.
     pub const STARTUP_GRACE_TICKS: u64 = 8;
 

@@ -4,7 +4,7 @@
 //! Runs continuously in the background even when `soundmaster-ui` is closed or
 //! minimized to the system tray.
 
-use soundmaster_daemon::{calibration, sinks};
+use soundmaster_daemon::{calibration, service, sinks};
 
 use anyhow::{Context, Result};
 use core_dsp::graph::{DspGraph, DspGraphConfig};
@@ -12,6 +12,7 @@ use core_dsp::matrix::InputChannel;
 use engine_core::ipc::{IpcHandler, IpcServer};
 use engine_core::profile::{EngineProfile, ProfileManager};
 use engine_core::rt::{enable_denormal_ftz_daz, frame_floor, pop_frames, Wakeup};
+use engine_core::single_instance::SingleInstanceGuard;
 use engine_core::traits::{
     AudioBackend, AudioInputStream, DeviceChangeListener, DeviceEnumerator, DeviceInfo,
     DeviceType, EngineStatus, IpcCommand, IpcResponse, StreamConfig,
@@ -74,16 +75,21 @@ impl ConnectivityTestTone {
         }
     }
 
-    /// Poll `trigger_counter` and mix active test-tone frames into interleaved stereo `buf`.
-    /// Returns `true` while the chime is actively playing. Zero heap allocations.
-    fn process_interleaved_stereo(&mut self, trigger_counter: u64, buf: &mut [f32]) -> bool {
+    /// Poll `trigger_counter` and mix active test-tone frames into interleaved `buf`
+    /// (`channels >= 2`). Preserves channels `2..channels` untouched. Zero heap allocations.
+    fn process_interleaved(
+        &mut self,
+        trigger_counter: u64,
+        buf: &mut [f32],
+        channels: usize,
+    ) -> bool {
         if trigger_counter != self.seen_trigger {
             self.seen_trigger = trigger_counter;
             self.active = true;
             self.frame_pos = 0;
             self.phase = 0.0;
         }
-        if !self.active {
+        if !self.active || channels < 2 {
             return false;
         }
 
@@ -97,7 +103,7 @@ impl ConnectivityTestTone {
         let s2_start = s1_end + gap;
         let s2_end = s2_start + seg;
 
-        for frame in buf.chunks_exact_mut(2) {
+        for frame in buf.chunks_exact_mut(channels) {
             if self.frame_pos >= self.total_frames {
                 self.active = false;
                 break;
@@ -436,7 +442,7 @@ impl IpcHandler for DaemonIpcHandler {
                 } => {
                     self.state.update_profile(|p| {
                         if let Some(bus) = p.buses.get_mut(bus_index) {
-                            bus.delay_ms = delay_ms.clamp(0.0, 2000.0);
+                            bus.delay_ms = delay_ms.clamp(-2000.0, 2000.0);
                         }
                     });
                     IpcResponse::Ok
@@ -445,6 +451,27 @@ impl IpcHandler for DaemonIpcHandler {
                     self.state.update_profile(|p| {
                         if let Some(bus) = p.buses.get_mut(bus_index) {
                             bus.auto_sync = enabled;
+                        }
+                    });
+                    self.session.send_sink_event(ManagerEvent::RoutingChanged);
+                    IpcResponse::Ok
+                }
+                IpcCommand::SetExclusiveMode { bus_index, enabled } => {
+                    self.state.update_profile(|p| {
+                        let target_dev = p
+                            .buses
+                            .get(bus_index)
+                            .map(|b| b.device_id.clone())
+                            .unwrap_or_default();
+                        if let Some(bus) = p.buses.get_mut(bus_index) {
+                            bus.exclusive_mode = enabled;
+                        }
+                        if !target_dev.is_empty() {
+                            for bus in &mut p.buses {
+                                if bus.device_id == target_dev {
+                                    bus.exclusive_mode = enabled;
+                                }
+                            }
                         }
                     });
                     self.session.send_sink_event(ManagerEvent::RoutingChanged);
@@ -662,6 +689,7 @@ fn apply_first_run_routing(
 fn spawn_dsp_thread(
     sample_rate: u32,
     block_size: usize,
+    capture_channels: usize,
     mut capture_consumer: rtrb::Consumer<f32>,
     mut cmd_rx: rtrb::Consumer<SinkCommand>,
     state: Arc<SharedEngineState>,
@@ -682,6 +710,7 @@ fn spawn_dsp_thread(
 
             wakeup.register_current();
 
+            let capture_channels = capture_channels.clamp(2, core_dsp::matrix::MAX_INPUT_CHANNELS);
             let sr_f32 = sample_rate as f32;
             let mut graph = DspGraph::new(sr_f32, block_size, MAX_BUSES);
             let mut garbage = GarbageRetirer::new(garbage_tx);
@@ -695,7 +724,7 @@ fn spawn_dsp_thread(
             graph.apply_config(&current_cfg);
 
             // Pre-allocated real-time scratch buffers — NEVER reallocated in the loop.
-            let quantum_samples = block_size * 2;
+            let quantum_samples = block_size * capture_channels;
             let mut input_interleaved = vec![0.0_f32; quantum_samples];
             let max_resampled_frames = block_size + 32;
             let mut resampled_chs: [Vec<f32>; MAX_DEVICE_CHANNELS] =
@@ -705,6 +734,7 @@ fn spawn_dsp_thread(
             tracing::info!(
                 sample_rate,
                 block_size,
+                capture_channels,
                 "real-time DSP processing thread started"
             );
 
@@ -720,8 +750,12 @@ fn spawn_dsp_thread(
                     continue;
                 }
 
-                // 1. Drain one frame-aligned quantum of interleaved stereo `f32` from capture.
-                let read = pop_frames(&mut capture_consumer, &mut input_interleaved, 2);
+                // 1. Drain one frame-aligned quantum of interleaved `f32` from capture.
+                let read = pop_frames(
+                    &mut capture_consumer,
+                    &mut input_interleaved,
+                    capture_channels,
+                );
                 if read < quantum_samples {
                     continue;
                 }
@@ -743,14 +777,15 @@ fn spawn_dsp_thread(
                 }
 
                 // 2b. Mix optional connectivity test tone (L -> R -> Both chime) into DSP input.
-                let tone_now = test_tone.process_interleaved_stereo(
+                let tone_now = test_tone.process_interleaved(
                     test_tone_trigger.load(Ordering::Acquire),
                     &mut input_interleaved,
+                    capture_channels,
                 );
                 test_tone_active.store(tone_now, Ordering::Relaxed);
 
                 // 3. Execute master DSP graph (deinterleave -> matrix -> crossover -> EQ -> delay -> limiter -> meters).
-                graph.process_interleaved(&input_interleaved, 2);
+                graph.process_interleaved(&input_interleaved, capture_channels);
                 state.push_visualizer_samples(graph.viz_mix());
 
                 // 4. Fan out to every active physical output sink with per-device PI clock-drift compensation.
@@ -1017,7 +1052,7 @@ struct AudioPipelineSession {
 }
 
 impl AudioPipelineSession {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn start(
         sample_rate: u32,
         block_size: usize,
@@ -1043,9 +1078,20 @@ impl AudioPipelineSession {
         let test_tone_trigger = Arc::new(AtomicU64::new(0));
         let test_tone_active = Arc::new(AtomicBool::new(false));
 
+        #[cfg(windows)]
+        let capture_channels: usize =
+            backend_windows::virtual_dev::VirtualEndpointManager::new(virtual_pattern)
+                .resolve_capture_endpoint()
+                .map_or(2, |(dev, _)| {
+                    usize::from(backend_windows::virtual_dev::capture_channels_for_device(&dev))
+                        .clamp(2, core_dsp::matrix::MAX_INPUT_CHANNELS)
+                });
+        #[cfg(not(windows))]
+        let capture_channels: usize = 2;
+
         let stream_cfg = StreamConfig {
             sample_rate,
-            channels: 2,
+            channels: capture_channels as u16,
             buffer_size: block_size as u32,
             exclusive_mode: false,
         };
@@ -1093,6 +1139,7 @@ impl AudioPipelineSession {
         let dsp_thread = spawn_dsp_thread(
             sample_rate,
             block_size,
+            channels,
             cap_consumer,
             cmd_rx,
             Arc::clone(state),
@@ -1149,23 +1196,69 @@ impl AudioPipelineSession {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
-    let args: Vec<String> = std::env::args().collect();
-    let auto_intercept_default = !args.iter().any(|a| a == "--no-intercept");
-    let self_test_mode = args.iter().any(|a| a == "--self-test");
-    let startup_test_tone = self_test_mode || args.iter().any(|a| a == "--test-tone");
+    let opts = service::DaemonCliOptions::parse(std::env::args())?;
+    match opts.action {
+        service::DaemonAction::PrintHelp => {
+            println!("{}", service::DaemonCliOptions::usage_text());
+            Ok(())
+        }
+        service::DaemonAction::InstallService => service::install_service(),
+        service::DaemonAction::UninstallService => service::uninstall_service(),
+        service::DaemonAction::InstallAutostart => service::install_autostart(),
+        service::DaemonAction::UninstallAutostart => service::uninstall_autostart(),
+        service::DaemonAction::RunService => {
+            service::run_as_windows_service(move |shutdown| run_daemon(opts, Some(shutdown), true))
+        }
+        service::DaemonAction::RunInteractive => run_daemon(opts, None, false),
+    }
+}
+
+fn run_daemon(
+    opts: service::DaemonCliOptions,
+    external_shutdown: Option<Arc<tokio::sync::Notify>>,
+    service_mode: bool,
+) -> Result<()> {
+    let mutex_name = if service_mode {
+        r"Global\SoundMasterDaemon_v1"
+    } else {
+        r"Local\SoundMasterDaemon_v1"
+    };
+    let Some(_instance_guard) = SingleInstanceGuard::acquire(mutex_name)? else {
+        tracing::info!(
+            mutex = mutex_name,
+            "another instance of SoundMaster daemon is already running; exiting cleanly"
+        );
+        return Ok(());
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to build Tokio daemon runtime")?;
+    rt.block_on(run_daemon_async(opts, external_shutdown))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_daemon_async(
+    opts: service::DaemonCliOptions,
+    external_shutdown: Option<Arc<tokio::sync::Notify>>,
+) -> Result<()> {
+    let auto_intercept_default = !opts.no_intercept;
+    let self_test_mode = opts.self_test;
+    let startup_test_tone = opts.test_tone;
 
     tracing::info!(
         auto_intercept_default,
         startup_test_tone,
         self_test_mode,
+        service_mode = external_shutdown.is_some(),
         "starting SoundMaster headless audio daemon"
     );
 
@@ -1220,6 +1313,8 @@ async fn main() -> Result<()> {
     let mut ipc_server = IpcServer::start(ipc_handler).await?;
     tracing::info!(endpoint = ipc_server.endpoint(), "IPC server listening");
 
+    let shutdown_notify = external_shutdown.unwrap_or_else(|| Arc::new(tokio::sync::Notify::new()));
+
     let self_test_passed = if self_test_mode {
         // Wait briefly for SinkManager to attach outputs before playing the L -> R chime.
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1233,7 +1328,11 @@ async fn main() -> Result<()> {
         loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
-                    tracing::info!("shutdown signal received");
+                    tracing::info!("Ctrl+C shutdown signal received");
+                    break;
+                }
+                () = shutdown_notify.notified() => {
+                    tracing::info!("service control shutdown signal received");
                     break;
                 }
                 Some(req) = restart_rx.recv() => {
@@ -1408,12 +1507,12 @@ mod tests {
         let mut buf = vec![0.0_f32; 480 * 2];
 
         // Idle until triggered
-        assert!(!gen.process_interleaved_stereo(0, &mut buf));
+        assert!(!gen.process_interleaved(0, &mut buf, 2));
         assert!(buf.iter().all(|&x| x == 0.0));
 
         // Trigger = 1 -> Segment 1 (Left only)
         buf.fill(0.0);
-        assert!(gen.process_interleaved_stereo(1, &mut buf));
+        assert!(gen.process_interleaved(1, &mut buf, 2));
         let l_peak: f32 = buf.iter().step_by(2).map(|x| x.abs()).fold(0.0, f32::max);
         let r_peak: f32 = buf
             .iter()
@@ -1427,7 +1526,7 @@ mod tests {
         // Advance into Segment 2 (Right only, around 0.55s = 55 blocks)
         for _ in 0..55 {
             buf.fill(0.0);
-            let _ = gen.process_interleaved_stereo(1, &mut buf);
+            let _ = gen.process_interleaved(1, &mut buf, 2);
         }
         let l_peak2: f32 = buf.iter().step_by(2).map(|x| x.abs()).fold(0.0, f32::max);
         let r_peak2: f32 = buf
@@ -1442,10 +1541,32 @@ mod tests {
         // Advance past full duration (~1.5s = 150 blocks) -> returns false and silent
         for _ in 0..120 {
             buf.fill(0.0);
-            let _ = gen.process_interleaved_stereo(1, &mut buf);
+            let _ = gen.process_interleaved(1, &mut buf, 2);
         }
         buf.fill(0.0);
-        assert!(!gen.process_interleaved_stereo(1, &mut buf));
+        assert!(!gen.process_interleaved(1, &mut buf, 2));
         assert!(buf.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn connectivity_test_tone_multichannel_preserves_frame_layout() {
+        for ch in [2usize, 6, 8] {
+            let mut gen = ConnectivityTestTone::new(48_000.0);
+            let frames = 480usize;
+            let mut buf = vec![0.0_f32; frames * ch];
+            for f in 0..frames {
+                for c in 2..ch {
+                    buf[f * ch + c] = 0.25;
+                }
+            }
+            assert!(gen.process_interleaved(1, &mut buf, ch));
+            let l_peak = (0..frames).map(|f| buf[f * ch].abs()).fold(0.0_f32, f32::max);
+            assert!(l_peak > 0.05, "expected chime on ch 0 for {ch}ch");
+            for f in 0..frames {
+                for c in 2..ch {
+                    assert!((buf[f * ch + c] - 0.25).abs() < 1e-6);
+                }
+            }
+        }
     }
 }

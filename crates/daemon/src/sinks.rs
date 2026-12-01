@@ -321,12 +321,13 @@ pub fn fan_out_sinks(
         inj.poll(cal_shared);
     }
 
-    // Step 1: Cross-output auto-alignment across all `auto_sync`-enabled sinks using each
-    // sink's effective arrival time: calibrated baseline (or live measured pipeline latency)
-    // plus its configured base delay, so calibrated and uncalibrated buses align uniformly.
-    let mut max_arrival_ms = 0.0_f32;
+    // Step 1: Cross-output auto-alignment across all `auto_sync`-enabled sinks based strictly on
+    // hardware/OS pipeline latency (never user `delay_ms`, so manual positive/negative offsets
+    // and calibrated acoustic offsets are preserved rather than cancelled out).
+    let mut max_uncal_ms = 0.0_f32;
+    let mut max_cal_delta_ms = f32::NEG_INFINITY;
     for sink in sinks.iter() {
-        if !sink.auto_sync_active {
+        if !sink.auto_sync_active || sink.measured_latency_ms <= 0.0 {
             continue;
         }
         let ch_limit = sink.channels.clamp(1, MAX_DEVICE_CHANNELS);
@@ -335,14 +336,11 @@ pub fn fan_out_sinks(
                 if !bcfg.auto_sync {
                     continue;
                 }
-                let effective_hw_ms = if bcfg.calibrated_os_latency_ms > 0.0 {
-                    bcfg.calibrated_os_latency_ms.max(sink.measured_latency_ms)
+                if bcfg.calibrated_os_latency_ms > 0.0 {
+                    let delta = sink.measured_latency_ms - bcfg.calibrated_os_latency_ms;
+                    max_cal_delta_ms = max_cal_delta_ms.max(delta);
                 } else {
-                    sink.measured_latency_ms
-                };
-                if effective_hw_ms > 0.0 {
-                    let arrival_ms = effective_hw_ms + bcfg.delay_ms.max(0.0);
-                    max_arrival_ms = max_arrival_ms.max(arrival_ms);
+                    max_uncal_ms = max_uncal_ms.max(sink.measured_latency_ms);
                 }
             }
         }
@@ -352,14 +350,17 @@ pub fn fan_out_sinks(
         let ch_limit = sink.channels.clamp(1, MAX_DEVICE_CHANNELS);
         for &bus_idx in sink.channel_map[..ch_limit].iter().flatten() {
             if let Some(bcfg) = current_cfg.buses.get(bus_idx) {
-                let effective_hw_ms = if bcfg.calibrated_os_latency_ms > 0.0 {
-                    bcfg.calibrated_os_latency_ms.max(sink.measured_latency_ms)
-                } else {
-                    sink.measured_latency_ms
-                };
-                if sink.auto_sync_active && bcfg.auto_sync && effective_hw_ms > 0.0 {
-                    let arrival_ms = effective_hw_ms + bcfg.delay_ms.max(0.0);
-                    let target_trim = (max_arrival_ms - arrival_ms).max(0.0);
+                if sink.auto_sync_active && bcfg.auto_sync && sink.measured_latency_ms > 0.0 {
+                    let target_trim = if bcfg.calibrated_os_latency_ms > 0.0 {
+                        if max_cal_delta_ms.is_finite() {
+                            let delta = sink.measured_latency_ms - bcfg.calibrated_os_latency_ms;
+                            (max_cal_delta_ms - delta).max(0.0)
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        (max_uncal_ms - sink.measured_latency_ms).max(0.0)
+                    };
                     let current_trim = graph.bus_auto_align_delay_ms(bus_idx);
                     if (target_trim - current_trim).abs() > 0.35 || target_trim == 0.0 {
                         graph.set_bus_auto_align_delay_ms(bus_idx, target_trim);
@@ -499,11 +500,7 @@ pub fn fan_out_sinks(
                 graph.bus_meter(bus_idx),
                 current_cfg.buses.get(bus_idx),
             ) {
-                let total_delay_ms = if bcfg.auto_sync && sink.auto_sync_active {
-                    graph.bus_total_delay_ms(bus_idx)
-                } else {
-                    bcfg.delay_ms.max(0.0)
-                };
+                let total_delay_ms = graph.bus_total_delay_ms(bus_idx);
                 let delay_samples = ((total_delay_ms * 0.001) * sample_rate).round() as u32;
                 let auto_align_ms = if bcfg.auto_sync && sink.auto_sync_active {
                     graph.bus_auto_align_delay_ms(bus_idx)
@@ -534,7 +531,7 @@ pub fn fan_out_sinks(
         .store(rendered_sum, Ordering::Relaxed);
 
     // Publish meter-only telemetry for buses not currently mapped to any active sink.
-    for (bus_idx, bcfg) in current_cfg
+    for (bus_idx, _bcfg) in current_cfg
         .buses
         .iter()
         .enumerate()
@@ -548,7 +545,8 @@ pub fn fan_out_sinks(
             if let (Some(slot), Some(meter)) =
                 (state.telemetry.get(bus_idx), graph.bus_meter(bus_idx))
             {
-                let delay_samples = ((bcfg.delay_ms.max(0.0) * 0.001) * sample_rate).round() as u32;
+                let delay_samples =
+                    ((graph.bus_total_delay_ms(bus_idx) * 0.001) * sample_rate).round() as u32;
                 slot.store(
                     meter.read_peak_db(),
                     meter.read_rms_db(),
@@ -584,7 +582,8 @@ pub struct SinkManager<B> {
     cmd_tx: rtrb::Producer<SinkCommand>,
     garbage_rx: rtrb::Consumer<Garbage>,
     event_rx: mpsc::Receiver<ManagerEvent>,
-    active_devices: HashMap<String, usize>,
+    /// Tracks `(channels, exclusive_mode)` currently opened per device ID.
+    active_devices: HashMap<String, (usize, bool)>,
 }
 
 impl<B> SinkManager<B>
@@ -637,9 +636,13 @@ where
             }
         };
 
-        let mut wanted: HashMap<&str, &DeviceInfo> = HashMap::new();
+        let mut wanted: HashMap<&str, (&DeviceInfo, bool)> = HashMap::new();
         for bus in &profile.buses {
-            if bus.device_id.is_empty() || wanted.contains_key(bus.device_id.as_str()) {
+            if bus.device_id.is_empty() {
+                continue;
+            }
+            if let Some(entry) = wanted.get_mut(bus.device_id.as_str()) {
+                entry.1 |= bus.exclusive_mode;
                 continue;
             }
             if let Some(dev) = devices.iter().find(|d| d.id == bus.device_id) {
@@ -648,17 +651,18 @@ where
                 {
                     continue;
                 }
-                wanted.insert(dev.id.as_str(), dev);
+                wanted.insert(dev.id.as_str(), (dev, bus.exclusive_mode));
             }
         }
 
-        // Remove sinks no longer wanted or whose clamped channel count changed.
+        // Remove sinks no longer wanted or whose clamped channel count or exclusive mode changed.
         let to_remove: Vec<String> = self
             .active_devices
             .iter()
-            .filter_map(|(id, &opened_ch)| {
-                let keep = wanted.get(id.as_str()).is_some_and(|dev| {
+            .filter_map(|(id, &(opened_ch, opened_excl))| {
+                let keep = wanted.get(id.as_str()).is_some_and(|&(dev, want_excl)| {
                     usize::from(dev.channels).clamp(1, MAX_DEVICE_CHANNELS) == opened_ch
+                        && want_excl == opened_excl
                 });
                 (!keep).then(|| id.clone())
             })
@@ -677,20 +681,20 @@ where
         }
 
         // Add sinks for newly wanted devices.
-        for dev in wanted.into_values() {
+        for (dev, exclusive_mode) in wanted.into_values() {
             if !self.active_devices.contains_key(&dev.id) {
-                self.add_sink_for_device(dev);
+                self.add_sink_for_device(dev, exclusive_mode);
             }
         }
     }
 
-    fn add_sink_for_device(&mut self, dev: &DeviceInfo) {
+    fn add_sink_for_device(&mut self, dev: &DeviceInfo, exclusive_mode: bool) {
         let channels = usize::from(dev.channels).clamp(1, MAX_DEVICE_CHANNELS);
         let stream_cfg = StreamConfig {
             sample_rate: self.cfg.sample_rate,
             channels: channels as u16,
             buffer_size: self.cfg.block_size as u32,
-            exclusive_mode: false,
+            exclusive_mode,
         };
         let target_ms = dev.device_type.recommended_target_latency_ms();
         let raw_ring_cap = (((target_ms * 4.0 * 0.001) * self.cfg.sample_rate as f32) as usize
@@ -747,10 +751,12 @@ where
 
         match self.cmd_tx.push(SinkCommand::Add(sink)) {
             Ok(()) => {
-                self.active_devices.insert(dev.id.clone(), channels);
+                self.active_devices
+                    .insert(dev.id.clone(), (channels, exclusive_mode));
                 tracing::info!(
                     device = %dev.name,
                     channels,
+                    exclusive_mode,
                     target_ms,
                     "attached follower render sink"
                 );
@@ -1402,7 +1408,8 @@ mod tests {
             let avail = cons.slots();
             let _ = engine_core::rt::pop_frames(&mut cons, &mut scratch[..avail], 2);
         }
-        assert!((sinks[0].drift_ctrl.current_ratio() - 1.0005).abs() < 1e-9);
+        let expected_max_ratio = 1.0 + DriftController::DEFAULT_MAX_ADJUSTMENT;
+        assert!((sinks[0].drift_ctrl.current_ratio() - expected_max_ratio).abs() < 1e-9);
         let warmup_phase = sinks[0].resamplers[0].phase();
         assert!(warmup_phase > 0.0, "expected non-zero warmup phase");
 
@@ -1631,13 +1638,13 @@ mod tests {
     }
 
     #[test]
-    fn cross_output_auto_alignment_handles_calibrated_wireless_and_uncalibrated_mix() {
+    fn cross_output_auto_alignment_preserves_manual_and_calibrated_offsets() {
         let block_size = 480usize;
         let sample_rate = 48_000.0;
         let mut profile = EngineProfile::default_profile();
         profile.block_size = block_size as u32;
 
-        // Bus 0: wired DAC acoustically calibrated at 25 ms with 155 ms base delay to match BT.
+        // Bus 0: wired DAC calibrated with 25 ms OS baseline and +155 ms acoustic offset.
         profile.buses[0].device_id = "wired-dac".to_string();
         profile.buses[0].device_channel = 0;
         profile.buses[0].auto_sync = true;
@@ -1645,20 +1652,20 @@ mod tests {
         profile.buses[0].delay_ms = 155.0;
         profile.buses[0].routes = vec![RouteConfig::new(InputChannel::Left)];
 
-        // Bus 1: Bluetooth speaker acoustically calibrated at 180 ms (even though OS ring is only 55 ms).
+        // Bus 1: Bluetooth speaker calibrated with 55 ms OS baseline, later swelling to 70 ms (+15 ms OS drift).
         profile.buses[1].device_id = "bt-speaker".to_string();
         profile.buses[1].device_channel = 0;
         profile.buses[1].auto_sync = true;
-        profile.buses[1].calibrated_os_latency_ms = 180.0;
+        profile.buses[1].calibrated_os_latency_ms = 55.0;
         profile.buses[1].delay_ms = 0.0;
         profile.buses[1].routes = vec![RouteConfig::new(InputChannel::Right)];
 
-        // Bus 2: newly added uncalibrated HDMI AVR with ~210 ms pipeline latency.
-        profile.buses[2].device_id = "hdmi-avr".to_string();
+        // Bus 2: uncalibrated sink with user manual delay (+400 ms) must not be cancelled by auto_align.
+        profile.buses[2].device_id = "remote-spk".to_string();
         profile.buses[2].device_channel = 0;
         profile.buses[2].auto_sync = true;
         profile.buses[2].calibrated_os_latency_ms = 0.0;
-        profile.buses[2].delay_ms = 0.0;
+        profile.buses[2].delay_ms = 400.0;
         profile.buses[2].routes = vec![RouteConfig::new(InputChannel::MonoSum)];
 
         let state = SharedEngineState::new(profile, 8);
@@ -1669,20 +1676,19 @@ mod tests {
         let (mut wired_sink, _wc) = make_drift_test_sink("wired-dac", block_size, sample_rate, 8192);
         wired_sink.measured_latency_ms = 25.0;
         let (mut bt_sink, _bc) = make_drift_test_sink("bt-speaker", block_size, sample_rate, 8192);
-        bt_sink.drift_ctrl = DriftController::from_latency_ms(55.0, sample_rate, 2);
-        bt_sink.measured_latency_ms = 55.0;
-        let (mut hdmi_sink, _hc) = make_drift_test_sink("hdmi-avr", block_size, sample_rate, 16384);
-        hdmi_sink.drift_ctrl = DriftController::from_latency_ms(210.0, sample_rate, 2);
-        hdmi_sink.measured_latency_ms = 210.0;
+        bt_sink.drift_ctrl = DriftController::from_latency_ms(70.0, sample_rate, 2);
+        bt_sink.measured_latency_ms = 70.0;
+        let (mut rem_sink, _rc) = make_drift_test_sink("remote-spk", block_size, sample_rate, 8192);
+        rem_sink.measured_latency_ms = 25.0;
 
         let wired_fill = vec![0.0_f32; 1200 * 2];
         let _ = engine_core::rt::push_frames(&mut wired_sink.producer, &wired_fill, 2);
-        let bt_fill = vec![0.0_f32; 2640 * 2];
+        let bt_fill = vec![0.0_f32; 3360 * 2];
         let _ = engine_core::rt::push_frames(&mut bt_sink.producer, &bt_fill, 2);
-        let hdmi_fill = vec![0.0_f32; 10_080 * 2];
-        let _ = engine_core::rt::push_frames(&mut hdmi_sink.producer, &hdmi_fill, 2);
+        let rem_fill = vec![0.0_f32; 1200 * 2];
+        let _ = engine_core::rt::push_frames(&mut rem_sink.producer, &rem_fill, 2);
 
-        let mut sinks = vec![wired_sink, bt_sink, hdmi_sink];
+        let mut sinks = vec![wired_sink, bt_sink, rem_sink];
         for s in &mut sinks {
             update_sink_channel_map(s, &cfg);
         }
@@ -1707,17 +1713,66 @@ mod tests {
         );
 
         let tel = state.collect_telemetry();
-        // Neither wired nor BT should be trimmed backwards or double-delayed; both align up to HDMI (~210 ms => ~30 ms trim).
+        // Wired bus trims +15 ms to track BT's +15 ms OS buffer swell; BT stays at 0 trim.
         assert!(
-            (tel[0].auto_align_delay_ms - 30.0).abs() < 2.0,
-            "wired bus should trim ~30 ms on top of 180 ms arrival, got {}",
+            (tel[0].auto_align_delay_ms - 15.0).abs() < 2.0,
+            "wired bus should trim ~15 ms for BT OS drift, got {}",
             tel[0].auto_align_delay_ms
         );
-        assert!(
-            (tel[1].auto_align_delay_ms - 30.0).abs() < 2.0,
-            "bt bus should trim ~30 ms (not negative/spurious +125 ms), got {}",
-            tel[1].auto_align_delay_ms
-        );
+        assert_eq!(tel[1].auto_align_delay_ms, 0.0);
+        // Remote speaker's +400 ms manual offset is preserved without fighting other channels.
         assert_eq!(tel[2].auto_align_delay_ms, 0.0);
+        assert!((graph.bus_total_delay_ms(2) - 400.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn sink_manager_reopens_sink_when_exclusive_mode_toggles() {
+        let dev = make_dev("dac-excl", 2, false, DeviceType::UsbDac);
+        let backend = MockBackend::new(vec![dev]);
+        let opened_configs = Arc::clone(&backend.opened_configs);
+
+        let mut profile = EngineProfile::default_profile();
+        profile.buses[0].device_id = "dac-excl".to_string();
+        profile.buses[0].exclusive_mode = false;
+        let state = Arc::new(SharedEngineState::new(profile, 8));
+        let devices_cache = Arc::new(Mutex::new(Vec::new()));
+        let (cmd_tx, mut cmd_rx) = rtrb::RingBuffer::new(16);
+        let (_garbage_tx, garbage_rx) = rtrb::RingBuffer::new(16);
+        let (_ev_tx, ev_rx) = mpsc::channel();
+
+        let mut manager = SinkManager::new(
+            backend,
+            Arc::clone(&state),
+            devices_cache,
+            SinkManagerConfig {
+                sample_rate: 48_000,
+                block_size: 480,
+                captured_device_id: None,
+            },
+            cmd_tx,
+            garbage_rx,
+            ev_rx,
+        );
+
+        manager.reconcile();
+        assert!(matches!(cmd_rx.pop(), Ok(SinkCommand::Add(_))));
+        {
+            let opened = opened_configs.lock().expect("lock");
+            assert_eq!(opened.len(), 1);
+            assert!(!opened[0].1.exclusive_mode);
+        }
+
+        // Enabling exclusive_mode must queue removal of the old stream and open a new exclusive stream.
+        state.update_profile(|p| {
+            p.buses[0].exclusive_mode = true;
+        });
+        manager.reconcile();
+        assert!(matches!(cmd_rx.pop(), Ok(SinkCommand::Remove(ref id)) if id == "dac-excl"));
+        assert!(matches!(cmd_rx.pop(), Ok(SinkCommand::Add(_))));
+        {
+            let opened = opened_configs.lock().expect("lock");
+            assert_eq!(opened.len(), 2);
+            assert!(opened[1].1.exclusive_mode);
+        }
     }
 }

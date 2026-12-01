@@ -211,7 +211,7 @@ fn run_calibration_worker<B: DeviceEnumerator>(
     backend: &B,
     state: &Arc<SharedEngineState>,
     sink_events: &SinkEventSender,
-    shared: &CalibrationShared,
+    shared: &Arc<CalibrationShared>,
     sample_rate: u32,
     input_device_id: Option<&str>,
 ) {
@@ -267,37 +267,33 @@ fn run_calibration_worker<B: DeviceEnumerator>(
         #[cfg(windows)]
         let rec_result = {
             let input_id = input_device_id.map(str::to_owned);
-            let rec_counter = Arc::new(AtomicU64::new(0));
-            let rec_counter_mirror = Arc::clone(&rec_counter);
-            let cancel_flag = Arc::new(AtomicBool::new(false));
-            let cancel_mirror = Arc::clone(&cancel_flag);
+            let shared_for_rec = Arc::clone(shared);
+            let rec_done = Arc::new(AtomicBool::new(false));
+            let rec_done_worker = Arc::clone(&rec_done);
 
             let rec_handle = thread::Builder::new()
                 .name("cal-mic-rec".to_string())
                 .spawn(move || {
-                    backend_windows::wasapi_cap::record_calibration_input(
+                    let res = backend_windows::wasapi_cap::record_calibration_input(
                         input_id.as_deref(),
                         sample_rate,
-                        950,
-                        &rec_counter_mirror,
-                        &cancel_mirror,
-                    )
+                        2350,
+                        &shared_for_rec.recorded_frames_counter,
+                        &shared_for_rec.cancel,
+                    );
+                    rec_done_worker.store(true, Ordering::Release);
+                    res
                 });
 
-            // Wait for mic stream warmup (~140 ms) while forwarding frame progress to shared counter.
+            // Wait for mic stream warmup (~140 ms) before firing the chirp.
             for _ in 0..14 {
                 if shared.cancel.load(Ordering::Acquire) {
-                    cancel_flag.store(true, Ordering::Release);
                     break;
                 }
-                shared
-                    .recorded_frames_counter
-                    .store(rec_counter.load(Ordering::Acquire), Ordering::Release);
                 thread::sleep(Duration::from_millis(10));
             }
 
             if shared.cancel.load(Ordering::Acquire) {
-                cancel_flag.store(true, Ordering::Release);
                 if let Ok(h) = rec_handle {
                     let _ = h.join();
                 }
@@ -307,19 +303,12 @@ fn run_calibration_worker<B: DeviceEnumerator>(
 
             shared.trigger_for(dev_id);
 
-            // Keep mirroring recorded frames and propagate cancellation while recorder runs.
-            for _ in 0..41 {
-                if shared.cancel.load(Ordering::Acquire) {
-                    cancel_flag.store(true, Ordering::Release);
+            // Wait up to 2.3 s for recorder to finish (or bail promptly on cancel).
+            for _ in 0..115 {
+                if rec_done.load(Ordering::Acquire) || shared.cancel.load(Ordering::Acquire) {
                     break;
                 }
-                shared
-                    .recorded_frames_counter
-                    .store(rec_counter.load(Ordering::Acquire), Ordering::Release);
                 thread::sleep(Duration::from_millis(20));
-            }
-            if shared.cancel.load(Ordering::Acquire) {
-                cancel_flag.store(true, Ordering::Release);
             }
             match rec_handle {
                 Ok(h) => match h.join() {
@@ -343,7 +332,7 @@ fn run_calibration_worker<B: DeviceEnumerator>(
                 mic_label = captured_mic_name;
                 let trig_frame = shared.trigger_rec_frame.load(Ordering::Acquire) as usize;
                 let slice = recorded.get(trig_frame.min(recorded.len())..).unwrap_or(&[]);
-                if let Some(m) = estimate_acoustic_delay(&reference, slice, sr_f32, 2.0, 750.0) {
+                if let Some(m) = estimate_acoustic_delay(&reference, slice, sr_f32, 2.0, 2000.0) {
                     tracing::info!(
                         device = %dev_name,
                         delay_ms = m.delay_ms,
@@ -372,12 +361,22 @@ fn run_calibration_worker<B: DeviceEnumerator>(
         thread::sleep(Duration::from_millis(120));
     }
 
+    // Snapshot each bus's current OS/ring pipeline latency (excluding DSP delay) so
+    // `calibrated_os_latency_ms` tracks runtime OS buffer drift on the same scale.
+    let tel_snap = state.collect_telemetry();
+    let os_baseline_for_bus = |bus_idx: usize| -> f32 {
+        tel_snap.get(bus_idx).map_or(0.0, |t| {
+            let delay_ms = (t.delay_samples as f32 * 1000.0) / sr_f32.max(8000.0);
+            (t.measured_latency_ms - delay_ms).max(0.0)
+        })
+    };
+
     if measured.len() == 1 {
         let (dev_id, dev_name, lat_ms) = &measured[0];
         state.update_profile(|p| {
-            for bus in &mut p.buses {
+            for (idx, bus) in p.buses.iter_mut().enumerate() {
                 if bus.device_id == *dev_id {
-                    bus.calibrated_os_latency_ms = *lat_ms;
+                    bus.calibrated_os_latency_ms = os_baseline_for_bus(idx);
                 }
             }
         });
@@ -395,9 +394,9 @@ fn run_calibration_worker<B: DeviceEnumerator>(
     let aligned = compute_alignment_delays_ms(&pairs);
 
     state.update_profile(|p| {
-        for bus in &mut p.buses {
-            if let Some((_, _, lat)) = measured.iter().find(|(id, _, _)| *id == bus.device_id) {
-                bus.calibrated_os_latency_ms = *lat;
+        for (idx, bus) in p.buses.iter_mut().enumerate() {
+            if measured.iter().any(|(id, _, _)| *id == bus.device_id) {
+                bus.calibrated_os_latency_ms = os_baseline_for_bus(idx);
             }
             if let Some((_, align_ms)) = aligned.iter().find(|(id, _)| *id == bus.device_id) {
                 bus.delay_ms = *align_ms;

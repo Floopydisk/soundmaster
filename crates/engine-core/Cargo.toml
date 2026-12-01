@@ -21,5 +21,8 @@ tokio.workspace = true
 
 [dev-dependencies]
 
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
 [lints]
 workspace = true
