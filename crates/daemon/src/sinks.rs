@@ -1,13 +1,15 @@
 //! Multi-channel output sink management, lock-free channel mapping, real-time
 //! audio fan-out, and background sink lifecycle reconciliation (`soundmaster-sinks`).
 
+use crate::calibration::{CalibrationChirpInjector, CalibrationShared};
 use anyhow::{Context, Result};
 use core_dsp::graph::{DspGraph, DspGraphConfig};
 use core_dsp::resampler::FractionalResampler;
 use engine_core::clock_sync::DriftController;
 use engine_core::rt::{frame_floor, push_frames};
 use engine_core::traits::{
-    AudioOutputStream, DeviceEnumerator, DeviceInfo, DeviceType, StreamConfig, StreamFactory,
+    AudioOutputStream, DeviceEnumerator, DeviceInfo, DeviceType, OutputTimingSnapshot,
+    StreamConfig, StreamFactory,
 };
 use engine_core::SharedEngineState;
 use std::collections::HashMap;
@@ -126,6 +128,8 @@ pub struct ActiveOutputSink {
     pub channels: usize,
     /// Mapping from device channel index (`0..channels`) to DSP output bus index.
     pub channel_map: [Option<usize>; MAX_DEVICE_CHANNELS],
+    /// True when at least one mapped bus has `auto_sync` enabled (otherwise resampler is bypassed).
+    pub auto_sync_active: bool,
     /// Per-channel cubic Hermite fractional resamplers (zero allocation in audio loop).
     pub resamplers: [FractionalResampler; MAX_DEVICE_CHANNELS],
     /// SPSC producer feeding this device's dedicated render thread.
@@ -136,6 +140,14 @@ pub struct ActiveOutputSink {
     pub drift_ctrl: DriftController,
     /// Active platform output stream.
     pub stream: Box<dyn AudioOutputStream>,
+    /// Previous `zero_padded_frames()` reading for delta tracking.
+    pub prev_zero_padded_frames: u64,
+    /// Cumulative frames dropped due to SPSC ring-buffer overruns.
+    pub overrun_dropped_frames: u64,
+    /// Previous `overrun_dropped_frames` reading for delta tracking.
+    pub prev_overrun_dropped_frames: u64,
+    /// Latest measured sink pipeline latency (SPSC + OS buffer + stream latency) in ms.
+    pub measured_latency_ms: f32,
 }
 
 /// Commands sent from [`SinkManager`] to the real-time DSP thread.
@@ -198,14 +210,31 @@ pub fn compute_channel_map(
 
 /// Recompute `sink.channel_map` and reset only those channel resamplers whose assigned bus
 /// changed, phase-locking newly mapped channels to any remaining unchanged active channel.
+/// Also tracks whether `auto_sync` is active on any mapped bus and resets drift state cleanly
+/// on bypass <-> drift-lock transitions.
 pub fn update_sink_channel_map(sink: &mut ActiveOutputSink, cfg: &DspGraphConfig) {
     let prev = sink.channel_map;
     compute_channel_map(cfg, &sink.device_id, sink.channels, &mut sink.channel_map);
-    let ref_phase = (0..MAX_DEVICE_CHANNELS)
-        .find(|&ch| sink.channel_map[ch].is_some() && sink.channel_map[ch] == prev[ch])
-        .map(|ch| sink.resamplers[ch].phase());
+    let ch_limit = sink.channels.clamp(1, MAX_DEVICE_CHANNELS);
+    let next_auto_sync = sink.channel_map[..ch_limit]
+        .iter()
+        .flatten()
+        .any(|&bus_idx| cfg.buses.get(bus_idx).is_some_and(|b| b.auto_sync));
+    let auto_sync_toggled = next_auto_sync != sink.auto_sync_active;
+    if auto_sync_toggled {
+        sink.auto_sync_active = next_auto_sync;
+        sink.drift_ctrl.reset();
+    }
+
+    let ref_phase = if auto_sync_toggled {
+        None
+    } else {
+        (0..MAX_DEVICE_CHANNELS)
+            .find(|&ch| sink.channel_map[ch].is_some() && sink.channel_map[ch] == prev[ch])
+            .map(|ch| sink.resamplers[ch].phase())
+    };
     for ch in 0..MAX_DEVICE_CHANNELS {
-        if sink.channel_map[ch] != prev[ch] {
+        if auto_sync_toggled || sink.channel_map[ch] != prev[ch] {
             sink.resamplers[ch].reset();
             if let (Some(_), Some(phase)) = (sink.channel_map[ch], ref_phase) {
                 sink.resamplers[ch].set_phase(phase);
@@ -254,39 +283,164 @@ pub fn drain_sink_commands(
     }
 }
 
-/// Resample, interleave, and push audio frames to all active output sinks, and update
-/// lock-free per-bus telemetry (including meter-only telemetry for unattached buses).
-#[allow(clippy::too_many_arguments)]
+/// Estimate sink pipeline latency in ms without running the PI drift controller
+/// (used when `auto_sync` is bypassed to save CPU while keeping live latency readouts accurate).
+#[inline]
+fn instant_pipeline_latency_ms(
+    spsc_fill_samples: usize,
+    channels: usize,
+    sample_rate: f32,
+    timing: &OutputTimingSnapshot,
+) -> f32 {
+    let sr = sample_rate.max(8000.0);
+    let spsc_ms = ((spsc_fill_samples as f32 / channels.max(1) as f32) / sr) * 1000.0;
+    if timing.valid {
+        let os_ms = (timing.os_padding_frames as f32 / sr) * 1000.0 + timing.stream_latency_ms.max(0.0);
+        spsc_ms + os_ms
+    } else {
+        spsc_ms
+    }
+}
+
+/// Resample (when `auto_sync` is enabled) or bypass 1:1 (when disabled), interleave,
+/// apply cross-output auto-alignment trims, push frames to all active output sinks,
+/// and update lock-free per-bus telemetry.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn fan_out_sinks(
     sinks: &mut [Box<ActiveOutputSink>],
-    graph: &DspGraph,
+    graph: &mut DspGraph,
     current_cfg: &DspGraphConfig,
     state: &SharedEngineState,
     health: &SinkHealthCounters,
     sample_rate: f32,
     resampled_chs: &mut [Vec<f32>; MAX_DEVICE_CHANNELS],
     out_interleaved: &mut [f32],
+    mut calibration: Option<(&mut CalibrationChirpInjector, &CalibrationShared)>,
 ) {
+    if let Some((ref mut inj, cal_shared)) = calibration {
+        inj.poll(cal_shared);
+    }
+
+    // Step 1: Cross-output auto-alignment across all `auto_sync`-enabled sinks using each
+    // sink's effective arrival time: calibrated baseline (or live measured pipeline latency)
+    // plus its configured base delay, so calibrated and uncalibrated buses align uniformly.
+    let mut max_arrival_ms = 0.0_f32;
+    for sink in sinks.iter() {
+        if !sink.auto_sync_active {
+            continue;
+        }
+        let ch_limit = sink.channels.clamp(1, MAX_DEVICE_CHANNELS);
+        for &bus_idx in sink.channel_map[..ch_limit].iter().flatten() {
+            if let Some(bcfg) = current_cfg.buses.get(bus_idx) {
+                if !bcfg.auto_sync {
+                    continue;
+                }
+                let effective_hw_ms = if bcfg.calibrated_os_latency_ms > 0.0 {
+                    bcfg.calibrated_os_latency_ms.max(sink.measured_latency_ms)
+                } else {
+                    sink.measured_latency_ms
+                };
+                if effective_hw_ms > 0.0 {
+                    let arrival_ms = effective_hw_ms + bcfg.delay_ms.max(0.0);
+                    max_arrival_ms = max_arrival_ms.max(arrival_ms);
+                }
+            }
+        }
+    }
+
+    for sink in sinks.iter() {
+        let ch_limit = sink.channels.clamp(1, MAX_DEVICE_CHANNELS);
+        for &bus_idx in sink.channel_map[..ch_limit].iter().flatten() {
+            if let Some(bcfg) = current_cfg.buses.get(bus_idx) {
+                let effective_hw_ms = if bcfg.calibrated_os_latency_ms > 0.0 {
+                    bcfg.calibrated_os_latency_ms.max(sink.measured_latency_ms)
+                } else {
+                    sink.measured_latency_ms
+                };
+                if sink.auto_sync_active && bcfg.auto_sync && effective_hw_ms > 0.0 {
+                    let arrival_ms = effective_hw_ms + bcfg.delay_ms.max(0.0);
+                    let target_trim = (max_arrival_ms - arrival_ms).max(0.0);
+                    let current_trim = graph.bus_auto_align_delay_ms(bus_idx);
+                    if (target_trim - current_trim).abs() > 0.35 || target_trim == 0.0 {
+                        graph.set_bus_auto_align_delay_ms(bus_idx, target_trim);
+                    }
+                } else {
+                    graph.set_bus_auto_align_delay_ms(bus_idx, 0.0);
+                }
+            }
+        }
+    }
+    for bus_idx in 0..current_cfg.buses.len().min(state.telemetry.len()) {
+        let has_sink = sinks.iter().any(|s| {
+            let ch = s.channels.clamp(1, MAX_DEVICE_CHANNELS);
+            s.channel_map[..ch].contains(&Some(bus_idx))
+        });
+        if !has_sink {
+            graph.set_bus_auto_align_delay_ms(bus_idx, 0.0);
+        }
+    }
+
+    // Step 2: Per-sink drift-lock (or zero-cost 1:1 bypass) + interleaving + ring push + telemetry.
     let mut rendered_sum = 0u64;
     for sink in sinks.iter_mut() {
         rendered_sum = rendered_sum.saturating_add(sink.stream.rendered_frames());
         let channels = sink.channels.clamp(1, MAX_DEVICE_CHANNELS);
         let fill_samples = sink.ring_capacity.saturating_sub(sink.producer.slots());
-        let ratio = sink.drift_ctrl.update(fill_samples);
+        let timing = sink.stream.timing_snapshot();
+        let zero_padded = sink.stream.zero_padded_frames();
+        let delta_padded = zero_padded.saturating_sub(sink.prev_zero_padded_frames);
+        sink.prev_zero_padded_frames = zero_padded;
+        let delta_dropped = sink
+            .overrun_dropped_frames
+            .saturating_sub(sink.prev_overrun_dropped_frames);
+        sink.prev_overrun_dropped_frames = sink.overrun_dropped_frames;
 
-        let mut min_frames: Option<usize> = None;
-        for ch in 0..channels {
-            if let Some(bus_idx) = sink.channel_map[ch] {
-                let buf = graph.get_output_buffer(bus_idx);
-                let produced = sink.resamplers[ch].process_block(buf, &mut resampled_chs[ch], ratio);
+        let ratio: f64;
+        let frames_out_opt: Option<usize> = if sink.auto_sync_active {
+            ratio = sink.drift_ctrl.update_pipeline(
+                fill_samples,
+                channels,
+                &timing,
+                delta_padded,
+                delta_dropped,
+            );
+            sink.measured_latency_ms = sink.drift_ctrl.measured_latency_ms();
+
+            let mut min_frames: Option<usize> = None;
+            for ch in 0..channels {
+                if let Some(bus_idx) = sink.channel_map[ch] {
+                    let buf = graph.get_output_buffer(bus_idx);
+                    let produced =
+                        sink.resamplers[ch].process_block(buf, &mut resampled_chs[ch], ratio);
+                    min_frames = Some(match min_frames {
+                        Some(prev_min) => prev_min.min(produced),
+                        None => produced,
+                    });
+                }
+            }
+            min_frames
+        } else {
+            // Bypass FractionalResampler completely — zero-cost 1:1 copy.
+            let instant_ms =
+                instant_pipeline_latency_ms(fill_samples, channels, sample_rate, &timing);
+            sink.measured_latency_ms = if sink.measured_latency_ms <= 0.0 {
+                instant_ms
+            } else {
+                0.15 * instant_ms + 0.85 * sink.measured_latency_ms
+            };
+
+            let mut min_frames: Option<usize> = None;
+            for bus_idx in sink.channel_map[..channels].iter().flatten().copied() {
+                let len = graph.get_output_buffer(bus_idx).len();
                 min_frames = Some(match min_frames {
-                    Some(prev_min) => prev_min.min(produced),
-                    None => produced,
+                    Some(prev_min) => prev_min.min(len),
+                    None => len,
                 });
             }
-        }
+            min_frames
+        };
 
-        if let Some(frames_out) = min_frames {
+        if let Some(frames_out) = frames_out_opt {
             if frames_out > 0 {
                 let max_frames = out_interleaved.len() / channels;
                 let frames_clamped = frames_out.min(max_frames);
@@ -296,14 +450,32 @@ pub fn fan_out_sinks(
                     .enumerate()
                 {
                     for (ch, out_sample) in out_frame.iter_mut().enumerate() {
-                        *out_sample = if sink.channel_map[ch].is_some() {
-                            resampled_chs[ch][frame]
+                        *out_sample = if let Some(bus_idx) = sink.channel_map[ch] {
+                            if sink.auto_sync_active {
+                                resampled_chs[ch][frame]
+                            } else {
+                                graph.get_output_buffer(bus_idx)[frame]
+                            }
                         } else {
                             0.0
                         };
                     }
                 }
-                push_frames(&mut sink.producer, &out_interleaved[..samples_out], channels);
+                if let Some((ref mut inj, _)) = calibration {
+                    inj.apply_to_interleaved(
+                        &sink.device_id,
+                        &mut out_interleaved[..samples_out],
+                        channels,
+                        &sink.channel_map[..channels],
+                    );
+                }
+                let written =
+                    push_frames(&mut sink.producer, &out_interleaved[..samples_out], channels);
+                if written < samples_out {
+                    let dropped = ((samples_out - written) / channels) as u64;
+                    sink.overrun_dropped_frames =
+                        sink.overrun_dropped_frames.saturating_add(dropped);
+                }
             }
         }
 
@@ -312,8 +484,14 @@ pub fn fan_out_sinks(
         } else {
             0.0
         };
-        let drift_ppm = sink.drift_ctrl.current_drift_ppm();
+        let drift_ppm = if sink.auto_sync_active {
+            sink.drift_ctrl.current_drift_ppm()
+        } else {
+            0.0
+        };
+        let sync_locked = sink.auto_sync_active && sink.drift_ctrl.is_stable();
         let underruns = sink.stream.underrun_count();
+        let total_dropped = zero_padded.saturating_add(sink.overrun_dropped_frames);
 
         for bus_idx in sink.channel_map[..channels].iter().flatten().copied() {
             if let (Some(slot), Some(meter), Some(bcfg)) = (
@@ -321,7 +499,19 @@ pub fn fan_out_sinks(
                 graph.bus_meter(bus_idx),
                 current_cfg.buses.get(bus_idx),
             ) {
-                let delay_samples = ((bcfg.delay_ms.max(0.0) * 0.001) * sample_rate).round() as u32;
+                let total_delay_ms = if bcfg.auto_sync && sink.auto_sync_active {
+                    graph.bus_total_delay_ms(bus_idx)
+                } else {
+                    bcfg.delay_ms.max(0.0)
+                };
+                let delay_samples = ((total_delay_ms * 0.001) * sample_rate).round() as u32;
+                let auto_align_ms = if bcfg.auto_sync && sink.auto_sync_active {
+                    graph.bus_auto_align_delay_ms(bus_idx)
+                } else {
+                    0.0
+                };
+                let bus_total_lat_ms = sink.measured_latency_ms + total_delay_ms;
+
                 slot.store(
                     meter.read_peak_db(),
                     meter.read_rms_db(),
@@ -329,6 +519,10 @@ pub fn fan_out_sinks(
                     fill_pct,
                     delay_samples,
                     underruns,
+                    bus_total_lat_ms,
+                    auto_align_ms,
+                    total_dropped,
+                    sync_locked,
                 );
             }
         }
@@ -362,6 +556,10 @@ pub fn fan_out_sinks(
                     0.0,
                     delay_samples,
                     0,
+                    0.0,
+                    0.0,
+                    0,
+                    false,
                 );
             }
         }
@@ -499,7 +697,21 @@ where
             * channels)
             .max(self.cfg.block_size * channels * 4);
         let ring_cap = frame_floor(raw_ring_cap.saturating_add(channels - 1), channels);
-        let (prod, cons) = rtrb::RingBuffer::<f32>::new(ring_cap);
+        let (mut prod, cons) = rtrb::RingBuffer::<f32>::new(ring_cap);
+
+        // Pre-fill SPSC ring to its target watermark with silence before starting the OS
+        // render stream so initial callbacks never underrun or ratchet target_watermark.
+        let target_samples =
+            ((target_ms * 0.001) * self.cfg.sample_rate as f32).round() as usize * channels;
+        let prefill_samples = frame_floor(target_samples.min(ring_cap / 2), channels);
+        if prefill_samples > 0 {
+            if let Ok(mut chunk) = prod.write_chunk(prefill_samples) {
+                let (s1, s2) = chunk.as_mut_slices();
+                s1.fill(0.0);
+                s2.fill(0.0);
+                chunk.commit_all();
+            }
+        }
 
         let mut out_stream = match self.backend.create_output_stream(dev, &stream_cfg, cons) {
             Ok(s) => s,
@@ -517,6 +729,7 @@ where
             device_id: dev.id.clone(),
             channels,
             channel_map: [None; MAX_DEVICE_CHANNELS],
+            auto_sync_active: false,
             resamplers: std::array::from_fn(|_| FractionalResampler::new(self.cfg.block_size)),
             producer: prod,
             ring_capacity: ring_cap,
@@ -526,6 +739,10 @@ where
                 channels as u16,
             ),
             stream: out_stream,
+            prev_zero_padded_frames: 0,
+            overrun_dropped_frames: 0,
+            prev_overrun_dropped_frames: 0,
+            measured_latency_ms: target_ms,
         });
 
         match self.cmd_tx.push(SinkCommand::Add(sink)) {
@@ -759,10 +976,15 @@ mod tests {
             device_id: device_id.to_string(),
             channels,
             channel_map: [None; MAX_DEVICE_CHANNELS],
+            auto_sync_active: false,
             resamplers: std::array::from_fn(|_| FractionalResampler::new(64)),
             producer: prod,
             ring_capacity: ring_cap,
             drift_ctrl: DriftController::from_latency_ms(10.0, 48_000.0, channels as u16),
+            prev_zero_padded_frames: 0,
+            overrun_dropped_frames: 0,
+            prev_overrun_dropped_frames: 0,
+            measured_latency_ms: 0.0,
             stream: Box::new(MockOutputStream {
                 info: dev,
                 cfg,
@@ -804,6 +1026,7 @@ mod tests {
                 // Bus 6 -> empty device_id
                 bus_cfg("", 3, true),
             ],
+            ..DspGraphConfig::stereo_passthrough()
         };
 
         let mut map = [Some(99); MAX_DEVICE_CHANNELS];
@@ -835,6 +1058,7 @@ mod tests {
         let cfg1 = DspGraphConfig {
             generation: 1,
             buses: vec![bus_cfg("dev-a", 0, true), bus_cfg("dev-a", 1, true)],
+            ..DspGraphConfig::stereo_passthrough()
         };
         update_sink_channel_map(&mut sink, &cfg1);
         assert_eq!(sink.channel_map[0], Some(0));
@@ -855,6 +1079,7 @@ mod tests {
                 bus_cfg("dev-a", 1, false),
                 bus_cfg("dev-a", 1, true),
             ],
+            ..DspGraphConfig::stereo_passthrough()
         };
         update_sink_channel_map(&mut sink, &cfg2);
         assert_eq!(sink.channel_map[0], Some(0));
@@ -904,13 +1129,14 @@ mod tests {
         let health = SinkHealthCounters::default();
         fan_out_sinks(
             &mut sinks,
-            &graph,
+            &mut graph,
             &cfg,
             &state,
             &health,
             sample_rate,
             &mut resampled_chs,
             &mut out_interleaved,
+            None,
         );
 
         let avail = cons.slots();
@@ -1097,10 +1323,15 @@ mod tests {
             device_id: device_id.to_string(),
             channels: 2,
             channel_map: [None; MAX_DEVICE_CHANNELS],
+            auto_sync_active: true,
             resamplers: std::array::from_fn(|_| FractionalResampler::new(block_size)),
             producer: prod,
             ring_capacity: ring_cap,
             drift_ctrl,
+            prev_zero_padded_frames: 0,
+            overrun_dropped_frames: 0,
+            prev_overrun_dropped_frames: 0,
+            measured_latency_ms: 0.0,
             stream: Box::new(MockOutputStream {
                 info: dev,
                 cfg: stream_cfg,
@@ -1124,9 +1355,11 @@ mod tests {
         profile.block_size = block_size as u32;
         profile.buses[0].device_id = "dev-2ch".to_string();
         profile.buses[0].device_channel = 0;
+        profile.buses[0].auto_sync = true;
         profile.buses[0].routes = vec![RouteConfig::new(InputChannel::Left)];
         profile.buses[1].device_id.clear();
         profile.buses[1].device_channel = 1;
+        profile.buses[1].auto_sync = true;
         profile.buses[1].routes = vec![RouteConfig::new(InputChannel::Right)];
 
         let state = SharedEngineState::new(profile, 8);
@@ -1157,13 +1390,14 @@ mod tests {
             graph.process_planar(&sine_block, &sine_block);
             fan_out_sinks(
                 &mut sinks,
-                &graph,
+                &mut graph,
                 &cfg1,
                 &state,
                 &health,
                 sample_rate,
                 &mut resampled_chs,
                 &mut out_interleaved,
+                None,
             );
             let avail = cons.slots();
             let _ = engine_core::rt::pop_frames(&mut cons, &mut scratch[..avail], 2);
@@ -1193,13 +1427,14 @@ mod tests {
             graph.process_planar(&sine_block, &sine_block);
             fan_out_sinks(
                 &mut sinks,
-                &graph,
+                &mut graph,
                 &cfg2,
                 &state,
                 &health,
                 sample_rate,
                 &mut resampled_chs,
                 &mut out_interleaved,
+                None,
             );
             let avail = cons.slots();
             assert_eq!(avail % 2, 0);
@@ -1229,5 +1464,260 @@ mod tests {
             .fold(0.0_f32, f32::max);
         assert!(max_step_ch0 < 0.065, "ch0 max_step={max_step_ch0}");
         assert!(max_step_ch1 < 0.065, "ch1 max_step={max_step_ch1}");
+    }
+
+    #[test]
+    fn fan_out_sinks_bypasses_resampler_when_auto_sync_disabled() {
+        let block_size = 32;
+        let sample_rate = 48_000.0;
+        let mut profile = EngineProfile::default_profile();
+        profile.block_size = block_size as u32;
+        profile.buses[0].device_id = "dev-bypass".to_string();
+        profile.buses[0].device_channel = 0;
+        profile.buses[0].auto_sync = false;
+        profile.buses[0].routes = vec![RouteConfig::new(InputChannel::Left)];
+        profile.buses[1].device_id.clear();
+
+        let state = SharedEngineState::new(profile, 8);
+        let cfg = state.dsp_config.load_full();
+        let mut graph = DspGraph::new(sample_rate, block_size, 8);
+        graph.apply_config(&cfg);
+
+        let ramp: Vec<f32> = (0..block_size).map(|i| (i as f32 + 1.0) * 0.01).collect();
+        let zeros = vec![0.0_f32; block_size];
+        graph.process_planar(&ramp, &zeros);
+
+        let (mut sink, mut cons) = make_test_sink("dev-bypass", 2, None);
+        // Force a non-1.0 drift ratio to prove the resampler is truly bypassed when auto_sync = false.
+        sink.drift_ctrl.set_gains(1.0, 0.0);
+        update_sink_channel_map(&mut sink, &cfg);
+        assert!(!sink.auto_sync_active);
+        let mut sinks = vec![sink];
+
+        let mut resampled_chs: [Vec<f32>; MAX_DEVICE_CHANNELS] =
+            std::array::from_fn(|_| vec![0.0_f32; block_size + 32]);
+        let mut out_interleaved = vec![0.0_f32; (block_size + 32) * MAX_DEVICE_CHANNELS];
+        let health = SinkHealthCounters::default();
+
+        fan_out_sinks(
+            &mut sinks,
+            &mut graph,
+            &cfg,
+            &state,
+            &health,
+            sample_rate,
+            &mut resampled_chs,
+            &mut out_interleaved,
+            None,
+        );
+
+        let avail = cons.slots();
+        assert_eq!(avail, block_size * 2);
+        let mut popped = vec![0.0_f32; avail];
+        let _ = engine_core::rt::pop_frames(&mut cons, &mut popped, 2);
+        for (i, frame) in popped.chunks_exact(2).enumerate() {
+            assert_eq!(frame[0], ramp[i], "expected exact 1:1 copy at sample {i}");
+            assert_eq!(frame[1], 0.0);
+        }
+
+        let tel = state.collect_telemetry();
+        assert_eq!(tel[0].drift_ppm, 0.0);
+        assert!(!tel[0].sync_locked);
+    }
+
+    #[test]
+    fn cross_output_auto_alignment_delays_faster_sink_to_match_slower_sink() {
+        let block_size = 64;
+        let sample_rate = 48_000.0;
+        let mut profile = EngineProfile::default_profile();
+        profile.block_size = block_size as u32;
+        profile.buses[0].device_id = "wired-dac".to_string();
+        profile.buses[0].device_channel = 0;
+        profile.buses[0].auto_sync = true;
+        profile.buses[0].calibrated_os_latency_ms = 0.0;
+        profile.buses[0].routes = vec![RouteConfig::new(InputChannel::Left)];
+
+        profile.buses[1].device_id = "bt-speaker".to_string();
+        profile.buses[1].device_channel = 0;
+        profile.buses[1].auto_sync = true;
+        profile.buses[1].calibrated_os_latency_ms = 0.0;
+        profile.buses[1].routes = vec![RouteConfig::new(InputChannel::Right)];
+
+        let state = SharedEngineState::new(profile, 8);
+        let cfg1 = state.dsp_config.load_full();
+        let mut graph = DspGraph::new(sample_rate, block_size, 8);
+        graph.apply_config(&cfg1);
+
+        let (mut wired_sink, mut wired_cons) = make_test_sink("wired-dac", 2, None);
+        // Slower BT/buffered sink with 80 ms ring prefill.
+        let bt_ring_cap = 16_384;
+        let (mut bt_sink, mut bt_cons) =
+            make_drift_test_sink("bt-speaker", block_size, sample_rate, bt_ring_cap);
+        bt_sink.drift_ctrl = DriftController::from_latency_ms(80.0, sample_rate, 2);
+
+        // Pre-fill rings to 10 ms (480 frames) and 80 ms (3840 frames).
+        let wired_prefill = vec![0.0_f32; 480 * 2];
+        let _ = engine_core::rt::push_frames(&mut wired_sink.producer, &wired_prefill, 2);
+        let bt_prefill = vec![0.0_f32; 3840 * 2];
+        let _ = engine_core::rt::push_frames(&mut bt_sink.producer, &bt_prefill, 2);
+
+        update_sink_channel_map(&mut wired_sink, &cfg1);
+        update_sink_channel_map(&mut bt_sink, &cfg1);
+        let mut sinks = vec![wired_sink, bt_sink];
+
+        let mut resampled_chs: [Vec<f32>; MAX_DEVICE_CHANNELS] =
+            std::array::from_fn(|_| vec![0.0_f32; block_size + 32]);
+        let mut out_interleaved = vec![0.0_f32; (block_size + 32) * MAX_DEVICE_CHANNELS];
+        let health = SinkHealthCounters::default();
+        let silence = vec![0.0_f32; block_size];
+        let mut pop_buf = vec![0.0_f32; block_size * 2];
+
+        // Run a few blocks so both sinks measure pipeline latency and apply cross-output trim.
+        for _ in 0..4 {
+            graph.process_planar(&silence, &silence);
+            fan_out_sinks(
+                &mut sinks,
+                &mut graph,
+                &cfg1,
+                &state,
+                &health,
+                sample_rate,
+                &mut resampled_chs,
+                &mut out_interleaved,
+                None,
+            );
+            let _ = engine_core::rt::pop_frames(&mut wired_cons, &mut pop_buf, 2);
+            let _ = engine_core::rt::pop_frames(&mut bt_cons, &mut pop_buf, 2);
+        }
+
+        let tel1 = state.collect_telemetry();
+        assert!(
+            tel1[0].auto_align_delay_ms > 50.0,
+            "expected wired bus to receive positive alignment delay, got {}",
+            tel1[0].auto_align_delay_ms
+        );
+        assert!(
+            graph.bus_auto_align_delay_ms(0) > 50.0,
+            "expected DspGraph bus 0 trim delay > 50 ms"
+        );
+        assert_eq!(tel1[1].auto_align_delay_ms, 0.0);
+        assert_eq!(graph.bus_auto_align_delay_ms(1), 0.0);
+
+        // Disabling auto_sync on bus 0 must immediately clear its alignment trim to 0 ms.
+        state.update_profile(|p| {
+            p.buses[0].auto_sync = false;
+        });
+        let cfg2 = state.dsp_config.load_full();
+        graph.apply_config(&cfg2);
+        for s in &mut sinks {
+            update_sink_channel_map(s, &cfg2);
+        }
+        graph.process_planar(&silence, &silence);
+        fan_out_sinks(
+            &mut sinks,
+            &mut graph,
+            &cfg2,
+            &state,
+            &health,
+            sample_rate,
+            &mut resampled_chs,
+            &mut out_interleaved,
+            None,
+        );
+
+        let tel2 = state.collect_telemetry();
+        assert_eq!(tel2[0].auto_align_delay_ms, 0.0);
+        assert_eq!(graph.bus_auto_align_delay_ms(0), 0.0);
+    }
+
+    #[test]
+    fn cross_output_auto_alignment_handles_calibrated_wireless_and_uncalibrated_mix() {
+        let block_size = 480usize;
+        let sample_rate = 48_000.0;
+        let mut profile = EngineProfile::default_profile();
+        profile.block_size = block_size as u32;
+
+        // Bus 0: wired DAC acoustically calibrated at 25 ms with 155 ms base delay to match BT.
+        profile.buses[0].device_id = "wired-dac".to_string();
+        profile.buses[0].device_channel = 0;
+        profile.buses[0].auto_sync = true;
+        profile.buses[0].calibrated_os_latency_ms = 25.0;
+        profile.buses[0].delay_ms = 155.0;
+        profile.buses[0].routes = vec![RouteConfig::new(InputChannel::Left)];
+
+        // Bus 1: Bluetooth speaker acoustically calibrated at 180 ms (even though OS ring is only 55 ms).
+        profile.buses[1].device_id = "bt-speaker".to_string();
+        profile.buses[1].device_channel = 0;
+        profile.buses[1].auto_sync = true;
+        profile.buses[1].calibrated_os_latency_ms = 180.0;
+        profile.buses[1].delay_ms = 0.0;
+        profile.buses[1].routes = vec![RouteConfig::new(InputChannel::Right)];
+
+        // Bus 2: newly added uncalibrated HDMI AVR with ~210 ms pipeline latency.
+        profile.buses[2].device_id = "hdmi-avr".to_string();
+        profile.buses[2].device_channel = 0;
+        profile.buses[2].auto_sync = true;
+        profile.buses[2].calibrated_os_latency_ms = 0.0;
+        profile.buses[2].delay_ms = 0.0;
+        profile.buses[2].routes = vec![RouteConfig::new(InputChannel::MonoSum)];
+
+        let state = SharedEngineState::new(profile, 8);
+        let cfg = state.dsp_config.load_full();
+        let mut graph = DspGraph::new(sample_rate, block_size, 8);
+        graph.apply_config(&cfg);
+
+        let (mut wired_sink, _wc) = make_drift_test_sink("wired-dac", block_size, sample_rate, 8192);
+        wired_sink.measured_latency_ms = 25.0;
+        let (mut bt_sink, _bc) = make_drift_test_sink("bt-speaker", block_size, sample_rate, 8192);
+        bt_sink.drift_ctrl = DriftController::from_latency_ms(55.0, sample_rate, 2);
+        bt_sink.measured_latency_ms = 55.0;
+        let (mut hdmi_sink, _hc) = make_drift_test_sink("hdmi-avr", block_size, sample_rate, 16384);
+        hdmi_sink.drift_ctrl = DriftController::from_latency_ms(210.0, sample_rate, 2);
+        hdmi_sink.measured_latency_ms = 210.0;
+
+        let wired_fill = vec![0.0_f32; 1200 * 2];
+        let _ = engine_core::rt::push_frames(&mut wired_sink.producer, &wired_fill, 2);
+        let bt_fill = vec![0.0_f32; 2640 * 2];
+        let _ = engine_core::rt::push_frames(&mut bt_sink.producer, &bt_fill, 2);
+        let hdmi_fill = vec![0.0_f32; 10_080 * 2];
+        let _ = engine_core::rt::push_frames(&mut hdmi_sink.producer, &hdmi_fill, 2);
+
+        let mut sinks = vec![wired_sink, bt_sink, hdmi_sink];
+        for s in &mut sinks {
+            update_sink_channel_map(s, &cfg);
+        }
+
+        let mut resampled_chs: [Vec<f32>; MAX_DEVICE_CHANNELS] =
+            std::array::from_fn(|_| vec![0.0_f32; block_size + 32]);
+        let mut out_interleaved = vec![0.0_f32; (block_size + 32) * MAX_DEVICE_CHANNELS];
+        let health = SinkHealthCounters::default();
+        let silence = vec![0.0_f32; block_size];
+
+        graph.process_planar(&silence, &silence);
+        fan_out_sinks(
+            &mut sinks,
+            &mut graph,
+            &cfg,
+            &state,
+            &health,
+            sample_rate,
+            &mut resampled_chs,
+            &mut out_interleaved,
+            None,
+        );
+
+        let tel = state.collect_telemetry();
+        // Neither wired nor BT should be trimmed backwards or double-delayed; both align up to HDMI (~210 ms => ~30 ms trim).
+        assert!(
+            (tel[0].auto_align_delay_ms - 30.0).abs() < 2.0,
+            "wired bus should trim ~30 ms on top of 180 ms arrival, got {}",
+            tel[0].auto_align_delay_ms
+        );
+        assert!(
+            (tel[1].auto_align_delay_ms - 30.0).abs() < 2.0,
+            "bt bus should trim ~30 ms (not negative/spurious +125 ms), got {}",
+            tel[1].auto_align_delay_ms
+        );
+        assert_eq!(tel[2].auto_align_delay_ms, 0.0);
     }
 }
