@@ -71,6 +71,26 @@ unsafe fn pwstr_to_string_and_free(ptr: PWSTR) -> String {
     s
 }
 
+/// Returns `true` only for known local loopback virtual cable drivers that SoundMaster
+/// intercepts or that would create an internal audio feedback loop if rendered into directly.
+/// Playback endpoints that happen to include the word `"virtual"` (such as `spacedesk virtual Speaker`
+/// or VR/spatial headsets) return `false` so they remain normal selectable outputs.
+fn is_loopback_virtual_driver(lower_name: &str) -> bool {
+    if lower_name.contains("soundmaster")
+        || lower_name.contains("vb-audio virtual cable")
+        || lower_name.contains("virtual audio cable")
+        || lower_name.contains("hi-fi cable")
+        || (lower_name.contains("vb-audio") && lower_name.contains("cable"))
+    {
+        return true;
+    }
+
+    !lower_name.contains("spacedesk")
+        && (lower_name.contains("cable input")
+            || lower_name.contains("cable in ")
+            || lower_name.contains("cable output"))
+}
+
 /// Classify a Windows audio endpoint into [`DeviceType`] from its friendly name
 /// and `EndpointFormFactor` property.
 fn classify_device(name: &str, form_factor: Option<u32>) -> DeviceType {
@@ -79,15 +99,7 @@ fn classify_device(name: &str, form_factor: Option<u32>) -> DeviceType {
     if lower.contains("nvidia") {
         return DeviceType::Hdmi;
     }
-    if lower.contains("soundmaster")
-        || lower.contains("vb-audio")
-        || lower.contains("cable input")
-        || lower.contains("cable in ")
-        || lower.contains("voicemeeter")
-        || lower.contains("virtual audio cable")
-        || lower.contains("virtual")
-        || lower.contains("cable")
-    {
+    if is_loopback_virtual_driver(&lower) {
         return DeviceType::Virtual;
     }
     if lower.contains("bluetooth")
@@ -115,6 +127,8 @@ fn classify_device(name: &str, form_factor: Option<u32>) -> DeviceType {
         Some(1) => DeviceType::Speakers,
         Some(3 | 5 | 6) => DeviceType::Headphones,
         Some(8 | 9) => DeviceType::Hdmi,
+        _ if lower.contains("speaker") => DeviceType::Speakers,
+        _ if lower.contains("headphone") || lower.contains("headset") => DeviceType::Headphones,
         _ => DeviceType::Unknown,
     }
 }
@@ -416,5 +430,43 @@ impl Drop for HotPlugMonitor {
             self.enumerator
                 .UnregisterEndpointNotificationCallback(&self.client)
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_device_keeps_third_party_virtual_playback_outputs_enabled() {
+        assert_eq!(
+            classify_device("Speakers (spacedesk virtual Speaker)", Some(1)),
+            DeviceType::Speakers
+        );
+        assert_eq!(
+            classify_device("Speakers (spacedesk virtual Speaker)", None),
+            DeviceType::Speakers
+        );
+        assert_eq!(
+            classify_device("Headphones (Oculus Virtual Audio Device)", Some(3)),
+            DeviceType::Headphones
+        );
+        assert_eq!(
+            classify_device("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)", Some(1)),
+            DeviceType::Speakers
+        );
+
+        assert_eq!(
+            classify_device("CABLE Input (VB-Audio Virtual Cable)", Some(1)),
+            DeviceType::Virtual
+        );
+        assert_eq!(
+            classify_device("CABLE In 16ch (VB-Audio Virtual Cable)", Some(1)),
+            DeviceType::Virtual
+        );
+        assert_eq!(
+            classify_device("SoundMaster Virtual Audio", Some(1)),
+            DeviceType::Virtual
+        );
     }
 }
