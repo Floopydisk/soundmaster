@@ -10,22 +10,51 @@ use crate::enumerator::{find_imm_device, ComGuard};
 use crate::mmcss::MmcssGuard;
 use anyhow::{Context, Result};
 use engine_core::rt::pop_frames;
-use engine_core::traits::{AudioOutputStream, DeviceInfo, StreamConfig};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use engine_core::traits::{AudioOutputStream, DeviceInfo, OutputTimingSnapshot, StreamConfig};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    IAudioClient, IAudioRenderClient, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_EXCLUSIVE,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    IAudioClient, IAudioClock, IAudioRenderClient, IMMDevice, AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
+    WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, WAVE_FORMAT_PCM,
 };
-use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
+use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
-use windows::Win32::System::Com::CLSCTX_ALL;
+use windows::Win32::System::Com::{CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+
+/// Lock-free hardware clock & OS buffer depth telemetry shared between the WASAPI
+/// render thread and the DSP drift-lock thread.
+#[derive(Debug, Default)]
+struct AtomicOutputTiming {
+    os_padding_frames: AtomicU32,
+    os_buffer_frames: AtomicU32,
+    stream_latency_ms_bits: AtomicU32,
+    clock_position: AtomicU64,
+    clock_frequency: AtomicU64,
+    clock_qpc_100ns: AtomicU64,
+    zero_padded_frames: AtomicU64,
+    valid: AtomicBool,
+}
+
+impl AtomicOutputTiming {
+    fn snapshot(&self) -> OutputTimingSnapshot {
+        OutputTimingSnapshot {
+            os_padding_frames: self.os_padding_frames.load(Ordering::Relaxed),
+            os_buffer_frames: self.os_buffer_frames.load(Ordering::Relaxed),
+            stream_latency_ms: f32::from_bits(self.stream_latency_ms_bits.load(Ordering::Relaxed)),
+            clock_position: self.clock_position.load(Ordering::Relaxed),
+            clock_frequency: self.clock_frequency.load(Ordering::Relaxed),
+            clock_qpc_100ns: self.clock_qpc_100ns.load(Ordering::Relaxed),
+            zero_padded_frames: self.zero_padded_frames.load(Ordering::Relaxed),
+            valid: self.valid.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// Event-driven WASAPI output render stream for a single physical/virtual endpoint.
 pub struct WasapiOutputStream {
@@ -34,6 +63,7 @@ pub struct WasapiOutputStream {
     running: Arc<AtomicBool>,
     underruns: Arc<AtomicU64>,
     rendered_frames: Arc<AtomicU64>,
+    timing: Arc<AtomicOutputTiming>,
     last_error: Arc<Mutex<Option<String>>>,
     consumer: Option<rtrb::Consumer<f32>>,
     thread: Option<JoinHandle<()>>,
@@ -49,6 +79,7 @@ impl WasapiOutputStream {
             running: Arc::new(AtomicBool::new(false)),
             underruns: Arc::new(AtomicU64::new(0)),
             rendered_frames: Arc::new(AtomicU64::new(0)),
+            timing: Arc::new(AtomicOutputTiming::default()),
             last_error: Arc::new(Mutex::new(None)),
             consumer: Some(consumer),
             thread: None,
@@ -133,95 +164,310 @@ pub(crate) fn build_f32_output_format(sample_rate: u32, channels: u16) -> F32Out
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputSampleFormat {
+    F32,
+    I16,
+    I32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveOutputMode {
+    sample_rate: u32,
+    channels: usize,
+    sample_format: OutputSampleFormat,
+    period_ms: u64,
+}
+
+struct EventGuard(HANDLE);
+
+impl Drop for EventGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Valid handle created by `CreateEventW`.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Inspect a `WAVEFORMATEX` (possibly `WAVEFORMATEXTENSIBLE`) returned by `GetMixFormat`.
+///
+/// # Safety
+/// `fmt_ptr` must be a valid non-null pointer returned by `IAudioClient::GetMixFormat`.
+unsafe fn parse_output_mix_format(
+    fmt_ptr: *const WAVEFORMATEX,
+    period_ms: u64,
+) -> Option<ActiveOutputMode> {
+    let wfx = unsafe { std::ptr::read_unaligned(fmt_ptr) };
+    let channels = usize::from(wfx.nChannels.max(1));
+    let sample_rate = wfx.nSamplesPerSec.max(8_000);
+    let bits = wfx.wBitsPerSample;
+    let tag = u32::from(wfx.wFormatTag);
+
+    let sample_format = if tag == WAVE_FORMAT_IEEE_FLOAT && bits == 32 {
+        OutputSampleFormat::F32
+    } else if tag == WAVE_FORMAT_PCM && bits == 16 {
+        OutputSampleFormat::I16
+    } else if tag == WAVE_FORMAT_PCM && bits == 32 {
+        OutputSampleFormat::I32
+    } else if tag == WAVE_FORMAT_EXTENSIBLE && wfx.cbSize >= 22 {
+        let ext = unsafe { std::ptr::read_unaligned(fmt_ptr.cast::<WAVEFORMATEXTENSIBLE>()) };
+        let sub = ext.SubFormat;
+        if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
+            OutputSampleFormat::F32
+        } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 16 {
+            OutputSampleFormat::I16
+        } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 32 {
+            OutputSampleFormat::I32
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    Some(ActiveOutputMode {
+        sample_rate,
+        channels,
+        sample_format,
+        period_ms,
+    })
+}
+
+#[inline]
+unsafe fn write_output_sample(
+    raw_ptr: *mut u8,
+    idx: usize,
+    sample: f32,
+    fmt: OutputSampleFormat,
+) {
+    let clamped = sample.clamp(-1.0, 1.0);
+    match fmt {
+        OutputSampleFormat::F32 => unsafe {
+            std::ptr::write_unaligned(raw_ptr.cast::<f32>().add(idx), sample);
+        },
+        OutputSampleFormat::I16 => {
+            let v = (clamped * 32_767.0).round() as i16;
+            unsafe {
+                std::ptr::write_unaligned(raw_ptr.cast::<i16>().add(idx), v);
+            }
+        }
+        OutputSampleFormat::I32 => {
+            let v = (f64::from(clamped) * 2_147_483_647.0).round() as i32;
+            unsafe {
+                std::ptr::write_unaligned(raw_ptr.cast::<i32>().add(idx), v);
+            }
+        }
+    }
+}
+
+fn initialize_render_client(
+    device: &IMMDevice,
+    config: &StreamConfig,
+) -> Result<(IAudioClient, ActiveOutputMode, Option<EventGuard>)> {
+    let hns_duration: i64 = ((u64::from(config.buffer_size) * 10_000_000)
+        / u64::from(config.sample_rate.max(1))) as i64;
+    let fmt = build_f32_output_format(config.sample_rate, config.channels);
+
+    if config.exclusive_mode {
+        let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+            .context("IAudioClient activation failed")?;
+        unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_EXCLUSIVE,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                hns_duration.max(100_000),
+                hns_duration,
+                fmt.as_waveformat_ptr(),
+                None,
+            )
+        }
+        .context("IAudioClient::Initialize(exclusive) failed")?;
+        let event =
+            unsafe { CreateEventW(None, false, false, None) }.context("CreateEventW failed")?;
+        let guard = EventGuard(event);
+        unsafe { client.SetEventHandle(event) }.context("SetEventHandle failed")?;
+        let mode = ActiveOutputMode {
+            sample_rate: config.sample_rate,
+            channels: usize::from(config.channels.max(1)),
+            sample_format: OutputSampleFormat::F32,
+            period_ms: 10,
+        };
+        return Ok((client, mode, Some(guard)));
+    }
+
+    let autoconvert_flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+    // Tier 1: Shared event-driven f32 with AUTOCONVERTPCM (zero hnsBufferDuration).
+    let client1: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .context("IAudioClient activation failed")?;
+    let mut def_period = 0i64;
+    let mut _min_period = 0i64;
+    let _ = unsafe { client1.GetDevicePeriod(Some(&mut def_period), Some(&mut _min_period)) };
+    let period_ms = u64::try_from((def_period.max(10_000) + 5_000) / 10_000).unwrap_or(10);
+
+    let attach_event = |client: &IAudioClient| -> Result<EventGuard> {
+        let event =
+            unsafe { CreateEventW(None, false, false, None) }.context("CreateEventW failed")?;
+        let guard = EventGuard(event);
+        unsafe { client.SetEventHandle(event) }.context("IAudioClient::SetEventHandle failed")?;
+        Ok(guard)
+    };
+
+    if unsafe {
+        client1.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            autoconvert_flags,
+            0,
+            0,
+            fmt.as_waveformat_ptr(),
+            None,
+        )
+    }
+    .is_ok()
+    {
+        if let Ok(guard) = attach_event(&client1) {
+            return Ok((
+                client1,
+                ActiveOutputMode {
+                    sample_rate: config.sample_rate,
+                    channels: usize::from(config.channels.max(1)),
+                    sample_format: OutputSampleFormat::F32,
+                    period_ms,
+                },
+                Some(guard),
+            ));
+        }
+    }
+
+    // Tier 2: Explicit default device period buffer duration + EVENTCALLBACK | AUTOCONVERTPCM.
+    if def_period > 0 {
+        if let Ok(client2) = unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) } {
+            if unsafe {
+                client2.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    autoconvert_flags,
+                    def_period,
+                    0,
+                    fmt.as_waveformat_ptr(),
+                    None,
+                )
+            }
+            .is_ok()
+            {
+                if let Ok(guard) = attach_event(&client2) {
+                    return Ok((
+                        client2,
+                        ActiveOutputMode {
+                            sample_rate: config.sample_rate,
+                            channels: usize::from(config.channels.max(1)),
+                            sample_format: OutputSampleFormat::F32,
+                            period_ms,
+                        },
+                        Some(guard),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Tier 3: Native GetMixFormat() + EVENTCALLBACK (for drivers rejecting AUTOCONVERTPCM or WAVEFORMATEX).
+    if let Ok(client3) = unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) } {
+        if let Ok(mix_ptr) = unsafe { client3.GetMixFormat() } {
+            if !mix_ptr.is_null() {
+                let parsed = unsafe { parse_output_mix_format(mix_ptr, period_ms) };
+                let init_ok = parsed.is_some()
+                    && unsafe {
+                        client3.Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            def_period.max(0),
+                            0,
+                            mix_ptr,
+                            None,
+                        )
+                    }
+                    .is_ok();
+                unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+                if init_ok {
+                    if let (Some(mode), Ok(guard)) = (parsed, attach_event(&client3)) {
+                        return Ok((client3, mode, Some(guard)));
+                    }
+                }
+            }
+        }
+    }
+
+    // Tier 4: Timer-driven native GetMixFormat() (for virtual/BT drivers rejecting EVENTCALLBACK).
+    let client4: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .context("IAudioClient activation failed (timer fallback)")?;
+    let mix_ptr = unsafe { client4.GetMixFormat() }.context("GetMixFormat failed")?;
+    if mix_ptr.is_null() {
+        anyhow::bail!("GetMixFormat returned null pointer");
+    }
+    let parsed = unsafe { parse_output_mix_format(mix_ptr, period_ms) };
+    let init_res = unsafe {
+        client4.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            0,
+            def_period.max(200_000),
+            0,
+            mix_ptr,
+            None,
+        )
+    };
+    unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+    init_res.context("IAudioClient::Initialize failed across all shared/native tiers")?;
+    let mode = parsed.context("unsupported native WASAPI output mix format")?;
+    Ok((client4, mode, None))
+}
+
 /// Run one WASAPI render session until `running` becomes false or the device invalidates.
 /// Returns `Ok(true)` if the device was invalidated and should be reconnected, `Ok(false)` on clean stop.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_render_session(
     device_id: &str,
     config: &StreamConfig,
     running: &AtomicBool,
     underruns: &AtomicU64,
     rendered_frames: &AtomicU64,
+    timing: &AtomicOutputTiming,
     last_error: &Mutex<Option<String>>,
     consumer: &mut rtrb::Consumer<f32>,
 ) -> Result<bool> {
     let device = find_imm_device(device_id)?;
-
-    // SAFETY: Activating `IAudioClient` on a valid `IMMDevice`.
-    let client: IAudioClient =
-        unsafe { device.Activate(CLSCTX_ALL, None) }.context("IAudioClient activation failed")?;
-
-    let fmt = build_f32_output_format(config.sample_rate, config.channels);
-
-    // Requested period in 100-nanosecond REFERENCE_TIME units.
-    let hns_duration: i64 = ((u64::from(config.buffer_size) * 10_000_000)
-        / u64::from(config.sample_rate.max(1))) as i64;
-
-    let (share_mode, flags, periodicity) = if config.exclusive_mode {
-        (
-            AUDCLNT_SHAREMODE_EXCLUSIVE,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            hns_duration,
-        )
-    } else {
-        (
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            0,
-        )
-    };
-
-    // SAFETY: `fmt` stays alive on the stack for `Initialize`, and `as_waveformat_ptr()`
-    // points to either a plain `WAVEFORMATEX` or the `Format` header of `WAVEFORMATEXTENSIBLE`.
-    // In shared mode, passing `0` lets Windows pick the exact hardware engine period cleanly.
-    let requested_buf = if config.exclusive_mode {
-        hns_duration.max(100_000)
-    } else {
-        0
-    };
-    unsafe {
-        client.Initialize(
-            share_mode,
-            flags,
-            requested_buf,
-            periodicity,
-            fmt.as_waveformat_ptr(),
-            None,
-        )
-    }
-    .context("IAudioClient::Initialize failed")?;
-
-    // SAFETY: Creating an auto-reset Win32 event handle.
-    let event: HANDLE =
-        unsafe { CreateEventW(None, false, false, None) }.context("CreateEventW failed")?;
-
-    struct EventGuard(HANDLE);
-    impl Drop for EventGuard {
-        fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                // SAFETY: Valid handle created by `CreateEventW`.
-                let _ = unsafe { CloseHandle(self.0) };
-            }
-        }
-    }
-    let _event_guard = EventGuard(event);
-
-    // SAFETY: `event` stays valid for the lifetime of `client` in this function.
-    unsafe { client.SetEventHandle(event) }.context("IAudioClient::SetEventHandle failed")?;
+    let (client, active_mode, event_guard) = initialize_render_client(&device, config)?;
 
     // SAFETY: `client` is initialized.
     let buffer_frames = unsafe { client.GetBufferSize() }.context("GetBufferSize failed")?;
+    let stream_latency_hns = unsafe { client.GetStreamLatency() }.unwrap_or(0);
+    let stream_latency_ms = (stream_latency_hns.max(0) as f32) / 10_000.0;
     let render_client: IAudioRenderClient =
         unsafe { client.GetService() }.context("GetService::<IAudioRenderClient> failed")?;
+    let audio_clock: Option<IAudioClock> = unsafe { client.GetService() }.ok();
+    let clock_freq = audio_clock
+        .as_ref()
+        .and_then(|clk| unsafe { clk.GetFrequency() }.ok())
+        .unwrap_or(0);
+
+    timing.os_buffer_frames.store(buffer_frames, Ordering::Relaxed);
+    timing
+        .stream_latency_ms_bits
+        .store(stream_latency_ms.to_bits(), Ordering::Relaxed);
+    timing.clock_frequency.store(clock_freq, Ordering::Relaxed);
 
     // Pre-fill buffer with silence before starting so the first callback does not glitch.
     // SAFETY: Valid render client before `Start()`.
+    let dst_bytes_per_sample = match active_mode.sample_format {
+        OutputSampleFormat::F32 | OutputSampleFormat::I32 => 4usize,
+        OutputSampleFormat::I16 => 2usize,
+    };
     unsafe {
         let ptr = render_client.GetBuffer(buffer_frames)?;
-        let total_samples = buffer_frames as usize * usize::from(config.channels);
-        std::ptr::write_bytes(ptr, 0, total_samples * std::mem::size_of::<f32>());
+        let total_samples = buffer_frames as usize * active_mode.channels;
+        std::ptr::write_bytes(ptr, 0, total_samples * dst_bytes_per_sample);
         render_client.ReleaseBuffer(buffer_frames, 0)?;
         client.Start()?;
     }
@@ -230,15 +476,35 @@ fn run_render_session(
         *err_guard = None;
     }
 
-    let channels = usize::from(config.channels.max(1));
+    let src_channels = usize::from(config.channels.max(1));
+    let dst_channels = active_mode.channels.max(1);
+    let src_sr = f64::from(config.sample_rate.max(8_000));
+    let dst_sr = f64::from(active_mode.sample_rate.max(8_000));
+    let is_fast_path = src_channels == dst_channels
+        && config.sample_rate == active_mode.sample_rate
+        && active_mode.sample_format == OutputSampleFormat::F32;
+
+    // Pre-allocate staging scratch once per session for native fallback rate/format conversion.
+    let max_in_frames = ((f64::from(buffer_frames) * (src_sr / dst_sr)).ceil() as usize + 8)
+        .max(buffer_frames as usize + 8);
+    let mut src_scratch = if is_fast_path {
+        Vec::new()
+    } else {
+        vec![0.0_f32; max_in_frames * src_channels]
+    };
+    let timer_sleep = Duration::from_millis((active_mode.period_ms / 2).clamp(2, 8));
     let mut invalidated = false;
 
     // --- Real-time render loop: ZERO heap allocations, ZERO locks, ZERO I/O ---
     while running.load(Ordering::Acquire) {
-        // SAFETY: `event` is valid; 200 ms timeout lets thread observe `running == false`.
-        let wait = unsafe { WaitForSingleObject(event, 200) };
-        if wait != WAIT_OBJECT_0 {
-            continue;
+        if let Some(ev) = &event_guard {
+            // SAFETY: `ev` is valid; 200 ms timeout lets thread observe `running == false`.
+            let wait = unsafe { WaitForSingleObject(ev.0, 200) };
+            if wait != WAIT_OBJECT_0 {
+                continue;
+            }
+        } else {
+            thread::sleep(timer_sleep);
         }
 
         // SAFETY: Valid initialized `IAudioClient`.
@@ -266,14 +532,81 @@ fn run_render_session(
             Err(_) => break,
         };
 
-        let samples_needed = avail_frames as usize * channels;
-        // SAFETY: WASAPI guarantees `raw_ptr` points to `avail_frames * channels` `f32` samples
-        // (configured as `WAVE_FORMAT_IEEE_FLOAT`).
-        let dst = unsafe { std::slice::from_raw_parts_mut(raw_ptr.cast::<f32>(), samples_needed) };
+        if is_fast_path {
+            let samples_needed = avail_frames as usize * src_channels;
+            // SAFETY: WASAPI guarantees `raw_ptr` points to `avail_frames * src_channels` `f32` samples.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(raw_ptr.cast::<f32>(), samples_needed)
+            };
 
-        let read = pop_frames(consumer, dst, channels);
-        if read < samples_needed {
-            underruns.fetch_add(1, Ordering::Relaxed);
+            let read = pop_frames(consumer, dst, src_channels);
+            if read < samples_needed {
+                underruns.fetch_add(1, Ordering::Relaxed);
+                let padded_frames = ((samples_needed - read) / src_channels) as u64;
+                timing
+                    .zero_padded_frames
+                    .fetch_add(padded_frames, Ordering::Relaxed);
+            }
+        } else {
+            let out_frames = avail_frames as usize;
+            let in_frames = if config.sample_rate == active_mode.sample_rate {
+                out_frames
+            } else {
+                ((out_frames as f64 * (src_sr / dst_sr)).round() as usize).clamp(1, max_in_frames)
+            };
+            let samples_needed = in_frames * src_channels;
+            let scratch = &mut src_scratch[..samples_needed];
+            let read = pop_frames(consumer, scratch, src_channels);
+            if read < samples_needed {
+                underruns.fetch_add(1, Ordering::Relaxed);
+                let padded_frames = ((samples_needed - read) / src_channels) as u64;
+                timing
+                    .zero_padded_frames
+                    .fetch_add(padded_frames, Ordering::Relaxed);
+            }
+
+            for of in 0..out_frames {
+                let (i0, i1, frac) = if config.sample_rate == active_mode.sample_rate {
+                    (of, of, 0.0_f32)
+                } else {
+                    let pos = if out_frames > 1 && in_frames > 1 {
+                        (of as f64 / (out_frames - 1) as f64) * (in_frames - 1) as f64
+                    } else {
+                        0.0
+                    };
+                    let idx0 = (pos.floor() as usize).min(in_frames - 1);
+                    let idx1 = (idx0 + 1).min(in_frames - 1);
+                    (idx0, idx1, (pos - idx0 as f64) as f32)
+                };
+
+                for ch in 0..dst_channels {
+                    let s = if dst_channels == 1 && src_channels >= 2 {
+                        let l0 = scratch[i0 * src_channels];
+                        let r0 = scratch[i0 * src_channels + 1];
+                        let l1 = scratch[i1 * src_channels];
+                        let r1 = scratch[i1 * src_channels + 1];
+                        0.5 * ((l0 + (l1 - l0) * frac) + (r0 + (r1 - r0) * frac))
+                    } else if ch < src_channels {
+                        let s0 = scratch[i0 * src_channels + ch];
+                        let s1 = scratch[i1 * src_channels + ch];
+                        s0 + (s1 - s0) * frac
+                    } else if src_channels == 1 {
+                        let s0 = scratch[i0 * src_channels];
+                        let s1 = scratch[i1 * src_channels];
+                        s0 + (s1 - s0) * frac
+                    } else {
+                        0.0
+                    };
+                    unsafe {
+                        write_output_sample(
+                            raw_ptr,
+                            of * dst_channels + ch,
+                            s,
+                            active_mode.sample_format,
+                        );
+                    }
+                }
+            }
         }
 
         // SAFETY: Releasing exactly `avail_frames` obtained from `GetBuffer`.
@@ -284,11 +617,28 @@ fn run_render_session(
             break;
         }
         rendered_frames.fetch_add(u64::from(avail_frames), Ordering::Relaxed);
+
+        // Publish live OS buffer depth and hardware clock progress for total-pipeline drift-lock.
+        let queued_padding = padding.saturating_add(avail_frames).min(buffer_frames);
+        timing
+            .os_padding_frames
+            .store(queued_padding, Ordering::Relaxed);
+        if let Some(clk) = &audio_clock {
+            let mut pos: u64 = 0;
+            let mut qpc: u64 = 0;
+            if unsafe { clk.GetPosition(&mut pos, Some(&mut qpc)) }.is_ok() {
+                timing.clock_position.store(pos, Ordering::Relaxed);
+                timing.clock_qpc_100ns.store(qpc, Ordering::Relaxed);
+            }
+        }
+        timing.valid.store(true, Ordering::Release);
     }
 
     // SAFETY: Stop stream cleanly on exit.
     let _ = unsafe { client.Stop() };
-    let _ = unsafe { SetEvent(event) };
+    if let Some(ev) = &event_guard {
+        let _ = unsafe { SetEvent(ev.0) };
+    }
 
     Ok(invalidated)
 }
@@ -309,6 +659,7 @@ impl AudioOutputStream for WasapiOutputStream {
         let running = Arc::clone(&self.running);
         let underruns = Arc::clone(&self.underruns);
         let rendered_frames = Arc::clone(&self.rendered_frames);
+        let timing = Arc::clone(&self.timing);
         let last_error = Arc::clone(&self.last_error);
 
         running.store(true, Ordering::Release);
@@ -337,6 +688,7 @@ impl AudioOutputStream for WasapiOutputStream {
                         &running,
                         &underruns,
                         &rendered_frames,
+                        &timing,
                         &last_error,
                         &mut consumer,
                     ) {
@@ -391,6 +743,14 @@ impl AudioOutputStream for WasapiOutputStream {
 
     fn underrun_count(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)
+    }
+
+    fn zero_padded_frames(&self) -> u64 {
+        self.timing.zero_padded_frames.load(Ordering::Relaxed)
+    }
+
+    fn timing_snapshot(&self) -> OutputTimingSnapshot {
+        self.timing.snapshot()
     }
 
     fn rendered_frames(&self) -> u64 {
@@ -480,5 +840,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn write_output_sample_encodes_f32_i16_and_i32_and_clamps() {
+        let mut f32_buf = [0.0_f32; 2];
+        unsafe {
+            write_output_sample(f32_buf.as_mut_ptr().cast(), 0, 0.25, OutputSampleFormat::F32);
+            write_output_sample(f32_buf.as_mut_ptr().cast(), 1, -0.5, OutputSampleFormat::F32);
+        }
+        assert_eq!(f32_buf, [0.25, -0.5]);
+
+        let mut i16_buf = [0_i16; 3];
+        unsafe {
+            write_output_sample(i16_buf.as_mut_ptr().cast(), 0, 1.5, OutputSampleFormat::I16);
+            write_output_sample(i16_buf.as_mut_ptr().cast(), 1, -1.5, OutputSampleFormat::I16);
+            write_output_sample(i16_buf.as_mut_ptr().cast(), 2, 0.5, OutputSampleFormat::I16);
+        }
+        assert_eq!(i16_buf[0], i16::MAX);
+        assert_eq!(i16_buf[1], -i16::MAX);
+        assert!((i16_buf[2] - 16_384).abs() <= 1);
+
+        let mut i32_buf = [0_i32; 2];
+        unsafe {
+            write_output_sample(i32_buf.as_mut_ptr().cast(), 0, 1.0, OutputSampleFormat::I32);
+            write_output_sample(i32_buf.as_mut_ptr().cast(), 1, -1.0, OutputSampleFormat::I32);
+        }
+        assert_eq!(i32_buf[0], i32::MAX);
+        assert_eq!(i32_buf[1], -i32::MAX);
     }
 }
