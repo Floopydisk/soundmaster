@@ -32,6 +32,7 @@ component ChannelCard inherits Rectangle {
     callback crossover-changed(int, int, float);
     callback route-toggled(int, bool);
     callback auto-sync-toggled(bool);
+    callback exclusive-mode-toggled(bool);
     callback open-eq(int);
     callback rename-channel(string);
     callback remove-channel();
@@ -532,6 +533,26 @@ component ChannelCard inherits Rectangle {
                         color: Theme.accent;
                         vertical-alignment: center;
                     }
+
+                    if root.bus.exclusive-mode : Rectangle {
+                        height: 16px;
+                        border-radius: 4px;
+                        background: Theme.warn.with-alpha(0.20);
+                        border-width: 1px;
+                        border-color: Theme.warn.with-alpha(0.65);
+
+                        HorizontalLayout {
+                            padding-left: 4px;
+                            padding-right: 4px;
+                            Text {
+                                text: "EXCL";
+                                font-size: 8.5px;
+                                font-weight: 700;
+                                color: Theme.warn;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -557,11 +578,11 @@ component ChannelCard inherits Rectangle {
                                 ("HPF " + root.xo-order-text(root.bus.crossover-order) + " " + Math.round(root.bus.crossover-freq-hz) + "Hz") :
                             root.bus.crossover-mode == 2 ?
                                 ("LPF " + root.xo-order-text(root.bus.crossover-order) + " " + Math.round(root.bus.crossover-freq-hz) + "Hz") :
-                            root.bus.delay-ms > 0.05 ?
-                                ((Math.round(root.bus.delay-ms * 10.0) / 10.0) + "ms") :
+                            Math.abs(root.bus.delay-ms) > 0.05 ?
+                                ((root.bus.delay-ms > 0.05 ? "+" : "") + (Math.round(root.bus.delay-ms * 10.0) / 10.0) + "ms") :
                             "EQ";
                         font-size: 10.5px;
-                        color: root.bus.crossover-mode != 0 || root.bus.delay-ms > 0.05 ? root.accent : Theme.text-muted;
+                        color: root.bus.crossover-mode != 0 || Math.abs(root.bus.delay-ms) > 0.05 ? root.accent : Theme.text-muted;
                         vertical-alignment: center;
                     }
                 }
@@ -733,21 +754,62 @@ component ChannelCard inherits Rectangle {
                     horizontal-stretch: 1;
                     height: 24px;
                     value: root.bus.delay-ms;
-                    minimum: 0.0;
-                    maximum: 500.0;
+                    minimum: -2000.0;
+                    maximum: 2000.0;
                     default-value: 0.0;
                     accent: root.accent;
                     changed(d) => { root.delay-changed(d); }
                     reset => { root.delay-changed(0.0); }
                 }
                 Text {
-                    width: 48px;
-                    text: (Math.round(root.bus.delay-ms * 10.0) / 10.0) + " ms";
+                    width: 58px;
+                    text: (root.bus.delay-ms > 0.05 ? "+" : "") + (Math.round(root.bus.delay-ms * 10.0) / 10.0) + " ms";
                     font-family: Theme.font-mono;
                     font-size: 10.5px;
                     color: Theme.text;
                     vertical-alignment: center;
                     horizontal-alignment: right;
+                }
+            }
+
+            // Fine-tune delay nudge buttons (-10 / -1 / 0 / +1 / +10 ms)
+            HorizontalLayout {
+                spacing: 4px;
+                PillButton {
+                    horizontal-stretch: 1;
+                    text: "-10";
+                    font-size: 9.5px;
+                    min-height: 22px;
+                    clicked => { root.delay-changed(Math.max(-2000.0, root.bus.delay-ms - 10.0)); }
+                }
+                PillButton {
+                    horizontal-stretch: 1;
+                    text: "-1";
+                    font-size: 9.5px;
+                    min-height: 22px;
+                    clicked => { root.delay-changed(Math.max(-2000.0, root.bus.delay-ms - 1.0)); }
+                }
+                PillButton {
+                    horizontal-stretch: 1;
+                    text: "0";
+                    font-size: 9.5px;
+                    min-height: 22px;
+                    active: Math.abs(root.bus.delay-ms) <= 0.05;
+                    clicked => { root.delay-changed(0.0); }
+                }
+                PillButton {
+                    horizontal-stretch: 1;
+                    text: "+1";
+                    font-size: 9.5px;
+                    min-height: 22px;
+                    clicked => { root.delay-changed(Math.min(2000.0, root.bus.delay-ms + 1.0)); }
+                }
+                PillButton {
+                    horizontal-stretch: 1;
+                    text: "+10";
+                    font-size: 9.5px;
+                    min-height: 22px;
+                    clicked => { root.delay-changed(Math.min(2000.0, root.bus.delay-ms + 10.0)); }
                 }
             }
 
@@ -763,6 +825,21 @@ component ChannelCard inherits Rectangle {
                 ToggleSwitch {
                     checked: root.bus.auto-sync;
                     toggled(val) => { root.auto-sync-toggled(val); }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "WASAPI Exclusive";
+                    font-size: 10.5px;
+                    font-weight: 600;
+                    color: root.bus.exclusive-mode ? Theme.warn : Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+                ToggleSwitch {
+                    checked: root.bus.exclusive-mode;
+                    toggled(val) => { root.exclusive-mode-toggled(val); }
                 }
             }
 
@@ -851,6 +928,7 @@ export component MixerView inherits VerticalLayout {
     callback set-crossover(int, int, int, float);
     callback set-route(int, int, bool);
     callback set-auto-sync(int, bool);
+    callback set-exclusive-mode(int, bool);
     callback open-eq(int);
     callback set-master-gain(float);
     callback set-intercept(bool);
@@ -1054,6 +1132,7 @@ export component MixerView inherits VerticalLayout {
                     crossover-changed(m, o, f) => { root.set-crossover(idx, m, o, f); }
                     route-toggled(src, active) => { root.set-route(idx, src, active); }
                     auto-sync-toggled(en) => { root.set-auto-sync(idx, en); }
+                    exclusive-mode-toggled(en) => { root.set-exclusive-mode(idx, en); }
                     open-eq(b) => { root.open-eq(b); }
                     rename-channel(new-name) => { root.rename-bus(idx, new-name); }
                     remove-channel => { root.remove-bus(idx); }
