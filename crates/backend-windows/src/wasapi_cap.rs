@@ -14,7 +14,7 @@
 
 use crate::enumerator::{find_imm_device, ComGuard};
 use crate::mmcss::MmcssGuard;
-use crate::wasapi_out::build_f32_waveformat;
+use crate::wasapi_out::build_f32_output_format;
 use anyhow::{Context, Result};
 use engine_core::rt::{frame_floor, Wakeup};
 use engine_core::traits::{AudioInputStream, DeviceInfo, StreamConfig};
@@ -48,6 +48,7 @@ pub enum CaptureStreamKind {
 enum CaptureSampleFormat {
     F32,
     I16,
+    I24,
     I32,
 }
 
@@ -121,6 +122,8 @@ unsafe fn parse_mix_format(fmt_ptr: *const WAVEFORMATEX) -> Option<ActiveCapture
         CaptureSampleFormat::F32
     } else if tag == WAVE_FORMAT_PCM && bits == 16 {
         CaptureSampleFormat::I16
+    } else if tag == WAVE_FORMAT_PCM && bits == 24 {
+        CaptureSampleFormat::I24
     } else if tag == WAVE_FORMAT_PCM && bits == 32 {
         CaptureSampleFormat::I32
     } else if tag == WAVE_FORMAT_EXTENSIBLE && wfx.cbSize >= 22 {
@@ -130,6 +133,8 @@ unsafe fn parse_mix_format(fmt_ptr: *const WAVEFORMATEX) -> Option<ActiveCapture
             CaptureSampleFormat::F32
         } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 16 {
             CaptureSampleFormat::I16
+        } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 24 {
+            CaptureSampleFormat::I24
         } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 32 {
             CaptureSampleFormat::I32
         } else {
@@ -165,11 +170,60 @@ unsafe fn read_capture_sample(
             let raw = unsafe { std::ptr::read_unaligned(data_ptr.cast::<i16>().add(idx)) };
             f32::from(raw) * (1.0 / 32_768.0)
         }
+        CaptureSampleFormat::I24 => {
+            // SAFETY: Caller guarantees `data_ptr` covers `(idx + 1) * 3` bytes.
+            let b = unsafe { std::slice::from_raw_parts(data_ptr.add(idx * 3), 3) };
+            let raw = i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8;
+            (raw as f32) * (1.0 / 8_388_608.0)
+        }
         CaptureSampleFormat::I32 => {
             let raw = unsafe { std::ptr::read_unaligned(data_ptr.cast::<i32>().add(idx)) };
             (raw as f32) * (1.0 / 2_147_483_648.0)
         }
     }
+}
+
+/// Convert and copy `writable_frames` from raw WASAPI memory into the two ring-buffer slices,
+/// preserving discrete multichannel layout up to `out_channels` (with mono duplication to L/R).
+///
+/// # Safety
+/// `data_ptr` must be valid for `writable_frames * active_fmt.src_channels` samples of `active_fmt.sample_format`.
+unsafe fn copy_converted_capture_frames(
+    data_ptr: *const u8,
+    writable_frames: usize,
+    active_fmt: ActiveCaptureFormat,
+    out_channels: usize,
+    s1: &mut [f32],
+    s2: &mut [f32],
+) -> bool {
+    let n1 = s1.len();
+    let mut packet_has_signal = false;
+    for f in 0..writable_frames {
+        let mut ch0_sample = 0.0_f32;
+        for ch in 0..out_channels {
+            let val = if ch < active_fmt.src_channels {
+                let s = unsafe { read_capture_sample(data_ptr, f, ch, active_fmt) };
+                if ch == 0 {
+                    ch0_sample = s;
+                }
+                if s.abs() > 1e-6 {
+                    packet_has_signal = true;
+                }
+                s
+            } else if active_fmt.src_channels == 1 && ch == 1 {
+                ch0_sample
+            } else {
+                0.0
+            };
+            let pos = f * out_channels + ch;
+            if pos < n1 {
+                s1[pos] = val;
+            } else {
+                s2[pos - n1] = val;
+            }
+        }
+    }
+    packet_has_signal
 }
 
 /// WASAPI capture / loopback stream reading into an SPSC ring buffer.
@@ -271,7 +325,7 @@ fn initialize_capture_client(
     config: &StreamConfig,
     kind: CaptureStreamKind,
 ) -> Result<(ActiveCaptureFormat, Option<EventGuard>)> {
-    let wfx = build_f32_waveformat(config.sample_rate, config.channels);
+    let wfx = build_f32_output_format(config.sample_rate, config.channels);
     let hns_duration: i64 = ((u64::from(config.buffer_size) * 10_000_000)
         / u64::from(config.sample_rate.max(1))) as i64;
 
@@ -289,7 +343,7 @@ fn initialize_capture_client(
             autoconvert_flags,
             buf_hns,
             0,
-            &wfx,
+            wfx.as_waveformat_ptr(),
             None,
         )
     }
@@ -450,31 +504,16 @@ fn run_capture_session(
                             }
                             packet_has_signal = src[..writable].iter().any(|&v| v.abs() > 1e-6);
                         } else {
-                            let n1 = s1.len();
-                            for f in 0..writable_frames {
-                                let l = unsafe { read_capture_sample(data_ptr, f, 0, active_fmt) };
-                                let r = if active_fmt.src_channels >= 2 {
-                                    unsafe { read_capture_sample(data_ptr, f, 1, active_fmt) }
-                                } else {
-                                    l
-                                };
-                                if l.abs() > 1e-6 || r.abs() > 1e-6 {
-                                    packet_has_signal = true;
-                                }
-                                for ch in 0..out_channels {
-                                    let val = match ch {
-                                        0 => l,
-                                        1 => r,
-                                        _ => 0.0,
-                                    };
-                                    let pos = f * out_channels + ch;
-                                    if pos < n1 {
-                                        s1[pos] = val;
-                                    } else {
-                                        s2[pos - n1] = val;
-                                    }
-                                }
-                            }
+                            packet_has_signal = unsafe {
+                                copy_converted_capture_frames(
+                                    data_ptr,
+                                    writable_frames,
+                                    active_fmt,
+                                    out_channels,
+                                    s1,
+                                    s2,
+                                )
+                            };
                         }
 
                         chunk.commit_all();
@@ -763,4 +802,65 @@ pub fn record_calibration_input(
 
     let _ = unsafe { client.Stop() };
     Ok((recorded, dev_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_converted_capture_frames_preserves_multichannel_and_i24() {
+        // Construct 2 frames of 6-channel 24-bit PCM interleaved data (center/LFE/surround non-zero).
+        let samples_norm = [
+            0.25_f32, -0.5, 0.75, 0.125, -0.25, 0.5, // frame 0
+            0.0, 0.0, 0.0, -1.0, 0.5, -0.25, // frame 1
+        ];
+        let mut raw_i24 = Vec::with_capacity(samples_norm.len() * 3);
+        for &s in &samples_norm {
+            let v = (f64::from(s.clamp(-1.0, 1.0)) * 8_388_607.0).round() as i32;
+            raw_i24.extend_from_slice(&v.to_le_bytes()[0..3]);
+        }
+
+        let active_fmt = ActiveCaptureFormat {
+            src_channels: 6,
+            sample_format: CaptureSampleFormat::I24,
+        };
+        let mut s1 = vec![0.0_f32; 8];
+        let mut s2 = vec![0.0_f32; 4];
+        let has_sig = unsafe {
+            copy_converted_capture_frames(raw_i24.as_ptr(), 2, active_fmt, 6, &mut s1, &mut s2)
+        };
+        assert!(has_sig);
+        let mut out = Vec::new();
+        out.extend_from_slice(&s1);
+        out.extend_from_slice(&s2);
+        for (got, expected) in out.iter().zip(samples_norm.iter()) {
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "got {got}, expected {expected}"
+            );
+        }
+
+        // Verify signal detection triggers when only surround/LFE channels (ch >= 2) are non-zero.
+        let mut surround_only = [0.0_f32; 8];
+        surround_only[5] = 0.25;
+        let fmt_f32 = ActiveCaptureFormat {
+            src_channels: 8,
+            sample_format: CaptureSampleFormat::F32,
+        };
+        let mut dst1 = [0.0_f32; 8];
+        let mut dst2 = [];
+        let surround_sig = unsafe {
+            copy_converted_capture_frames(
+                surround_only.as_ptr().cast(),
+                1,
+                fmt_f32,
+                8,
+                &mut dst1,
+                &mut dst2,
+            )
+        };
+        assert!(surround_sig);
+        assert!((dst1[5] - 0.25).abs() < 1e-6);
+    }
 }
