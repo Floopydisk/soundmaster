@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use core_dsp::biquad::{EqBandParams, FilterType};
 use core_dsp::crossover::{CrossoverMode, CrossoverOrder};
 use core_dsp::graph::{DspGraphConfig, OutputBusConfig};
-use core_dsp::matrix::{InputChannel, RouteConfig};
+use core_dsp::matrix::{InputChannel, MixCoefficients, RouteConfig};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -92,6 +92,8 @@ pub struct EngineProfile {
     pub master_gain_db: f32,
     #[serde(default = "default_limiter_enabled")]
     pub limiter_enabled: bool,
+    #[serde(default)]
+    pub mix_coefficients: MixCoefficients,
     pub buses: Vec<OutputBusProfile>,
 }
 
@@ -119,6 +121,7 @@ impl EngineProfile {
             virtual_input_pattern: "SoundMaster Virtual".to_string(),
             master_gain_db: 0.0,
             limiter_enabled: true,
+            mix_coefficients: MixCoefficients::default(),
             buses: vec![
                 OutputBusProfile {
                     bus_index: 0,
@@ -183,10 +186,41 @@ impl EngineProfile {
     #[must_use]
     pub fn to_dsp_config(&self, generation: u64) -> DspGraphConfig {
         let any_solo = self.buses.iter().any(|b| b.solo);
+        let mut active_flags: Vec<bool> = self
+            .buses
+            .iter()
+            .map(|b| !b.device_id.is_empty())
+            .collect();
+        // Propagate activity backwards through Bus(src) routes so submix/group buses
+        // feeding an active bus remain active even with an empty device_id.
+        for _ in 0..self.buses.len() {
+            let mut changed = false;
+            for dst in 0..self.buses.len() {
+                if !active_flags[dst] {
+                    continue;
+                }
+                for route in &self.buses[dst].routes {
+                    if let InputChannel::Bus(src) = route.source {
+                        if src < active_flags.len()
+                            && !active_flags[src]
+                            && route.effective_gain() != 0.0
+                        {
+                            active_flags[src] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
         let buses = self
             .buses
             .iter()
-            .map(|b| OutputBusConfig {
+            .enumerate()
+            .map(|(i, b)| OutputBusConfig {
                 routes: b.routes.clone(),
                 eq_bands: b.eq_bands.clone(),
                 crossover_mode: b.crossover_mode,
@@ -198,7 +232,7 @@ impl EngineProfile {
                 phase_invert: b.phase_invert,
                 device_id: b.device_id.clone(),
                 device_channel: b.device_channel,
-                active: !b.device_id.is_empty(),
+                active: active_flags[i],
                 auto_sync: b.auto_sync,
                 calibrated_os_latency_ms: b.calibrated_os_latency_ms,
             })
@@ -208,6 +242,7 @@ impl EngineProfile {
             generation,
             master_gain_db: self.master_gain_db.clamp(-60.0, 24.0),
             limiter_enabled: self.limiter_enabled,
+            mix_coefficients: self.mix_coefficients,
             buses,
         }
     }
@@ -459,5 +494,45 @@ mod tests {
             .buses
             .iter()
             .all(|b| b.calibrated_os_latency_ms == 0.0));
+    }
+
+    #[test]
+    fn old_toml_profile_without_mix_coefficients_loads_with_defaults() {
+        let p = EngineProfile::default_profile();
+        let toml_full = p.to_toml_string().expect("serialize");
+        let mut skip_section = false;
+        let old_toml: String = toml_full
+            .lines()
+            .filter(|line| {
+                let t = line.trim();
+                if t == "[mix_coefficients]" {
+                    skip_section = true;
+                    return false;
+                }
+                if skip_section && t.starts_with('[') {
+                    skip_section = false;
+                }
+                !skip_section
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!old_toml.contains("mix_coefficients"));
+
+        let parsed = EngineProfile::from_toml_str(&old_toml).expect("parse legacy TOML");
+        assert_eq!(parsed.mix_coefficients, MixCoefficients::default());
+    }
+
+    #[test]
+    fn bus_to_bus_source_bus_stays_active_without_device_id() {
+        let mut p = EngineProfile::default_profile();
+        // Bus 0 is an unassigned submix group; Bus 1 routes from Bus 0 to a real device.
+        p.buses[0].device_id.clear();
+        p.buses[1].device_id = "dac-1".to_string();
+        p.buses[1].routes = vec![RouteConfig::new(InputChannel::Bus(0))];
+
+        let cfg = p.to_dsp_config(1);
+        assert!(cfg.buses[0].active);
+        assert!(cfg.buses[1].active);
+        assert!(!cfg.buses[2].active);
     }
 }

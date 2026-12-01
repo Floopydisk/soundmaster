@@ -4,14 +4,14 @@
 //! Runs continuously in the background even when `soundmaster-ui` is closed or
 //! minimized to the system tray.
 
-mod sinks;
+use soundmaster_daemon::{calibration, sinks};
 
 use anyhow::{Context, Result};
 use core_dsp::graph::{DspGraph, DspGraphConfig};
 use core_dsp::matrix::InputChannel;
 use engine_core::ipc::{IpcHandler, IpcServer};
 use engine_core::profile::{EngineProfile, ProfileManager};
-use engine_core::rt::{frame_floor, pop_frames, Wakeup};
+use engine_core::rt::{enable_denormal_ftz_daz, frame_floor, pop_frames, Wakeup};
 use engine_core::traits::{
     AudioBackend, AudioInputStream, DeviceChangeListener, DeviceEnumerator, DeviceInfo,
     DeviceType, EngineStatus, IpcCommand, IpcResponse, StreamConfig,
@@ -145,6 +145,7 @@ struct EngineRuntime {
     test_tone_trigger: Arc<AtomicU64>,
     test_tone_active: Arc<AtomicBool>,
     dsp_wakeup: Arc<Wakeup>,
+    cal_shared: Arc<calibration::CalibrationShared>,
 }
 
 impl EngineRuntime {
@@ -197,6 +198,8 @@ impl EngineRuntime {
                 .load(Ordering::Relaxed),
             test_tone_active: self.test_tone_active.load(Ordering::Relaxed),
             last_error,
+            calibration_active: self.cal_shared.active.load(Ordering::Relaxed),
+            calibration_status: self.cal_shared.status_text(),
         }
     }
 
@@ -229,6 +232,7 @@ impl EngineRuntime {
     }
 
     fn shutdown(&self) {
+        self.cal_shared.cancel.store(true, Ordering::Release);
         if let Ok(mut cap_guard) = self.capture_stream.lock() {
             if let Some(mut cap) = cap_guard.take() {
                 let _ = cap.stop();
@@ -249,7 +253,7 @@ impl EngineRuntime {
 struct DaemonDeviceListener {
     backend: PlatformBackend,
     devices_cache: Arc<Mutex<Vec<DeviceInfo>>>,
-    sink_events: SinkEventSender,
+    sink_events: Arc<Mutex<Option<SinkEventSender>>>,
 }
 
 impl DaemonDeviceListener {
@@ -260,25 +264,81 @@ impl DaemonDeviceListener {
             }
         }
     }
+
+    fn emit(&self, ev: ManagerEvent) {
+        if let Ok(guard) = self.sink_events.lock() {
+            if let Some(tx) = guard.as_ref() {
+                tx.send(ev);
+            }
+        }
+    }
 }
 
 impl DeviceChangeListener for DaemonDeviceListener {
     fn on_device_added(&self, device: &DeviceInfo) {
         tracing::info!(id = %device.id, name = %device.name, "audio device connected");
         self.refresh();
-        self.sink_events.send(ManagerEvent::DevicesChanged);
+        self.emit(ManagerEvent::DevicesChanged);
     }
 
     fn on_device_removed(&self, device_id: &str) {
         tracing::warn!(id = %device_id, "audio device disconnected");
         self.refresh();
-        self.sink_events.send(ManagerEvent::DevicesChanged);
+        self.emit(ManagerEvent::DevicesChanged);
     }
 
     fn on_default_changed(&self, device: &DeviceInfo) {
         tracing::info!(id = %device.id, name = %device.name, "OS default audio device changed");
         self.refresh();
-        self.sink_events.send(ManagerEvent::DevicesChanged);
+        self.emit(ManagerEvent::DevicesChanged);
+    }
+}
+
+/// Live references to the currently active audio pipeline session so IPC handlers
+/// keep working seamlessly across sample-rate / buffer-size restarts.
+struct SharedSessionHandle {
+    runtime: Mutex<Option<Arc<EngineRuntime>>>,
+    sink_events: Arc<Mutex<Option<SinkEventSender>>>,
+}
+
+impl SharedSessionHandle {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            runtime: Mutex::new(None),
+            sink_events: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    fn set_active(&self, runtime: Arc<EngineRuntime>, sink_events: SinkEventSender) {
+        if let Ok(mut g) = self.runtime.lock() {
+            *g = Some(runtime);
+        }
+        if let Ok(mut g) = self.sink_events.lock() {
+            *g = Some(sink_events);
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut g) = self.runtime.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.sink_events.lock() {
+            *g = None;
+        }
+    }
+
+    fn runtime(&self) -> Option<Arc<EngineRuntime>> {
+        self.runtime.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn sink_events_clone(&self) -> Option<SinkEventSender> {
+        self.sink_events.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn send_sink_event(&self, ev: ManagerEvent) {
+        if let Some(tx) = self.sink_events_clone() {
+            tx.send(ev);
+        }
     }
 }
 
@@ -288,8 +348,17 @@ struct DaemonIpcHandler {
     state: Arc<SharedEngineState>,
     profiles: Arc<ProfileManager>,
     devices_cache: Arc<Mutex<Vec<DeviceInfo>>>,
-    sink_events: SinkEventSender,
-    runtime: Arc<EngineRuntime>,
+    session: Arc<SharedSessionHandle>,
+    cal_shared: Arc<calibration::CalibrationShared>,
+    restart_tx: tokio::sync::mpsc::UnboundedSender<(u32, u32)>,
+}
+
+impl DaemonIpcHandler {
+    fn snapshot_status(&self) -> EngineStatus {
+        self.session
+            .runtime()
+            .map_or_else(EngineStatus::default, |rt| rt.snapshot_status())
+    }
 }
 
 impl IpcHandler for DaemonIpcHandler {
@@ -316,12 +385,24 @@ impl IpcHandler for DaemonIpcHandler {
                     }
                     Err(e) => IpcResponse::Error(format!("device enumeration failed: {e}")),
                 },
+                IpcCommand::GetInputDevices => match self.backend.enumerate_inputs() {
+                    Ok(list) => IpcResponse::Devices(list),
+                    Err(e) => IpcResponse::Error(format!("input enumeration failed: {e}")),
+                },
                 IpcCommand::GetProfile => {
                     IpcResponse::Profile((**self.state.profile.load()).clone())
                 }
                 IpcCommand::SetProfile(profile) => {
+                    let prev = self.state.profile.load();
+                    let sr_changed = prev.sample_rate != profile.sample_rate
+                        || prev.block_size != profile.block_size;
+                    let (sr, bs) = (profile.sample_rate, profile.block_size);
                     self.state.publish_profile(profile);
-                    self.sink_events.send(ManagerEvent::RoutingChanged);
+                    if sr_changed {
+                        let _ = self.restart_tx.send((sr, bs));
+                    } else {
+                        self.session.send_sink_event(ManagerEvent::RoutingChanged);
+                    }
                     IpcResponse::Ok
                 }
                 IpcCommand::SetBusConfig { bus_index, config } => {
@@ -330,7 +411,7 @@ impl IpcHandler for DaemonIpcHandler {
                             *bus = config;
                         }
                     });
-                    self.sink_events.send(ManagerEvent::RoutingChanged);
+                    self.session.send_sink_event(ManagerEvent::RoutingChanged);
                     IpcResponse::Ok
                 }
                 IpcCommand::SetRouting { bus_index, routes } => {
@@ -358,6 +439,15 @@ impl IpcHandler for DaemonIpcHandler {
                             bus.delay_ms = delay_ms.clamp(0.0, 2000.0);
                         }
                     });
+                    IpcResponse::Ok
+                }
+                IpcCommand::SetAutoSync { bus_index, enabled } => {
+                    self.state.update_profile(|p| {
+                        if let Some(bus) = p.buses.get_mut(bus_index) {
+                            bus.auto_sync = enabled;
+                        }
+                    });
+                    self.session.send_sink_event(ManagerEvent::RoutingChanged);
                     IpcResponse::Ok
                 }
                 IpcCommand::SetCrossover {
@@ -399,16 +489,82 @@ impl IpcHandler for DaemonIpcHandler {
                     });
                     IpcResponse::Ok
                 }
+                IpcCommand::SetMasterGain { gain_db } => {
+                    self.state.update_profile(|p| {
+                        p.master_gain_db = gain_db.clamp(-60.0, 24.0);
+                    });
+                    IpcResponse::Ok
+                }
+                IpcCommand::SetLimiter { enabled } => {
+                    self.state.update_profile(|p| {
+                        p.limiter_enabled = enabled;
+                    });
+                    IpcResponse::Ok
+                }
+                IpcCommand::SetStreamConfig {
+                    sample_rate,
+                    block_size,
+                } => {
+                    if !matches!(sample_rate, 44_100 | 48_000 | 96_000) {
+                        return IpcResponse::Error(format!(
+                            "unsupported sample rate {sample_rate} Hz"
+                        ));
+                    }
+                    if !matches!(block_size, 128 | 256 | 480 | 512 | 1024 | 2048) {
+                        return IpcResponse::Error(format!(
+                            "unsupported block size {block_size}"
+                        ));
+                    }
+                    self.state.update_profile(|p| {
+                        p.sample_rate = sample_rate;
+                        p.block_size = block_size;
+                    });
+                    let _ = self.restart_tx.send((sample_rate, block_size));
+                    let updated = (**self.state.profile.load()).clone();
+                    IpcResponse::Profile(updated)
+                }
                 IpcCommand::GetTelemetry => IpcResponse::Telemetry(self.state.collect_telemetry()),
-                IpcCommand::GetStatus => IpcResponse::Status(self.runtime.snapshot_status()),
+                IpcCommand::GetVisualizer => {
+                    IpcResponse::Visualizer(self.state.snapshot_visualizer())
+                }
+                IpcCommand::GetStatus => IpcResponse::Status(self.snapshot_status()),
                 IpcCommand::RunConnectivityTest => {
                     tracing::info!("connectivity test tone triggered via IPC");
-                    self.runtime.trigger_connectivity_test();
-                    IpcResponse::Status(self.runtime.snapshot_status())
+                    if let Some(rt) = self.session.runtime() {
+                        rt.trigger_connectivity_test();
+                    }
+                    IpcResponse::Status(self.snapshot_status())
+                }
+                IpcCommand::StartAcousticCalibration { input_device_id } => {
+                    let sr = self.state.profile.load().sample_rate;
+                    let Some(sink_events) = self.session.sink_events_clone() else {
+                        return IpcResponse::Error(
+                            "audio pipeline is restarting; retry calibration shortly".to_string(),
+                        );
+                    };
+                    match calibration::start_acoustic_calibration(
+                        self.backend.clone(),
+                        Arc::clone(&self.state),
+                        sink_events,
+                        Arc::clone(&self.cal_shared),
+                        sr,
+                        input_device_id,
+                    ) {
+                        Ok(()) => IpcResponse::Status(self.snapshot_status()),
+                        Err(err) => IpcResponse::Error(format!("{err:#}")),
+                    }
+                }
+                IpcCommand::CancelAcousticCalibration => {
+                    self.cal_shared.cancel.store(true, Ordering::Release);
+                    IpcResponse::Status(self.snapshot_status())
                 }
                 IpcCommand::SetInterceptDefault { enabled } => {
-                    match self.runtime.set_intercept_default(enabled) {
-                        Ok(()) => IpcResponse::Status(self.runtime.snapshot_status()),
+                    let res = self.session.runtime().map_or_else(
+                        || Err(anyhow::anyhow!("audio runtime not active")),
+                        |rt| rt.set_intercept_default(enabled),
+                    );
+                    match res {
+                        Ok(()) => IpcResponse::Status(self.snapshot_status()),
                         Err(err) => IpcResponse::Error(format!("{err:#}")),
                     }
                 }
@@ -425,8 +581,16 @@ impl IpcHandler for DaemonIpcHandler {
                 }
                 IpcCommand::LoadProfile { name } => match self.profiles.load(&name) {
                     Ok(loaded) => {
+                        let prev = self.state.profile.load();
+                        let sr_changed = prev.sample_rate != loaded.sample_rate
+                            || prev.block_size != loaded.block_size;
+                        let (sr, bs) = (loaded.sample_rate, loaded.block_size);
                         self.state.publish_profile(loaded.clone());
-                        self.sink_events.send(ManagerEvent::RoutingChanged);
+                        if sr_changed {
+                            let _ = self.restart_tx.send((sr, bs));
+                        } else {
+                            self.session.send_sink_event(ManagerEvent::RoutingChanged);
+                        }
                         IpcResponse::Profile(loaded)
                     }
                     Err(e) => IpcResponse::Error(format!("failed to load profile: {e}")),
@@ -505,6 +669,7 @@ fn spawn_dsp_thread(
     test_tone_trigger: Arc<AtomicU64>,
     test_tone_active: Arc<AtomicBool>,
     garbage_tx: rtrb::Producer<Garbage>,
+    cal_shared: Arc<calibration::CalibrationShared>,
     wakeup: Arc<Wakeup>,
     running: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>> {
@@ -513,6 +678,7 @@ fn spawn_dsp_thread(
         .spawn(move || {
             #[cfg(windows)]
             let _mmcss = backend_windows::mmcss::boost_thread_priority().ok();
+            let _denormal_guard = enable_denormal_ftz_daz();
 
             wakeup.register_current();
 
@@ -521,6 +687,7 @@ fn spawn_dsp_thread(
             let mut garbage = GarbageRetirer::new(garbage_tx);
             let mut sinks: Vec<Box<ActiveOutputSink>> = Vec::with_capacity(MAX_SINKS);
             let mut test_tone = ConnectivityTestTone::new(sr_f32);
+            let mut cal_injector = calibration::CalibrationChirpInjector::new(sr_f32);
 
             // Capture initial config snapshot before entering the real-time loop.
             let mut current_cfg: Arc<DspGraphConfig> = state.dsp_config.load_full();
@@ -582,19 +749,21 @@ fn spawn_dsp_thread(
                 );
                 test_tone_active.store(tone_now, Ordering::Relaxed);
 
-                // 3. Execute master DSP graph (deinterleave -> matrix -> crossover -> EQ -> delay -> meters).
+                // 3. Execute master DSP graph (deinterleave -> matrix -> crossover -> EQ -> delay -> limiter -> meters).
                 graph.process_interleaved(&input_interleaved, 2);
+                state.push_visualizer_samples(graph.viz_mix());
 
                 // 4. Fan out to every active physical output sink with per-device PI clock-drift compensation.
                 fan_out_sinks(
                     &mut sinks,
-                    &graph,
+                    &mut graph,
                     &current_cfg,
                     &state,
                     &sink_health,
                     sr_f32,
                     &mut resampled_chs,
                     &mut out_interleaved,
+                    Some((&mut cal_injector, &cal_shared)),
                 );
             }
 
@@ -778,12 +947,12 @@ fn maybe_apply_first_run_routing(
 fn register_hotplug_monitor(
     backend: &PlatformBackend,
     devices_cache: &Arc<Mutex<Vec<DeviceInfo>>>,
-    sink_events: &SinkEventSender,
+    sink_events: &Arc<Mutex<Option<SinkEventSender>>>,
 ) -> Option<backend_windows::enumerator::HotPlugMonitor> {
     let listener = Arc::new(DaemonDeviceListener {
         backend: backend.clone(),
         devices_cache: Arc::clone(devices_cache),
-        sink_events: sink_events.clone(),
+        sink_events: Arc::clone(sink_events),
     });
     match backend_windows::enumerator::HotPlugMonitor::register(listener) {
         Ok(mon) => Some(mon),
@@ -836,6 +1005,150 @@ async fn run_startup_connectivity_check(runtime: Arc<EngineRuntime>, play_tone: 
     passed
 }
 
+struct AudioPipelineSession {
+    sample_rate: u32,
+    block_size: usize,
+    running: Arc<AtomicBool>,
+    dsp_wakeup: Arc<Wakeup>,
+    runtime: Arc<EngineRuntime>,
+    sink_events: SinkEventSender,
+    dsp_thread: Option<JoinHandle<()>>,
+    sink_mgr_thread: Option<JoinHandle<()>>,
+}
+
+impl AudioPipelineSession {
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        sample_rate: u32,
+        block_size: usize,
+        virtual_pattern: &str,
+        backend: &PlatformBackend,
+        state: &Arc<SharedEngineState>,
+        devices_cache: &Arc<Mutex<Vec<DeviceInfo>>>,
+        cal_shared: &Arc<calibration::CalibrationShared>,
+        shared_session: &SharedSessionHandle,
+        auto_intercept_default: bool,
+        apply_first_run: bool,
+    ) -> Result<Self> {
+        let devices = backend.enumerate_outputs().unwrap_or_default();
+        if let Ok(mut guard) = devices_cache.lock() {
+            guard.clone_from(&devices);
+        }
+
+        let (event_tx, event_rx) = mpsc::channel::<ManagerEvent>();
+        let sink_events = SinkEventSender::new(event_tx);
+        let running = Arc::new(AtomicBool::new(true));
+        let dsp_wakeup = Arc::new(Wakeup::new());
+        let sink_health = Arc::new(SinkHealthCounters::default());
+        let test_tone_trigger = Arc::new(AtomicU64::new(0));
+        let test_tone_active = Arc::new(AtomicBool::new(false));
+
+        let stream_cfg = StreamConfig {
+            sample_rate,
+            channels: 2,
+            buffer_size: block_size as u32,
+            exclusive_mode: false,
+        };
+        let channels = usize::from(stream_cfg.channels.max(1));
+        let raw_cap_ring = (sample_rate as usize * channels) / 4; // ~250 ms capture buffer
+        let cap_ring_capacity = frame_floor(raw_cap_ring.saturating_add(channels - 1), channels)
+            .max(block_size * channels * 4);
+        let (cap_producer, cap_consumer) = rtrb::RingBuffer::<f32>::new(cap_ring_capacity);
+
+        let (cmd_tx, cmd_rx) = rtrb::RingBuffer::<SinkCommand>::new(SINK_COMMAND_QUEUE_CAPACITY);
+        let (garbage_tx, garbage_rx) = rtrb::RingBuffer::<Garbage>::new(GARBAGE_QUEUE_CAPACITY);
+
+        let cap_init = start_capture_and_interception(
+            virtual_pattern,
+            &stream_cfg,
+            cap_producer,
+            &dsp_wakeup,
+            &devices,
+            auto_intercept_default,
+        );
+        if apply_first_run {
+            maybe_apply_first_run_routing(
+                state,
+                &devices,
+                cap_init.captured_device_id.as_deref(),
+                cap_init.preferred_physical_id.as_deref(),
+            );
+        }
+
+        let captured_device_id = cap_init.captured_device_id.clone();
+        let runtime = Arc::new(EngineRuntime {
+            capture_device_id: cap_init.captured_device_id.unwrap_or_default(),
+            capture_device_name: cap_init.captured_device_name,
+            capture_mode: cap_init.capture_mode,
+            capture_stream: Mutex::new(cap_init.stream),
+            #[cfg(windows)]
+            default_guard: Mutex::new(cap_init.default_guard),
+            sink_health: Arc::clone(&sink_health),
+            test_tone_trigger: Arc::clone(&test_tone_trigger),
+            test_tone_active: Arc::clone(&test_tone_active),
+            dsp_wakeup: Arc::clone(&dsp_wakeup),
+            cal_shared: Arc::clone(cal_shared),
+        });
+
+        let dsp_thread = spawn_dsp_thread(
+            sample_rate,
+            block_size,
+            cap_consumer,
+            cmd_rx,
+            Arc::clone(state),
+            Arc::clone(&sink_health),
+            Arc::clone(&test_tone_trigger),
+            Arc::clone(&test_tone_active),
+            garbage_tx,
+            Arc::clone(cal_shared),
+            Arc::clone(&dsp_wakeup),
+            Arc::clone(&running),
+        )?;
+
+        let sink_mgr = SinkManager::new(
+            backend.clone(),
+            Arc::clone(state),
+            Arc::clone(devices_cache),
+            SinkManagerConfig {
+                sample_rate,
+                block_size,
+                captured_device_id,
+            },
+            cmd_tx,
+            garbage_rx,
+            event_rx,
+        );
+        let sink_mgr_thread = sink_mgr.spawn()?;
+        shared_session.set_active(Arc::clone(&runtime), sink_events.clone());
+        sink_events.send(ManagerEvent::RoutingChanged);
+
+        Ok(Self {
+            sample_rate,
+            block_size,
+            running,
+            dsp_wakeup,
+            runtime,
+            sink_events,
+            dsp_thread: Some(dsp_thread),
+            sink_mgr_thread: Some(sink_mgr_thread),
+        })
+    }
+
+    fn stop(mut self, shared_session: &SharedSessionHandle) {
+        shared_session.clear();
+        self.running.store(false, Ordering::Release);
+        self.dsp_wakeup.notify();
+        self.runtime.shutdown();
+        if let Some(h) = self.dsp_thread.take() {
+            let _ = h.join();
+        }
+        self.sink_events.send(ManagerEvent::Shutdown);
+        if let Some(h) = self.sink_mgr_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -865,135 +1178,100 @@ async fn main() -> Result<()> {
 
     let state = SharedEngineState::new(initial_profile, MAX_BUSES);
     let backend = PlatformBackend::new();
-    let devices = backend.enumerate_outputs().unwrap_or_default();
+    let initial_devices = backend.enumerate_outputs().unwrap_or_default();
     tracing::info!(
         backend = backend.name(),
-        output_count = devices.len(),
+        output_count = initial_devices.len(),
         "initialized audio backend"
     );
 
-    let devices_cache = Arc::new(Mutex::new(devices.clone()));
-    let (event_tx, event_rx) = mpsc::channel::<ManagerEvent>();
-    let sink_events = SinkEventSender::new(event_tx);
+    let devices_cache = Arc::new(Mutex::new(initial_devices));
+    let shared_session = SharedSessionHandle::new();
 
     #[cfg(windows)]
-    let _hotplug_monitor = register_hotplug_monitor(&backend, &devices_cache, &sink_events);
+    let _hotplug_monitor =
+        register_hotplug_monitor(&backend, &devices_cache, &shared_session.sink_events);
 
-    let running = Arc::new(AtomicBool::new(true));
-    let dsp_wakeup = Arc::new(Wakeup::new());
-    let sink_health = Arc::new(SinkHealthCounters::default());
-    let test_tone_trigger = Arc::new(AtomicU64::new(0));
-    let test_tone_active = Arc::new(AtomicBool::new(false));
+    let cal_shared = Arc::new(calibration::CalibrationShared::default());
+    let (restart_tx, mut restart_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
 
-    let stream_cfg = StreamConfig {
+    let mut session = AudioPipelineSession::start(
         sample_rate,
-        channels: 2,
-        buffer_size: block_size as u32,
-        exclusive_mode: false,
-    };
-
-    let channels = usize::from(stream_cfg.channels.max(1));
-    let raw_cap_ring = (sample_rate as usize * channels) / 4; // ~250 ms capture buffer
-    let cap_ring_capacity = frame_floor(raw_cap_ring.saturating_add(channels - 1), channels)
-        .max(block_size * channels * 4);
-    let (cap_producer, cap_consumer) = rtrb::RingBuffer::<f32>::new(cap_ring_capacity);
-
-    let (cmd_tx, cmd_rx) = rtrb::RingBuffer::<SinkCommand>::new(SINK_COMMAND_QUEUE_CAPACITY);
-    let (garbage_tx, garbage_rx) = rtrb::RingBuffer::<Garbage>::new(GARBAGE_QUEUE_CAPACITY);
-
-    let cap_init = start_capture_and_interception(
+        block_size,
         &virtual_pattern,
-        &stream_cfg,
-        cap_producer,
-        &dsp_wakeup,
-        &devices,
-        auto_intercept_default,
-    );
-    maybe_apply_first_run_routing(
+        &backend,
         &state,
-        &devices,
-        cap_init.captured_device_id.as_deref(),
-        cap_init.preferred_physical_id.as_deref(),
-    );
-
-    let captured_device_id = cap_init.captured_device_id.clone();
-    let runtime = Arc::new(EngineRuntime {
-        capture_device_id: cap_init.captured_device_id.unwrap_or_default(),
-        capture_device_name: cap_init.captured_device_name,
-        capture_mode: cap_init.capture_mode,
-        capture_stream: Mutex::new(cap_init.stream),
-        #[cfg(windows)]
-        default_guard: Mutex::new(cap_init.default_guard),
-        sink_health: Arc::clone(&sink_health),
-        test_tone_trigger: Arc::clone(&test_tone_trigger),
-        test_tone_active: Arc::clone(&test_tone_active),
-        dsp_wakeup: Arc::clone(&dsp_wakeup),
-    });
+        &devices_cache,
+        &cal_shared,
+        &shared_session,
+        auto_intercept_default,
+        true,
+    )?;
 
     let ipc_handler = Arc::new(DaemonIpcHandler {
         backend: backend.clone(),
         state: Arc::clone(&state),
         profiles: Arc::clone(&profiles),
         devices_cache: Arc::clone(&devices_cache),
-        sink_events: sink_events.clone(),
-        runtime: Arc::clone(&runtime),
+        session: Arc::clone(&shared_session),
+        cal_shared: Arc::clone(&cal_shared),
+        restart_tx,
     });
     let mut ipc_server = IpcServer::start(ipc_handler).await?;
     tracing::info!(endpoint = ipc_server.endpoint(), "IPC server listening");
 
-    let dsp_thread = spawn_dsp_thread(
-        sample_rate,
-        block_size,
-        cap_consumer,
-        cmd_rx,
-        Arc::clone(&state),
-        Arc::clone(&sink_health),
-        Arc::clone(&test_tone_trigger),
-        Arc::clone(&test_tone_active),
-        garbage_tx,
-        Arc::clone(&dsp_wakeup),
-        Arc::clone(&running),
-    )?;
-
-    let sink_mgr = SinkManager::new(
-        backend,
-        Arc::clone(&state),
-        Arc::clone(&devices_cache),
-        SinkManagerConfig {
-            sample_rate,
-            block_size,
-            captured_device_id,
-        },
-        cmd_tx,
-        garbage_rx,
-        event_rx,
-    );
-    let sink_mgr_thread = sink_mgr.spawn()?;
-    sink_events.send(ManagerEvent::RoutingChanged);
-
     let self_test_passed = if self_test_mode {
         // Wait briefly for SinkManager to attach outputs before playing the L -> R chime.
         tokio::time::sleep(Duration::from_millis(250)).await;
-        run_startup_connectivity_check(Arc::clone(&runtime), true).await
+        run_startup_connectivity_check(Arc::clone(&session.runtime), true).await
     } else {
         tokio::spawn(run_startup_connectivity_check(
-            Arc::clone(&runtime),
+            Arc::clone(&session.runtime),
             startup_test_tone,
         ));
         tracing::info!("SoundMaster daemon running — press Ctrl+C to stop");
-        tokio::signal::ctrl_c().await?;
-        tracing::info!("shutdown signal received");
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    tracing::info!("shutdown signal received");
+                    break;
+                }
+                Some(req) = restart_rx.recv() => {
+                    let mut target = req;
+                    while let Ok(newer) = restart_rx.try_recv() {
+                        target = newer;
+                    }
+                    let new_sr = target.0;
+                    let new_bs = target.1 as usize;
+                    if new_sr != session.sample_rate || new_bs != session.block_size {
+                        tracing::info!(
+                            sample_rate = new_sr,
+                            block_size = new_bs,
+                            "reconfiguring live audio stream parameters"
+                        );
+                        session.stop(&shared_session);
+                        let vpat = state.profile.load().virtual_input_pattern.clone();
+                        session = AudioPipelineSession::start(
+                            new_sr,
+                            new_bs,
+                            &vpat,
+                            &backend,
+                            &state,
+                            &devices_cache,
+                            &cal_shared,
+                            &shared_session,
+                            auto_intercept_default,
+                            false,
+                        )?;
+                    }
+                }
+            }
+        }
         true
     };
 
-    running.store(false, Ordering::Release);
-    dsp_wakeup.notify();
     ipc_server.stop().await;
-
-    runtime.shutdown();
-    let _ = dsp_thread.join();
-    sink_events.send(ManagerEvent::Shutdown);
-    let _ = sink_mgr_thread.join();
+    session.stop(&shared_session);
 
     tracing::info!("SoundMaster daemon stopped cleanly");
     if !self_test_passed {

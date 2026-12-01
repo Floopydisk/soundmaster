@@ -21,6 +21,7 @@ core-dsp = { path = "crates/core-dsp" }
 engine-core = { path = "crates/engine-core" }
 backend-windows = { path = "crates/backend-windows" }
 backend-linux = { path = "crates/backend-linux" }
+wide = "0.7"
 
 # Lock-free / real-time primitives
 rtrb = "0.3"
@@ -41,7 +42,16 @@ anyhow = "1"
 thiserror = "2"
 
 # Async (control plane only — never in audio thread)
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = [
+    "rt",
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "io-util",
+    "sync",
+    "time",
+    "signal",
+] }
 
 # UI
 slint = { version = "1.9", default-features = false, features = [

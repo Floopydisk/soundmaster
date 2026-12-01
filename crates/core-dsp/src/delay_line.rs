@@ -70,29 +70,51 @@ impl DelayLine {
     /// Zero allocations.
     #[inline]
     pub fn process_sample(&mut self, input: f32) -> f32 {
-        let len = self.buffer.len();
         self.buffer[self.write_pos] = input;
+        let out = self.read_at_delay(self.delay_samples);
+        self.advance_write_pos();
+        out
+    }
 
-        let out = if self.delay_samples <= 0.0 {
-            input
-        } else {
-            let int_delay = self.delay_samples.floor() as usize;
-            let frac = self.delay_samples - int_delay as f32;
+    /// Write one input sample and crossfade smoothly between two fractional delay
+    /// taps `delay_a` and `delay_b` using a raised-cosine (`0.5 * (1 - cos(pi * t))`)
+    /// curve for `t` in `[0.0, 1.0]`. Zero allocations.
+    #[inline]
+    pub fn process_dual_tap(&mut self, input: f32, delay_a: f32, delay_b: f32, t: f32) -> f32 {
+        self.buffer[self.write_pos] = input;
+        let a = self.read_at_delay(delay_a);
+        let b = self.read_at_delay(delay_b);
+        self.advance_write_pos();
+        let t = t.clamp(0.0, 1.0);
+        let gain_b = 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
+        let gain_a = 1.0 - gain_b;
+        a * gain_a + b * gain_b
+    }
 
-            let idx0 = (self.write_pos + len - (int_delay % len)) % len;
-            let idx1 = if idx0 == 0 { len - 1 } else { idx0 - 1 };
+    #[inline]
+    fn read_at_delay(&self, delay_samples: f32) -> f32 {
+        if delay_samples <= 0.0 {
+            return self.buffer[self.write_pos];
+        }
+        let len = self.buffer.len();
+        let clamped = delay_samples.min(self.max_delay_samples as f32);
+        let int_delay = clamped.floor() as usize;
+        let frac = clamped - int_delay as f32;
 
-            let s0 = self.buffer[idx0];
-            let s1 = self.buffer[idx1];
-            s0 + (s1 - s0) * frac
-        };
+        let idx0 = (self.write_pos + len - (int_delay % len)) % len;
+        let idx1 = if idx0 == 0 { len - 1 } else { idx0 - 1 };
 
+        let s0 = self.buffer[idx0];
+        let s1 = self.buffer[idx1];
+        s0 + (s1 - s0) * frac
+    }
+
+    #[inline]
+    fn advance_write_pos(&mut self) {
         self.write_pos += 1;
-        if self.write_pos >= len {
+        if self.write_pos >= self.buffer.len() {
             self.write_pos = 0;
         }
-
-        out
     }
 
     /// Process a block of samples in-place. Zero allocations.
@@ -103,33 +125,61 @@ impl DelayLine {
     }
 }
 
-/// Wrapper around [`DelayLine`] that smoothly ramps delay changes over `ramp_samples`
-/// to avoid clicks or zipper noise when adjusting latency offsets live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DelayTransition {
+    Steady,
+    LinearRamp,
+    Crossfade,
+}
+
+/// Wrapper around [`DelayLine`] that smoothly transitions delay changes:
+/// - Small changes (`<= 32` samples) use a linear sample-rate ramp (`ramp_samples`)
+///   so fractional alignment tweaks stay continuous without comb filtering.
+/// - Large jumps (`> 32` samples, e.g. `0 ms -> 150 ms`) use a raised-cosine
+///   dual-tap crossfade (`crossfade_samples`) to eliminate audible pitch chirps and clicks.
 #[derive(Debug, Clone)]
 pub struct SmoothedDelayLine {
     inner: DelayLine,
+    old_delay: f32,
     target_delay: f32,
     step_per_sample: f32,
     ramp_samples: usize,
-    ramp_remaining: usize,
+    crossfade_samples: usize,
+    transition_remaining: usize,
+    transition: DelayTransition,
     stale: bool,
 }
 
 impl SmoothedDelayLine {
-    /// Default smoothing ramp length (~5.3 ms at 48 kHz).
+    /// Default smoothing ramp length for micro adjustments (~5.3 ms at 48 kHz).
     pub const DEFAULT_RAMP_SAMPLES: usize = 256;
+    /// Delay delta threshold (in samples) above which dual-tap crossfade is used
+    /// instead of a linear sample-pointer ramp.
+    pub const CROSSFADE_THRESHOLD_SAMPLES: f32 = 32.0;
+    /// Default raised-cosine dual-tap crossfade length (~10.7 ms at 48 kHz).
+    pub const DEFAULT_CROSSFADE_SAMPLES: usize = 512;
 
     /// Allocate a smoothed delay line with maximum delay `max_delay_samples`.
     #[must_use]
     pub fn new(max_delay_samples: usize, ramp_samples: usize) -> Self {
         Self {
             inner: DelayLine::new(max_delay_samples),
+            old_delay: 0.0,
             target_delay: 0.0,
             step_per_sample: 0.0,
             ramp_samples: ramp_samples.max(1),
-            ramp_remaining: 0,
+            crossfade_samples: Self::DEFAULT_CROSSFADE_SAMPLES,
+            transition_remaining: 0,
+            transition: DelayTransition::Steady,
             stale: false,
         }
+    }
+
+    /// Override the dual-tap crossfade duration used for large delay jumps.
+    #[must_use]
+    pub fn with_crossfade_samples(mut self, samples: usize) -> Self {
+        self.crossfade_samples = samples.max(1);
+        self
     }
 
     /// Maximum supported delay in samples.
@@ -146,7 +196,15 @@ impl SmoothedDelayLine {
         self.target_delay
     }
 
-    /// Schedule a smooth ramp to `delay_samples`.
+    /// True while a dual-tap crossfade for a large delay jump is active.
+    #[inline]
+    #[must_use]
+    pub fn is_crossfading(&self) -> bool {
+        self.transition == DelayTransition::Crossfade && self.transition_remaining > 0
+    }
+
+    /// Schedule a smooth ramp (for small tweaks `<= 32` samples) or raised-cosine
+    /// dual-tap crossfade (for larger jumps) to `delay_samples`.
     #[inline]
     pub fn set_delay_samples(&mut self, delay: f32) {
         let clamped = delay.clamp(0.0, self.inner.max_delay_samples() as f32);
@@ -157,20 +215,44 @@ impl SmoothedDelayLine {
             self.inner.reset();
             self.stale = false;
         }
+        let current =
+            if self.transition == DelayTransition::Crossfade && self.transition_remaining > 0 {
+                let elapsed = self
+                    .crossfade_samples
+                    .saturating_sub(self.transition_remaining);
+                let progress = elapsed as f32 / self.crossfade_samples as f32;
+                let picked = if progress >= 0.5 {
+                    self.target_delay
+                } else {
+                    self.old_delay
+                };
+                self.inner.set_delay_samples(picked);
+                picked
+            } else {
+                self.inner.delay_samples()
+            };
+
+        self.old_delay = current;
         self.target_delay = clamped;
-        let current = self.inner.delay_samples();
-        self.step_per_sample = (clamped - current) / self.ramp_samples as f32;
-        self.ramp_remaining = self.ramp_samples;
+        if (clamped - current).abs() > Self::CROSSFADE_THRESHOLD_SAMPLES {
+            self.step_per_sample = 0.0;
+            self.transition_remaining = self.crossfade_samples;
+            self.transition = DelayTransition::Crossfade;
+        } else {
+            self.step_per_sample = (clamped - current) / self.ramp_samples as f32;
+            self.transition_remaining = self.ramp_samples;
+            self.transition = DelayTransition::LinearRamp;
+        }
     }
 
-    /// Schedule a smooth ramp to `delay_ms` at `sample_rate`.
+    /// Schedule a smooth transition to `delay_ms` at `sample_rate`.
     #[inline]
     pub fn set_delay_ms(&mut self, delay_ms: f32, sample_rate: f32) {
         let samples = (delay_ms.max(0.0) * 0.001) * sample_rate;
         self.set_delay_samples(samples);
     }
 
-    /// Set delay immediately without ramping (for initialization).
+    /// Set delay immediately without ramping or crossfading (for initialization).
     #[inline]
     pub fn set_delay_immediate(&mut self, delay_samples: f32) {
         let clamped = delay_samples.clamp(0.0, self.inner.max_delay_samples() as f32);
@@ -178,8 +260,10 @@ impl SmoothedDelayLine {
             self.inner.reset();
             self.stale = false;
         }
+        self.old_delay = clamped;
         self.target_delay = clamped;
-        self.ramp_remaining = 0;
+        self.transition_remaining = 0;
+        self.transition = DelayTransition::Steady;
         self.step_per_sample = 0.0;
         self.inner.set_delay_samples(clamped);
     }
@@ -188,41 +272,70 @@ impl SmoothedDelayLine {
     pub fn reset(&mut self) {
         self.inner.reset();
         self.inner.set_delay_samples(self.target_delay);
-        self.ramp_remaining = 0;
+        self.old_delay = self.target_delay;
+        self.transition_remaining = 0;
+        self.transition = DelayTransition::Steady;
+        self.step_per_sample = 0.0;
         self.stale = false;
     }
 
-    /// Process one sample with delay smoothing. Zero allocations.
+    /// Process one sample with delay smoothing / crossfading. Zero allocations.
     #[inline]
     pub fn process_sample(&mut self, input: f32) -> f32 {
-        if self.ramp_remaining > 0 {
-            self.ramp_remaining -= 1;
-            let next = if self.ramp_remaining == 0 {
-                self.target_delay
-            } else {
-                self.inner.delay_samples() + self.step_per_sample
-            };
-            self.inner.set_delay_samples(next);
+        match self.transition {
+            DelayTransition::Steady => self.inner.process_sample(input),
+            DelayTransition::LinearRamp => {
+                if self.transition_remaining > 0 {
+                    self.transition_remaining -= 1;
+                    let next = if self.transition_remaining == 0 {
+                        self.transition = DelayTransition::Steady;
+                        self.target_delay
+                    } else {
+                        self.inner.delay_samples() + self.step_per_sample
+                    };
+                    self.inner.set_delay_samples(next);
+                } else {
+                    self.transition = DelayTransition::Steady;
+                }
+                self.inner.process_sample(input)
+            }
+            DelayTransition::Crossfade => {
+                if self.transition_remaining == 0 {
+                    self.inner.set_delay_samples(self.target_delay);
+                    self.transition = DelayTransition::Steady;
+                    return self.inner.process_sample(input);
+                }
+                self.transition_remaining -= 1;
+                let t = 1.0 - (self.transition_remaining as f32 / self.crossfade_samples as f32);
+                let out = self
+                    .inner
+                    .process_dual_tap(input, self.old_delay, self.target_delay, t);
+                if self.transition_remaining == 0 {
+                    self.inner.set_delay_samples(self.target_delay);
+                    self.transition = DelayTransition::Steady;
+                }
+                out
+            }
         }
-        self.inner.process_sample(input)
     }
 
-    /// Process a block in-place with delay smoothing. Zero allocations.
+    /// Process a block in-place with delay smoothing / crossfading. Zero allocations.
     #[allow(clippy::float_cmp)] // `target_delay` and `inner.delay_samples` are assigned exact 0.0.
     pub fn process_block(&mut self, buf: &mut [f32]) {
-        if self.ramp_remaining == 0
+        if self.transition == DelayTransition::Steady
+            && self.transition_remaining == 0
             && self.target_delay == 0.0
             && self.inner.delay_samples() == 0.0
         {
             self.stale = true;
             return;
         }
-        if self.ramp_remaining == 0 {
+        if self.transition == DelayTransition::Steady || self.transition_remaining == 0 {
             self.inner.process_block(buf);
             return;
         }
-        let ramp_now = self.ramp_remaining.min(buf.len());
-        let (head, tail) = buf.split_at_mut(ramp_now);
+        let trans_now = self.transition_remaining.min(buf.len());
+        let (head, tail) = buf.split_at_mut(trans_now);
         for sample in head.iter_mut() {
             *sample = self.process_sample(*sample);
         }
@@ -326,5 +439,72 @@ mod tests {
             zeros.iter().all(|&s| s == 0.0),
             "stale audio leaked after zero-delay bypass"
         );
+    }
+
+    #[test]
+    fn large_delay_jump_uses_crossfade_without_pitch_chirp_or_click() {
+        let sr = 48_000.0;
+        let freq = 440.0;
+        let mut dl = SmoothedDelayLine::new(96_000, SmoothedDelayLine::DEFAULT_RAMP_SAMPLES);
+        // Start with a small active delay (10 ms = 480 samples) so the ring buffer is actively
+        // populated with the continuous 440 Hz sine before jumping to 150 ms.
+        dl.set_delay_ms(10.0, sr);
+
+        let warmup: Vec<f32> = (0..16_384)
+            .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / sr).sin())
+            .collect();
+        let mut warm_buf = warmup;
+        dl.process_block(&mut warm_buf);
+
+        // Jump 10 ms -> 150 ms (480 -> 7,200 samples), which would cause an audible chirp under linear ramp.
+        dl.set_delay_ms(150.0, sr);
+        assert!(dl.is_crossfading());
+
+        let mut trans_buf: Vec<f32> = (16_384..16_384 + 1024)
+            .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / sr).sin())
+            .collect();
+        dl.process_block(&mut trans_buf);
+        assert!(!dl.is_crossfading());
+
+        // Transition region must remain click-free and close to 440 Hz step size (~0.058).
+        let fade_slice = &trans_buf[..SmoothedDelayLine::DEFAULT_CROSSFADE_SAMPLES];
+        let max_delta = fade_slice
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_delta < 0.12,
+            "large delay jump produced discontinuity/chirp: max_delta={max_delta}"
+        );
+
+        let zero_crossings = fade_slice
+            .windows(2)
+            .filter(|w| (w[0] <= 0.0 && w[1] > 0.0) || (w[0] >= 0.0 && w[1] < 0.0))
+            .count();
+        assert!(
+            (8..=12).contains(&zero_crossings),
+            "unexpected zero crossings during crossfade (chirp indicator): {zero_crossings}"
+        );
+
+        // Post-crossfade output must exactly reflect the 7,200-sample delay.
+        for (k, &sample) in trans_buf[512..1024].iter().enumerate() {
+            let src_idx = 16_384 + 512 + k - 7_200;
+            let expected = (2.0 * std::f32::consts::PI * freq * src_idx as f32 / sr).sin();
+            assert!((sample - expected).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn small_delay_adjustment_uses_linear_ramp() {
+        let mut dl = SmoothedDelayLine::new(1024, 64);
+        dl.set_delay_immediate(10.0);
+        dl.set_delay_samples(20.0);
+        assert!(!dl.is_crossfading());
+
+        let mut buf = vec![0.0_f32; 128];
+        buf[80] = 1.0;
+        dl.process_block(&mut buf);
+        assert!((dl.inner.delay_samples() - 20.0).abs() < 1e-6);
+        assert!((buf[100] - 1.0).abs() < 1e-6);
     }
 }

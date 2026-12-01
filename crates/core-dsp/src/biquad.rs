@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
+use wide::{f32x4, f32x8};
 
 /// Supported parametric EQ filter topologies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,6 +385,20 @@ impl BiquadFilter {
         self.s2 = 0.0;
     }
 
+    /// Return current internal TDF-II delay state `(s1, s2)`.
+    #[inline]
+    #[must_use]
+    pub fn state(&self) -> (f32, f32) {
+        (self.s1, self.s2)
+    }
+
+    /// Restore internal TDF-II delay state `(s1, s2)`.
+    #[inline]
+    pub fn set_state(&mut self, s1: f32, s2: f32) {
+        self.s1 = s1;
+        self.s2 = s2;
+    }
+
     /// Process a single sample through TDF-II. Zero allocations.
     #[inline]
     pub fn process_sample(&mut self, x: f32) -> f32 {
@@ -464,6 +479,26 @@ impl SmoothedBiquad {
         self.target_coeffs
     }
 
+    /// True while a parameter smoothing ramp is in progress.
+    #[inline]
+    #[must_use]
+    pub fn is_ramping(&self) -> bool {
+        self.ramp_remaining > 0
+    }
+
+    /// Borrow the underlying steady-state [`BiquadFilter`].
+    #[inline]
+    #[must_use]
+    pub fn filter(&self) -> &BiquadFilter {
+        &self.filter
+    }
+
+    /// Mutably borrow the underlying steady-state [`BiquadFilter`].
+    #[inline]
+    pub fn filter_mut(&mut self) -> &mut BiquadFilter {
+        &mut self.filter
+    }
+
     /// True when no ramp is running and both current and target coefficients are `UNITY`.
     #[inline]
     #[must_use]
@@ -541,6 +576,254 @@ impl SmoothedBiquad {
         if !tail.is_empty() {
             self.filter.process_block(tail);
         }
+    }
+}
+
+/// SIMD 4-channel parallel TDF-II biquad bank backed by `wide::f32x4`.
+///
+/// Processes 4 independent audio buses/channels simultaneously with zero `unsafe`.
+#[derive(Debug, Clone)]
+pub struct BiquadBank4 {
+    b0: f32x4,
+    b1: f32x4,
+    b2: f32x4,
+    a1: f32x4,
+    a2: f32x4,
+    s1: f32x4,
+    s2: f32x4,
+}
+
+impl Default for BiquadBank4 {
+    fn default() -> Self {
+        Self::new([BiquadCoeffs::UNITY; 4])
+    }
+}
+
+impl BiquadBank4 {
+    /// Construct a 4-channel SIMD biquad bank from per-lane coefficients.
+    #[must_use]
+    pub fn new(coeffs: [BiquadCoeffs; 4]) -> Self {
+        let mut bank = Self {
+            b0: f32x4::ZERO,
+            b1: f32x4::ZERO,
+            b2: f32x4::ZERO,
+            a1: f32x4::ZERO,
+            a2: f32x4::ZERO,
+            s1: f32x4::ZERO,
+            s2: f32x4::ZERO,
+        };
+        bank.set_coefficients(coeffs);
+        bank
+    }
+
+    /// Update coefficients across all 4 SIMD lanes. Zero allocations.
+    #[inline]
+    pub fn set_coefficients(&mut self, coeffs: [BiquadCoeffs; 4]) {
+        self.b0 = f32x4::new([coeffs[0].b0, coeffs[1].b0, coeffs[2].b0, coeffs[3].b0]);
+        self.b1 = f32x4::new([coeffs[0].b1, coeffs[1].b1, coeffs[2].b1, coeffs[3].b1]);
+        self.b2 = f32x4::new([coeffs[0].b2, coeffs[1].b2, coeffs[2].b2, coeffs[3].b2]);
+        self.a1 = f32x4::new([coeffs[0].a1, coeffs[1].a1, coeffs[2].a1, coeffs[3].a1]);
+        self.a2 = f32x4::new([coeffs[0].a2, coeffs[1].a2, coeffs[2].a2, coeffs[3].a2]);
+    }
+
+    /// Load TDF-II delay states `(s1, s2)` for all 4 lanes.
+    #[inline]
+    pub fn set_states(&mut self, s1: [f32; 4], s2: [f32; 4]) {
+        self.s1 = f32x4::new(s1);
+        self.s2 = f32x4::new(s2);
+    }
+
+    /// Read TDF-II delay states `(s1, s2)` across all 4 lanes.
+    #[inline]
+    #[must_use]
+    pub fn states(&self) -> ([f32; 4], [f32; 4]) {
+        (self.s1.to_array(), self.s2.to_array())
+    }
+
+    /// Zero delay states across all 4 lanes.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.s1 = f32x4::ZERO;
+        self.s2 = f32x4::ZERO;
+    }
+
+    /// Process 1 sample per lane in parallel through TDF-II. Zero allocations.
+    #[inline]
+    pub fn process_sample_simd(&mut self, x: f32x4) -> f32x4 {
+        let y = self.b0.mul_add(x, self.s1);
+        self.s1 = self.b1.mul_add(x, (-self.a1).mul_add(y, self.s2));
+        self.s2 = self.b2.mul_add(x, -(self.a2 * y));
+        y
+    }
+
+    /// Process 4 equal-length planar buffers simultaneously in-place. Zero allocations.
+    pub fn process_block_4(&mut self, chs: [&mut [f32]; 4]) {
+        let [c0, c1, c2, c3] = chs;
+        let frames = c0.len().min(c1.len()).min(c2.len()).min(c3.len());
+        let b0 = self.b0;
+        let b1 = self.b1;
+        let b2 = self.b2;
+        let neg_a1 = -self.a1;
+        let a2 = self.a2;
+        let mut s1 = self.s1;
+        let mut s2 = self.s2;
+
+        for i in 0..frames {
+            let x = f32x4::new([c0[i], c1[i], c2[i], c3[i]]);
+            let y = b0.mul_add(x, s1);
+            s1 = b1.mul_add(x, neg_a1.mul_add(y, s2));
+            s2 = b2.mul_add(x, -(a2 * y));
+            let [y0, y1, y2, y3] = y.to_array();
+            c0[i] = y0;
+            c1[i] = y1;
+            c2[i] = y2;
+            c3[i] = y3;
+        }
+
+        let mut s1_arr = s1.to_array();
+        let mut s2_arr = s2.to_array();
+        for v in &mut s1_arr {
+            if v.abs() < 1e-25 {
+                *v = 0.0;
+            }
+        }
+        for v in &mut s2_arr {
+            if v.abs() < 1e-25 {
+                *v = 0.0;
+            }
+        }
+        self.s1 = f32x4::new(s1_arr);
+        self.s2 = f32x4::new(s2_arr);
+    }
+}
+
+/// SIMD 8-channel parallel TDF-II biquad bank backed by `wide::f32x8`.
+///
+/// Processes 8 independent audio buses/channels simultaneously with zero `unsafe`.
+#[derive(Debug, Clone)]
+pub struct BiquadBank8 {
+    b0: f32x8,
+    b1: f32x8,
+    b2: f32x8,
+    a1: f32x8,
+    a2: f32x8,
+    s1: f32x8,
+    s2: f32x8,
+}
+
+impl Default for BiquadBank8 {
+    fn default() -> Self {
+        Self::new([BiquadCoeffs::UNITY; 8])
+    }
+}
+
+impl BiquadBank8 {
+    /// Construct an 8-channel SIMD biquad bank from per-lane coefficients.
+    #[must_use]
+    pub fn new(coeffs: [BiquadCoeffs; 8]) -> Self {
+        let mut bank = Self {
+            b0: f32x8::ZERO,
+            b1: f32x8::ZERO,
+            b2: f32x8::ZERO,
+            a1: f32x8::ZERO,
+            a2: f32x8::ZERO,
+            s1: f32x8::ZERO,
+            s2: f32x8::ZERO,
+        };
+        bank.set_coefficients(coeffs);
+        bank
+    }
+
+    /// Update coefficients across all 8 SIMD lanes. Zero allocations.
+    #[inline]
+    pub fn set_coefficients(&mut self, coeffs: [BiquadCoeffs; 8]) {
+        self.b0 = f32x8::new(std::array::from_fn(|i| coeffs[i].b0));
+        self.b1 = f32x8::new(std::array::from_fn(|i| coeffs[i].b1));
+        self.b2 = f32x8::new(std::array::from_fn(|i| coeffs[i].b2));
+        self.a1 = f32x8::new(std::array::from_fn(|i| coeffs[i].a1));
+        self.a2 = f32x8::new(std::array::from_fn(|i| coeffs[i].a2));
+    }
+
+    /// Load TDF-II delay states `(s1, s2)` for all 8 lanes.
+    #[inline]
+    pub fn set_states(&mut self, s1: [f32; 8], s2: [f32; 8]) {
+        self.s1 = f32x8::new(s1);
+        self.s2 = f32x8::new(s2);
+    }
+
+    /// Read TDF-II delay states `(s1, s2)` across all 8 lanes.
+    #[inline]
+    #[must_use]
+    pub fn states(&self) -> ([f32; 8], [f32; 8]) {
+        (self.s1.to_array(), self.s2.to_array())
+    }
+
+    /// Zero delay states across all 8 lanes.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.s1 = f32x8::ZERO;
+        self.s2 = f32x8::ZERO;
+    }
+
+    /// Process 1 sample per lane in parallel through TDF-II. Zero allocations.
+    #[inline]
+    pub fn process_sample_simd(&mut self, x: f32x8) -> f32x8 {
+        let y = self.b0.mul_add(x, self.s1);
+        self.s1 = self.b1.mul_add(x, (-self.a1).mul_add(y, self.s2));
+        self.s2 = self.b2.mul_add(x, -(self.a2 * y));
+        y
+    }
+
+    /// Process 8 equal-length planar buffers simultaneously in-place. Zero allocations.
+    pub fn process_block_8(&mut self, chs: [&mut [f32]; 8]) {
+        let [c0, c1, c2, c3, c4, c5, c6, c7] = chs;
+        let frames = c0
+            .len()
+            .min(c1.len())
+            .min(c2.len())
+            .min(c3.len())
+            .min(c4.len())
+            .min(c5.len())
+            .min(c6.len())
+            .min(c7.len());
+        let b0 = self.b0;
+        let b1 = self.b1;
+        let b2 = self.b2;
+        let neg_a1 = -self.a1;
+        let a2 = self.a2;
+        let mut s1 = self.s1;
+        let mut s2 = self.s2;
+
+        for i in 0..frames {
+            let x = f32x8::new([c0[i], c1[i], c2[i], c3[i], c4[i], c5[i], c6[i], c7[i]]);
+            let y = b0.mul_add(x, s1);
+            s1 = b1.mul_add(x, neg_a1.mul_add(y, s2));
+            s2 = b2.mul_add(x, -(a2 * y));
+            let [y0, y1, y2, y3, y4, y5, y6, y7] = y.to_array();
+            c0[i] = y0;
+            c1[i] = y1;
+            c2[i] = y2;
+            c3[i] = y3;
+            c4[i] = y4;
+            c5[i] = y5;
+            c6[i] = y6;
+            c7[i] = y7;
+        }
+
+        let mut s1_arr = s1.to_array();
+        let mut s2_arr = s2.to_array();
+        for v in &mut s1_arr {
+            if v.abs() < 1e-25 {
+                *v = 0.0;
+            }
+        }
+        for v in &mut s2_arr {
+            if v.abs() < 1e-25 {
+                *v = 0.0;
+            }
+        }
+        self.s1 = f32x8::new(s1_arr);
+        self.s2 = f32x8::new(s2_arr);
     }
 }
 
@@ -717,5 +1000,81 @@ mod tests {
         smooth.set_target_coefficients(boost);
         assert_eq!(smooth.filter.s1, 0.0);
         assert_eq!(smooth.filter.s2, 0.0);
+    }
+
+    #[test]
+    fn biquad_bank4_matches_scalar_filters() {
+        let sr = 48_000.0;
+        let coeffs = [
+            BiquadCoeffs::peaking_eq(sr, 200.0, 4.5, 1.1),
+            BiquadCoeffs::low_shelf(sr, 90.0, -3.0, 0.7),
+            BiquadCoeffs::high_pass(sr, 120.0, 0.707_106_77),
+            BiquadCoeffs::notch(sr, 1000.0, 4.0),
+        ];
+
+        let mut bank = BiquadBank4::new(coeffs);
+        let mut scalars = coeffs.map(BiquadFilter::new);
+
+        let inputs: [Vec<f32>; 4] = std::array::from_fn(|ch| {
+            let f = 150.0 + (ch as f32) * 320.0;
+            generate_sine(f, sr, 257)
+        });
+        let mut simd_bufs = inputs.clone();
+        let mut scalar_bufs = inputs;
+
+        for (f, b) in scalars.iter_mut().zip(scalar_bufs.iter_mut()) {
+            f.process_block(b);
+        }
+        let [b0, b1, b2, b3] = &mut simd_bufs;
+        bank.process_block_4([b0.as_mut_slice(), b1, b2, b3]);
+
+        for ch in 0..4 {
+            for (i, (&s, &v)) in scalar_bufs[ch].iter().zip(simd_bufs[ch].iter()).enumerate() {
+                assert!(
+                    (s - v).abs() < 1e-4,
+                    "BiquadBank4 ch={ch} sample={i}: scalar={s}, simd={v}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn biquad_bank8_matches_scalar_filters() {
+        let sr = 48_000.0;
+        let coeffs = [
+            BiquadCoeffs::peaking_eq(sr, 100.0, 3.0, 1.0),
+            BiquadCoeffs::peaking_eq(sr, 500.0, -4.0, 1.5),
+            BiquadCoeffs::low_shelf(sr, 80.0, 5.0, 0.707),
+            BiquadCoeffs::high_shelf(sr, 6000.0, -2.5, 0.8),
+            BiquadCoeffs::low_pass(sr, 2500.0, 0.707),
+            BiquadCoeffs::high_pass(sr, 200.0, 0.707),
+            BiquadCoeffs::notch(sr, 1200.0, 5.0),
+            BiquadCoeffs::UNITY,
+        ];
+
+        let mut bank = BiquadBank8::new(coeffs);
+        let mut scalars = coeffs.map(BiquadFilter::new);
+
+        let inputs: [Vec<f32>; 8] = std::array::from_fn(|ch| {
+            let f = 120.0 + (ch as f32) * 240.0;
+            generate_sine(f, sr, 259)
+        });
+        let mut simd_bufs = inputs.clone();
+        let mut scalar_bufs = inputs;
+
+        for (f, b) in scalars.iter_mut().zip(scalar_bufs.iter_mut()) {
+            f.process_block(b);
+        }
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut simd_bufs;
+        bank.process_block_8([b0.as_mut_slice(), b1, b2, b3, b4, b5, b6, b7]);
+
+        for ch in 0..8 {
+            for (i, (&s, &v)) in scalar_bufs[ch].iter().zip(simd_bufs[ch].iter()).enumerate() {
+                assert!(
+                    (s - v).abs() < 5e-5,
+                    "BiquadBank8 ch={ch} sample={i}: scalar={s}, simd={v}"
+                );
+            }
+        }
     }
 }

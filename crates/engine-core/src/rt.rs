@@ -129,6 +129,108 @@ impl Wakeup {
     }
 }
 
+/// RAII guard enabling CPU Flush-To-Zero (FTZ) and Denormals-Are-Zero (DAZ)
+/// floating-point modes on the current audio thread, restoring the prior control
+/// register on drop.
+///
+/// Prevents 10x–100x x86/ARM pipeline stalls when processing near-silent tail decay
+/// in biquads, crossovers, or resamplers.
+#[derive(Debug)]
+pub struct DenormalGuard {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    previous_fp_ctrl: u32,
+}
+
+/// Enable hardware FTZ/DAZ denormal suppression on the current thread and return an
+/// RAII guard restoring the previous control bits when the thread exits.
+#[must_use]
+pub fn enable_denormal_ftz_daz() -> DenormalGuard {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        const MXCSR_FTZ_DAZ_MASK: u32 = 0x8040; // bit 15 (FTZ) | bit 6 (DAZ)
+        let mut prev: u32 = 0;
+        // SAFETY: `stmxcsr` and `ldmxcsr` read and write the current thread's 32-bit
+        // MXCSR SSE control/status register via valid stack pointers. Setting FTZ | DAZ
+        // affects only subnormal rounding behavior on this thread and is restored on Drop.
+        unsafe {
+            std::arch::asm!(
+                "stmxcsr [{}]",
+                in(reg) &mut prev,
+                options(nostack, preserves_flags),
+            );
+            let next = prev | MXCSR_FTZ_DAZ_MASK;
+            std::arch::asm!(
+                "ldmxcsr [{}]",
+                in(reg) &next,
+                options(nostack, preserves_flags),
+            );
+        }
+        DenormalGuard {
+            previous_fp_ctrl: prev,
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        const FPCR_FZ_MASK: u32 = 1 << 24;
+        let prev_u64: u64;
+        // SAFETY: `mrs fpcr` / `msr fpcr` access the thread-local AArch64 floating-point
+        // control register to enable Flush-to-Zero, restored on Drop.
+        unsafe {
+            std::arch::asm!(
+                "mrs {}, fpcr",
+                out(reg) prev_u64,
+                options(nomem, nostack, preserves_flags),
+            );
+            let next_u64 = prev_u64 | u64::from(FPCR_FZ_MASK);
+            std::arch::asm!(
+                "msr fpcr, {}",
+                in(reg) next_u64,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        DenormalGuard {
+            previous_fp_ctrl: prev_u64 as u32,
+        }
+    }
+
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        DenormalGuard {}
+    }
+}
+
+impl Drop for DenormalGuard {
+    fn drop(&mut self) {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            let prev = self.previous_fp_ctrl;
+            // SAFETY: Restores the exact 32-bit MXCSR value captured when `DenormalGuard`
+            // was created on this thread.
+            unsafe {
+                std::arch::asm!(
+                    "ldmxcsr [{}]",
+                    in(reg) &prev,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let prev = u64::from(self.previous_fp_ctrl);
+            // SAFETY: Restores the AArch64 `fpcr` register captured when `DenormalGuard`
+            // was created on this thread.
+            unsafe {
+                std::arch::asm!(
+                    "msr fpcr, {}",
+                    in(reg) prev,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +350,34 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(250),
             "expected fast wakeup, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn denormal_guard_flushes_subnormals_and_restores_previous_mode() {
+        let restore_guard = {
+            let guard = enable_denormal_ftz_daz();
+            let a = std::hint::black_box(1e-30_f32);
+            let b = std::hint::black_box(1e-12_f32);
+            let prod = a * b;
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+            assert_eq!(prod, 0.0_f32, "expected FTZ to flush subnormal {prod:e} to 0.0");
+            let subnormal_in = std::hint::black_box(f32::from_bits(1));
+            let one = std::hint::black_box(1.0_f32);
+            let daz_prod = subnormal_in * one;
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            assert_eq!(daz_prod, 0.0_f32, "expected DAZ to treat subnormal input as 0.0");
+            guard
+        };
+        drop(restore_guard);
+
+        let a = std::hint::black_box(1e-30_f32);
+        let b = std::hint::black_box(1e-12_f32);
+        let restored = a * b;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+        assert!(
+            restored > 0.0_f32,
+            "expected prior IEEE subnormal handling restored on Drop"
         );
     }
 }

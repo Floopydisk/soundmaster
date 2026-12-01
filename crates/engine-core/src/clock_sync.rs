@@ -36,6 +36,8 @@ pub struct DriftController {
     last_ratio: f64,
     /// Previous ratio used for convergence / stability detection.
     prev_ratio: f64,
+    /// EMA of per-block drift delta (ppm/block) so single-frame quantization never flickers lock.
+    smoothed_delta_ppm: f64,
     /// Consecutive stable update ticks.
     stable_ticks: u32,
     /// Total update ticks since creation or reset (enforces startup grace window).
@@ -88,6 +90,7 @@ impl DriftController {
             max_adjustment: Self::DEFAULT_MAX_ADJUSTMENT,
             last_ratio: 1.0,
             prev_ratio: 1.0,
+            smoothed_delta_ppm: 10.0,
             stable_ticks: 0,
             update_ticks: 0,
             underrun_events: 0,
@@ -142,6 +145,7 @@ impl DriftController {
         self.integral = 0.0;
         self.last_ratio = 1.0;
         self.prev_ratio = 1.0;
+        self.smoothed_delta_ppm = 10.0;
         self.stable_ticks = 0;
         self.update_ticks = 0;
         self.os_baseline_frames = 0.0;
@@ -273,9 +277,11 @@ impl DriftController {
             .clamp(-self.max_adjustment, self.max_adjustment);
         let ratio = 1.0 + adjustment;
 
-        // Track convergence stability (< 0.5 ppm delta between successive updates).
+        // Track convergence stability using a smoothed slew metric (< 1.25 ppm/block)
+        // so single-frame ring quantization or mild packet jitter doesn't flicker lock state.
         let delta_ppm = ((ratio - self.last_ratio).abs()) * 1_000_000.0;
-        if delta_ppm < 0.5 {
+        self.smoothed_delta_ppm = 0.10 * delta_ppm + 0.90 * self.smoothed_delta_ppm;
+        if self.smoothed_delta_ppm < 1.25 {
             self.stable_ticks = self.stable_ticks.saturating_add(1);
         } else {
             self.stable_ticks = 0;
@@ -378,7 +384,7 @@ impl DriftController {
         self.sample_rate
     }
 
-    /// Returns `true` once the ratio has settled within `< 0.5 ppm` per block
+    /// Returns `true` once the smoothed ratio slew settles below `1.25 ppm` per block
     /// for at least 32 consecutive update cycles.
     #[inline]
     #[must_use]

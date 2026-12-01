@@ -4,6 +4,23 @@
 
 use crate::linear_to_db;
 use std::sync::atomic::{AtomicU32, Ordering};
+use wide::f32x8;
+
+fn compute_rms_simd_params(alpha: f32) -> (f32, f32x8) {
+    let one_minus = 1.0 - alpha;
+    let decay_8 = one_minus.powi(8);
+    let weights = f32x8::new([
+        alpha * one_minus.powi(7),
+        alpha * one_minus.powi(6),
+        alpha * one_minus.powi(5),
+        alpha * one_minus.powi(4),
+        alpha * one_minus.powi(3),
+        alpha * one_minus.powi(2),
+        alpha * one_minus,
+        alpha,
+    ]);
+    (decay_8, weights)
+}
 
 /// Lock-free peak and exponential RMS level meter.
 ///
@@ -17,6 +34,10 @@ pub struct LevelMeter {
     rms_energy: f32,
     /// Per-sample smoothing factor derived from the RMS integration time constant.
     alpha: f32,
+    /// `(1.0 - alpha)^8` used by the 8-lane SIMD RMS accumulator.
+    decay_8: f32,
+    /// Precomputed 8-lane exponential power weights `[alpha*(1-alpha)^7, ..., alpha]`.
+    rms_weights_8: f32x8,
 }
 
 impl Clone for LevelMeter {
@@ -26,6 +47,8 @@ impl Clone for LevelMeter {
             rms_bits: AtomicU32::new(self.rms_bits.load(Ordering::Relaxed)),
             rms_energy: self.rms_energy,
             alpha: self.alpha,
+            decay_8: self.decay_8,
+            rms_weights_8: self.rms_weights_8,
         }
     }
 }
@@ -43,11 +66,14 @@ impl LevelMeter {
     pub fn new(sample_rate: f32, tau_seconds: f32) -> Self {
         let tau = tau_seconds.max(0.005);
         let alpha = 1.0 - (-1.0 / (sample_rate.max(1.0) * tau)).exp();
+        let (decay_8, rms_weights_8) = compute_rms_simd_params(alpha);
         Self {
             peak_bits: AtomicU32::new(0.0_f32.to_bits()),
             rms_bits: AtomicU32::new(0.0_f32.to_bits()),
             rms_energy: 0.0,
             alpha,
+            decay_8,
+            rms_weights_8,
         }
     }
 
@@ -55,6 +81,9 @@ impl LevelMeter {
     pub fn set_sample_rate(&mut self, sample_rate: f32, tau_seconds: f32) {
         let tau = tau_seconds.max(0.005);
         self.alpha = 1.0 - (-1.0 / (sample_rate.max(1.0) * tau)).exp();
+        let (decay_8, rms_weights_8) = compute_rms_simd_params(self.alpha);
+        self.decay_8 = decay_8;
+        self.rms_weights_8 = rms_weights_8;
     }
 
     /// Reset meter readings to silence.
@@ -64,15 +93,33 @@ impl LevelMeter {
         self.rms_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
     }
 
-    /// Audio-thread update over an audio block. Zero allocations, lock-free.
+    /// Audio-thread update over an audio block (8-lane SIMD peak + EMA RMS).
+    /// Zero allocations, lock-free.
     #[inline]
     pub fn update(&mut self, buf: &[f32]) {
-        let mut peak = 0.0_f32;
+        let mut peak_vec = f32x8::ZERO;
         let mut energy = self.rms_energy;
         let alpha = self.alpha;
         let one_minus_alpha = 1.0 - alpha;
 
-        for &sample in buf {
+        let chunks = buf.chunks_exact(8);
+        let tail = chunks.remainder();
+
+        for chunk in chunks {
+            let v = f32x8::new([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            peak_vec = peak_vec.max(v.abs());
+            let weighted_sq = (v * v * self.rms_weights_8).reduce_add();
+            energy = self.decay_8.mul_add(energy, weighted_sq);
+        }
+
+        let mut peak = peak_vec
+            .to_array()
+            .into_iter()
+            .fold(0.0_f32, f32::max);
+
+        for &sample in tail {
             let abs = sample.abs();
             if abs > peak {
                 peak = abs;
@@ -271,5 +318,40 @@ mod tests {
             ph.update_block(&[0.0; 480], sr);
         }
         assert!(ph.read_held_peak() < 0.5);
+    }
+
+    #[test]
+    fn simd_meter_matches_scalar_reference_for_arbitrary_lengths() {
+        let sr = 48_000.0_f32;
+        let tau = 0.05_f32;
+        let alpha = 1.0 - (-1.0 / (sr * tau)).exp();
+
+        for &len in &[0usize, 1, 7, 8, 13, 255, 480] {
+            let sig: Vec<f32> = (0..len)
+                .map(|i| 0.85 * (2.0 * PI * 660.0 * i as f32 / sr).sin())
+                .collect();
+
+            let mut meter = LevelMeter::new(sr, tau);
+            meter.update(&sig);
+
+            let mut ref_peak = 0.0_f32;
+            let mut ref_energy = 0.0_f32;
+            for &s in &sig {
+                ref_peak = ref_peak.max(s.abs());
+                ref_energy = alpha * (s * s) + (1.0 - alpha) * ref_energy;
+            }
+            let ref_rms = ref_energy.sqrt();
+
+            assert!(
+                (meter.read_peak() - ref_peak).abs() < 1e-6,
+                "len={len}: simd peak={}, ref={ref_peak}",
+                meter.read_peak()
+            );
+            assert!(
+                (meter.read_rms() - ref_rms).abs() < 1e-5,
+                "len={len}: simd rms={}, ref={ref_rms}",
+                meter.read_rms()
+            );
+        }
     }
 }

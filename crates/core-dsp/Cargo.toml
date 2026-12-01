@@ -8,6 +8,7 @@ description = "Pure, OS-agnostic DSP engine: biquad EQ, crossovers, delay lines,
 
 [dependencies]
 serde.workspace = true
+wide.workspace = true
 
 [dev-dependencies]
 approx = "0.5"
