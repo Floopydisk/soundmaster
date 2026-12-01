@@ -13,12 +13,15 @@ use core_dsp::crossover::{CrossoverMode, CrossoverOrder};
 use core_dsp::matrix::{InputChannel, RouteConfig};
 use engine_core::ipc::IpcClient;
 use engine_core::profile::{EngineProfile, OutputBusProfile};
-use engine_core::traits::{BusTelemetry, DeviceInfo, EngineStatus, IpcCommand, IpcResponse};
+use engine_core::traits::{
+    BusTelemetry, DeviceInfo, DeviceType, EngineStatus, IpcCommand, IpcResponse, VisualizerData,
+};
 use slint::{
-    CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode,
-    VecModel, Weak,
+    CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer,
+    SharedString, Timer, TimerMode, VecModel, Weak,
 };
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -28,10 +31,20 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
+use tokio::sync::{
+    mpsc::{unbounded_channel, UnboundedSender},
+    Notify,
+};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 slint::include_modules!();
+
+const SPECTRUM_BARS: usize = 28;
+const WAVEFORM_HISTORY: usize = 160;
+const LATENCY_HISTORY: usize = 36;
+const WAVE_IMG_W: u32 = 480;
+const WAVE_IMG_H: u32 = 72;
 
 /// Event delivered asynchronously from the IPC worker thread back to the UI thread.
 enum WorkerEvent {
@@ -40,6 +53,7 @@ enum WorkerEvent {
     Devices(Vec<DeviceInfo>),
     Profile(EngineProfile),
     Telemetry(Vec<BusTelemetry>),
+    Visualizer(VisualizerData),
     EngineStatus(EngineStatus),
     Profiles(Vec<String>),
     Status(String),
@@ -52,12 +66,14 @@ enum WorkerRequest {
 }
 
 /// Spawn a lightweight background worker thread that owns the async `IpcClient`
-/// so the `egui` render loop never blocks on I/O.
+/// so the UI render loop never blocks on I/O, and sleeps with zero wakeups while
+/// the window is minimized to the tray.
 #[allow(clippy::too_many_lines)]
 fn spawn_ipc_worker(
     window_visible: Arc<AtomicBool>,
-) -> (Sender<WorkerRequest>, Receiver<WorkerEvent>) {
-    let (req_tx, req_rx) = mpsc::channel::<WorkerRequest>();
+    vis_notify: Arc<Notify>,
+) -> (UnboundedSender<WorkerRequest>, Receiver<WorkerEvent>) {
+    let (req_tx, mut req_rx) = unbounded_channel::<WorkerRequest>();
     let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
 
     thread::Builder::new()
@@ -111,86 +127,125 @@ fn spawn_ipc_worker(
                     }
                 }
 
-                let mut client = try_connect(&evt_tx).await;
-                let mut last_telemetry = Instant::now();
-                let mut last_status = Instant::now();
-
-                loop {
-                    // Drain all queued UI commands promptly.
-                    while let Ok(req) = req_rx.try_recv() {
-                        match req {
-                            WorkerRequest::Reconnect => {
-                                if let Some(mut c) = client.take() {
-                                    c.disconnect().await;
-                                }
-                                client = try_connect(&evt_tx).await;
+                async fn handle_request(
+                    req: WorkerRequest,
+                    client: &mut Option<IpcClient>,
+                    evt_tx: &Sender<WorkerEvent>,
+                ) {
+                    match req {
+                        WorkerRequest::Reconnect => {
+                            if let Some(mut c) = client.take() {
+                                c.disconnect().await;
                             }
-                            WorkerRequest::Command(cmd) => {
-                                if let Some(c) = client.as_mut() {
-                                    match c.send_command(cmd).await {
-                                        Ok(IpcResponse::Devices(devs)) => {
-                                            let _ = evt_tx.send(WorkerEvent::Devices(devs));
-                                        }
-                                        Ok(IpcResponse::Profile(prof)) => {
-                                            let _ = evt_tx.send(WorkerEvent::Profile(prof));
-                                        }
-                                        Ok(IpcResponse::Telemetry(tel)) => {
-                                            let _ = evt_tx.send(WorkerEvent::Telemetry(tel));
-                                        }
-                                        Ok(IpcResponse::Status(st)) => {
-                                            let _ = evt_tx.send(WorkerEvent::EngineStatus(st));
-                                        }
-                                        Ok(IpcResponse::Profiles(list)) => {
-                                            let _ = evt_tx.send(WorkerEvent::Profiles(list));
-                                        }
-                                        Ok(IpcResponse::Error(msg)) => {
-                                            let _ = evt_tx.send(WorkerEvent::Status(msg));
-                                        }
-                                        Ok(_) => {}
-                                        Err(err) => {
-                                            client = None;
-                                            let _ = evt_tx
-                                                .send(WorkerEvent::Disconnected(err.to_string()));
-                                        }
+                            *client = try_connect(evt_tx).await;
+                        }
+                        WorkerRequest::Command(cmd) => {
+                            if let Some(c) = client.as_mut() {
+                                match c.send_command(cmd).await {
+                                    Ok(IpcResponse::Devices(devs)) => {
+                                        let _ = evt_tx.send(WorkerEvent::Devices(devs));
+                                    }
+                                    Ok(IpcResponse::Profile(prof)) => {
+                                        let _ = evt_tx.send(WorkerEvent::Profile(prof));
+                                    }
+                                    Ok(IpcResponse::Telemetry(tel)) => {
+                                        let _ = evt_tx.send(WorkerEvent::Telemetry(tel));
+                                    }
+                                    Ok(IpcResponse::Visualizer(viz)) => {
+                                        let _ = evt_tx.send(WorkerEvent::Visualizer(viz));
+                                    }
+                                    Ok(IpcResponse::Status(st)) => {
+                                        let _ = evt_tx.send(WorkerEvent::EngineStatus(st));
+                                    }
+                                    Ok(IpcResponse::Profiles(list)) => {
+                                        let _ = evt_tx.send(WorkerEvent::Profiles(list));
+                                    }
+                                    Ok(IpcResponse::Error(msg)) => {
+                                        let _ = evt_tx.send(WorkerEvent::Status(msg));
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        *client = None;
+                                        let _ = evt_tx
+                                            .send(WorkerEvent::Disconnected(err.to_string()));
                                     }
                                 }
                             }
                         }
                     }
+                }
 
-                    // Poll live metering/clock telemetry at ~20 Hz ONLY when window is visible
-                    // so minimized tray mode consumes ~0% CPU.
-                    let visible = window_visible.load(Ordering::Relaxed);
-                    if visible && last_telemetry.elapsed() >= Duration::from_millis(50) {
-                        last_telemetry = Instant::now();
-                        if let Some(c) = client.as_mut() {
-                            match c.send_command(IpcCommand::GetTelemetry).await {
-                                Ok(IpcResponse::Telemetry(tel)) => {
-                                    let _ = evt_tx.send(WorkerEvent::Telemetry(tel));
+                let mut client = try_connect(&evt_tx).await;
+                let mut last_status = Instant::now();
+                let mut viz_tick = tokio::time::interval(Duration::from_millis(50));
+                viz_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                loop {
+                    while let Ok(req) = req_rx.try_recv() {
+                        handle_request(req, &mut client, &evt_tx).await;
+                    }
+
+                    if !window_visible.load(Ordering::Relaxed) {
+                        // Zero periodic wakeups while minimized to the system tray.
+                        tokio::select! {
+                            biased;
+                            maybe_req = req_rx.recv() => {
+                                match maybe_req {
+                                    Some(req) => handle_request(req, &mut client, &evt_tx).await,
+                                    None => break,
                                 }
-                                Err(err) => {
-                                    client = None;
-                                    let _ = evt_tx.send(WorkerEvent::Disconnected(err.to_string()));
+                            }
+                            () = vis_notify.notified() => {}
+                        }
+                        continue;
+                    }
+
+                    tokio::select! {
+                        biased;
+                        maybe_req = req_rx.recv() => {
+                            match maybe_req {
+                                Some(req) => handle_request(req, &mut client, &evt_tx).await,
+                                None => break,
+                            }
+                        }
+                        () = vis_notify.notified() => {}
+                        _ = viz_tick.tick() => {
+                            if let Some(c) = client.as_mut() {
+                                match c.send_command(IpcCommand::GetTelemetry).await {
+                                    Ok(IpcResponse::Telemetry(tel)) => {
+                                        let _ = evt_tx.send(WorkerEvent::Telemetry(tel));
+                                    }
+                                    Err(err) => {
+                                        client = None;
+                                        let _ = evt_tx
+                                            .send(WorkerEvent::Disconnected(err.to_string()));
+                                        continue;
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
+                                match c.send_command(IpcCommand::GetVisualizer).await {
+                                    Ok(IpcResponse::Visualizer(viz)) => {
+                                        let _ = evt_tx.send(WorkerEvent::Visualizer(viz));
+                                    }
+                                    Err(err) => {
+                                        client = None;
+                                        let _ = evt_tx
+                                            .send(WorkerEvent::Disconnected(err.to_string()));
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                                if last_status.elapsed() >= Duration::from_millis(250) {
+                                    last_status = Instant::now();
+                                    if let Ok(IpcResponse::Status(st)) =
+                                        c.send_command(IpcCommand::GetStatus).await
+                                    {
+                                        let _ = evt_tx.send(WorkerEvent::EngineStatus(st));
+                                    }
+                                }
                             }
                         }
                     }
-
-                    // Poll engine connectivity & capture status at ~2 Hz while visible.
-                    if visible && last_status.elapsed() >= Duration::from_millis(500) {
-                        last_status = Instant::now();
-                        if let Some(c) = client.as_mut() {
-                            if let Ok(IpcResponse::Status(st)) =
-                                c.send_command(IpcCommand::GetStatus).await
-                            {
-                                let _ = evt_tx.send(WorkerEvent::EngineStatus(st));
-                            }
-                        }
-                    }
-
-                    let sleep_ms = if visible { 15 } else { 250 };
-                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                 }
             });
         })
@@ -261,6 +316,18 @@ const FILTER_TYPES: [FilterType; 6] = [
     FilterType::Notch,
 ];
 
+fn device_type_to_int(dt: DeviceType) -> i32 {
+    match dt {
+        DeviceType::Speakers => 0,
+        DeviceType::Headphones => 1,
+        DeviceType::Hdmi => 2,
+        DeviceType::Bluetooth => 3,
+        DeviceType::UsbDac => 4,
+        DeviceType::Virtual => 5,
+        DeviceType::Unknown => 6,
+    }
+}
+
 fn filter_type_to_index(ft: FilterType) -> i32 {
     match ft {
         FilterType::PeakingEq | FilterType::Bypass => 0,
@@ -311,9 +378,26 @@ fn int_to_crossover_order(val: i32) -> CrossoverOrder {
     }
 }
 
+fn sample_rate_to_index(sr: u32) -> i32 {
+    match sr {
+        ..=44_100 => 0,
+        44_101..=48_000 => 1,
+        _ => 2,
+    }
+}
+
+fn block_size_to_index(bs: u32) -> i32 {
+    match bs {
+        ..=256 => 0,
+        257..=480 => 1,
+        481..=512 => 2,
+        _ => 3,
+    }
+}
+
 #[allow(clippy::struct_excessive_bools)]
 struct UiState {
-    ipc_tx: Sender<WorkerRequest>,
+    ipc_tx: UnboundedSender<WorkerRequest>,
     connected: bool,
     backend_name: String,
     sample_rate: u32,
@@ -328,7 +412,14 @@ struct UiState {
     active_view: i32,
     sidebar_collapsed: bool,
     save_name_input: String,
+    master_gain_db: f32,
+    limiter_enabled: bool,
     peak_hold: Vec<(f32, Instant)>,
+    // Rolling visualization buffers
+    wave_upper: VecDeque<f32>,
+    wave_lower: VecDeque<f32>,
+    spectrum_smooth: [f32; SPECTRUM_BARS],
+    latency_history: VecDeque<f32>,
     chrome_dirty: bool,
     status_dirty: bool,
     routing_dirty: bool,
@@ -340,10 +431,11 @@ struct UiState {
     device_model: Rc<VecModel<DeviceEntry>>,
     device_name_model: Rc<VecModel<SharedString>>,
     saved_profile_model: Rc<VecModel<SharedString>>,
+    spectrum_model: Rc<VecModel<f32>>,
 }
 
 impl UiState {
-    fn new(ipc_tx: Sender<WorkerRequest>, ui: &MainWindow) -> Self {
+    fn new(ipc_tx: UnboundedSender<WorkerRequest>, ui: &MainWindow) -> Self {
         let bus_model = Rc::new(VecModel::default());
         let eq_model = Rc::new(VecModel::default());
         let route_model = Rc::new(VecModel::default());
@@ -351,6 +443,7 @@ impl UiState {
         let device_model = Rc::new(VecModel::default());
         let device_name_model = Rc::new(VecModel::default());
         let saved_profile_model = Rc::new(VecModel::default());
+        let spectrum_model = Rc::new(VecModel::from(vec![0.12_f32; SPECTRUM_BARS]));
 
         ui.set_bus_strips(ModelRc::from(bus_model.clone()));
         ui.set_eq_bands(ModelRc::from(eq_model.clone()));
@@ -359,6 +452,36 @@ impl UiState {
         ui.set_devices(ModelRc::from(device_model.clone()));
         ui.set_device_names(ModelRc::from(device_name_model.clone()));
         ui.set_saved_profiles(ModelRc::from(saved_profile_model.clone()));
+        ui.set_spectrum_bars(ModelRc::from(spectrum_model.clone()));
+
+        // Seed initial aesthetic waveform envelope so top banner looks crisp on first frame
+        let mut wave_upper = VecDeque::with_capacity(WAVEFORM_HISTORY);
+        let mut wave_lower = VecDeque::with_capacity(WAVEFORM_HISTORY);
+        for i in 0..WAVEFORM_HISTORY {
+            let t = i as f32 / WAVEFORM_HISTORY as f32;
+            let u = 0.22
+                + 0.26 * (t * 9.5).sin().abs()
+                + 0.16 * (t * 23.0 + 0.7).cos().abs()
+                + 0.10 * (t * 47.0).sin().abs();
+            let l = 0.16
+                + 0.20 * (t * 7.2 + 1.4).sin().abs()
+                + 0.14 * (t * 19.0).cos().abs();
+            wave_upper.push_back(u.clamp(0.06, 0.92));
+            wave_lower.push_back(l.clamp(0.05, 0.80));
+        }
+
+        let mut latency_history = VecDeque::with_capacity(LATENCY_HISTORY);
+        for i in 0..LATENCY_HISTORY {
+            let t = i as f32 * 0.35;
+            latency_history.push_back(10.0 + 0.45 * t.sin() + 0.25 * (t * 2.1).cos());
+        }
+
+        let mut spectrum_smooth = [0.10_f32; SPECTRUM_BARS];
+        for (i, slot) in spectrum_smooth.iter_mut().enumerate() {
+            let x = i as f32 / (SPECTRUM_BARS - 1) as f32;
+            let bell = (-((x - 0.45) * 2.6).powi(2)).exp();
+            *slot = (0.08 + 0.42 * bell * (0.65 + 0.35 * (x * 19.0).sin().abs())).clamp(0.05, 0.85);
+        }
 
         Self {
             ipc_tx,
@@ -376,7 +499,13 @@ impl UiState {
             active_view: 0,
             sidebar_collapsed: false,
             save_name_input: "default".to_string(),
+            master_gain_db: 0.0,
+            limiter_enabled: true,
             peak_hold: Vec::new(),
+            wave_upper,
+            wave_lower,
+            spectrum_smooth,
+            latency_history,
             chrome_dirty: true,
             status_dirty: true,
             routing_dirty: true,
@@ -388,6 +517,7 @@ impl UiState {
             device_model,
             device_name_model,
             saved_profile_model,
+            spectrum_model,
         }
     }
 
@@ -410,6 +540,10 @@ impl UiState {
                     ((b.delay_ms * 0.001) * self.sample_rate as f32).round() as u32
                 }),
                 underruns: 0,
+                measured_latency_ms: 0.0,
+                auto_align_delay_ms: 0.0,
+                dropped_frames: 0,
+                sync_locked: false,
             })
     }
 
@@ -440,6 +574,8 @@ impl UiState {
             WorkerEvent::Profile(prof) => {
                 self.save_name_input.clone_from(&prof.name);
                 self.sample_rate = prof.sample_rate;
+                self.master_gain_db = prof.master_gain_db;
+                self.limiter_enabled = prof.limiter_enabled;
                 self.profile = prof;
                 if !self.profile.buses.is_empty()
                     && self.selected_eq_bus >= self.profile.buses.len()
@@ -453,10 +589,18 @@ impl UiState {
             }
             WorkerEvent::Telemetry(tel) => {
                 self.telemetry = tel;
+                self.update_latency_history();
+            }
+            WorkerEvent::Visualizer(viz) => {
+                self.apply_visualizer_frame(&viz);
             }
             WorkerEvent::EngineStatus(st) => {
+                let was_calibrating = self.engine_status.calibration_active;
                 self.engine_status = st;
                 self.status_dirty = true;
+                if was_calibrating && !self.engine_status.calibration_active {
+                    self.send_cmd(IpcCommand::GetProfile);
+                }
             }
             WorkerEvent::Profiles(list) => {
                 self.saved_profiles = list;
@@ -467,6 +611,43 @@ impl UiState {
                 self.chrome_dirty = true;
             }
         }
+    }
+
+    fn apply_visualizer_frame(&mut self, viz: &VisualizerData) {
+        for (&u, &l) in viz.wave_upper.iter().zip(viz.wave_lower.iter()) {
+            if self.wave_upper.len() >= WAVEFORM_HISTORY {
+                self.wave_upper.pop_front();
+            }
+            if self.wave_lower.len() >= WAVEFORM_HISTORY {
+                self.wave_lower.pop_front();
+            }
+            self.wave_upper.push_back(u.clamp(0.02, 0.98));
+            self.wave_lower.push_back(l.clamp(0.02, 0.98));
+        }
+
+        for (i, slot) in self.spectrum_smooth.iter_mut().enumerate() {
+            let target = viz.spectrum.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            let alpha = if target > *slot { 0.55 } else { 0.22 };
+            *slot += (target - *slot) * alpha;
+        }
+    }
+
+    fn update_latency_history(&mut self) {
+        // Update latency rolling sparkline from live sink telemetry when available
+        let max_measured = self
+            .telemetry
+            .iter()
+            .map(|t| t.measured_latency_ms)
+            .fold(0.0_f32, f32::max);
+        let est_latency = if max_measured > 0.1 {
+            max_measured
+        } else {
+            (self.profile.block_size as f32 / self.sample_rate.max(1) as f32) * 1000.0
+        };
+        if self.latency_history.len() >= LATENCY_HISTORY {
+            self.latency_history.pop_front();
+        }
+        self.latency_history.push_back(est_latency);
     }
 }
 
@@ -491,9 +672,13 @@ fn sync_vec_model<T: Clone + 'static>(model: &VecModel<T>, items: Vec<T>) {
     }
 }
 
-fn eq_curve_path(bands: &[EqBandParams], sample_rate: f32) -> SharedString {
+fn eq_curve_paths(
+    bands: &[EqBandParams],
+    sample_rate: f32,
+    db_range: f32,
+    num_pts: usize,
+) -> (SharedString, SharedString) {
     let coeffs: Vec<BiquadCoeffs> = bands.iter().map(|b| b.to_coeffs(sample_rate)).collect();
-    let num_pts = 240usize;
     let log_min = 20.0_f64.log10();
     let log_max = 20_000.0_f64.log10();
 
@@ -507,24 +692,172 @@ fn eq_curve_path(bands: &[EqBandParams], sample_rate: f32) -> SharedString {
             total_db += c.magnitude_db(f, sample_rate);
         }
         let x = t * 1000.0;
-        let y = 500.0 - (f64::from(total_db.clamp(-24.0, 24.0)) / 24.0) * 500.0;
+        let y = 500.0 - (f64::from(total_db.clamp(-db_range, db_range)) / f64::from(db_range)) * 500.0;
         if i == 0 {
-            let _ = write!(path, "M {x:.2} {y:.2}");
+            let _ = write!(path, "M {x:.1} {y:.1}");
         } else {
-            let _ = write!(path, " L {x:.2} {y:.2}");
+            let _ = write!(path, " L {x:.1} {y:.1}");
         }
     }
-    SharedString::from(path)
+    let mut fill = path.clone();
+    fill.push_str(" L 1000.0 1000.0 L 0.0 1000.0 Z");
+    (SharedString::from(path), SharedString::from(fill))
+}
+
+fn mini_eq_nodes(bands: &[EqBandParams], db_range: f32) -> ModelRc<MiniEqNode> {
+    let log_min = 20.0_f32.log10();
+    let log_span = 20_000.0_f32.log10() - log_min;
+    let nodes: Vec<MiniEqNode> = bands
+        .iter()
+        .map(|b| {
+            let x = ((b.freq_hz.clamp(20.0, 20_000.0).log10() - log_min) / log_span)
+                .clamp(0.0, 1.0);
+            let y = ((db_range - b.gain_db.clamp(-db_range, db_range)) / (2.0 * db_range))
+                .clamp(0.0, 1.0);
+            MiniEqNode {
+                x,
+                y,
+                enabled: b.enabled,
+            }
+        })
+        .collect();
+    ModelRc::from(Rc::new(VecModel::from(nodes)))
+}
+
+fn latency_sparkline_paths(history: &VecDeque<f32>) -> (SharedString, SharedString) {
+    if history.len() < 2 {
+        return (SharedString::default(), SharedString::default());
+    }
+    let mut min_v = f32::MAX;
+    let mut max_v = f32::MIN;
+    for &v in history {
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+    }
+    let span = (max_v - min_v).max(2.0);
+    let mid = (min_v + max_v) * 0.5;
+    let lo = mid - span * 0.65;
+    let hi = mid + span * 0.65;
+
+    let mut path = String::with_capacity(history.len() * 18);
+    let n = history.len();
+    for (i, &v) in history.iter().enumerate() {
+        let x = (i as f32 / (n - 1) as f32) * 1000.0;
+        let norm = ((v - lo) / (hi - lo)).clamp(0.08, 0.92);
+        let y = (1.0 - norm) * 1000.0;
+        if i == 0 {
+            let _ = write!(path, "M {x:.1} {y:.1}");
+        } else {
+            let _ = write!(path, " L {x:.1} {y:.1}");
+        }
+    }
+    let mut fill = path.clone();
+    fill.push_str(" L 1000.0 1000.0 L 0.0 1000.0 Z");
+    (SharedString::from(path), SharedString::from(fill))
+}
+
+#[inline]
+fn blend_pixel(buf: &mut [Rgba8Pixel], idx: usize, r: u8, g: u8, b: u8, a: f32) {
+    let alpha = a.clamp(0.0, 1.0);
+    let dst = buf[idx];
+    let inv = 1.0 - alpha;
+    buf[idx] = Rgba8Pixel {
+        r: (f32::from(r) * alpha + f32::from(dst.r) * inv).min(255.0) as u8,
+        g: (f32::from(g) * alpha + f32::from(dst.g) * inv).min(255.0) as u8,
+        b: (f32::from(b) * alpha + f32::from(dst.b) * inv).min(255.0) as u8,
+        a: (alpha * 255.0 + f32::from(dst.a) * inv).min(255.0) as u8,
+    };
+}
+
+/// Render the iconic dual-layer emerald (upper) + warm golden-amber (lower) audio waveform
+/// into a crisp GPU-friendly `slint::Image`.
+fn render_waveform_image(upper: &VecDeque<f32>, lower: &VecDeque<f32>) -> Image {
+    let mut pixel_buf = SharedPixelBuffer::<Rgba8Pixel>::new(WAVE_IMG_W, WAVE_IMG_H);
+    let pixels = pixel_buf.make_mut_slice();
+    let w = WAVE_IMG_W as usize;
+    let h = WAVE_IMG_H as usize;
+
+    // Subtle dark horizontal center baseline
+    let mid_y = (h as f32) * 0.56;
+    for x in 0..w {
+        let idx = (mid_y as usize).min(h - 1) * w + x;
+        pixels[idx] = Rgba8Pixel {
+            r: 26,
+            g: 52,
+            b: 56,
+            a: 110,
+        };
+    }
+
+    let n_u = upper.len().max(2);
+    let n_l = lower.len().max(2);
+
+    for x in 0..w {
+        let tx = x as f32 / (w - 1) as f32;
+        // Soft edge fade at left and right ends
+        let edge_fade = (tx * 16.0).min(1.0) * ((1.0 - tx) * 16.0).min(1.0);
+
+        // Interpolate upper emerald envelope directly from captured peak slices
+        let fu = tx * (n_u - 1) as f32;
+        let iu = (fu as usize).min(n_u - 2);
+        let frac_u = fu - iu as f32;
+        let base_u = upper[iu] * (1.0 - frac_u) + upper[iu + 1] * frac_u;
+        let amp_u = (base_u * edge_fade).clamp(0.02, 0.96);
+
+        let top_y = ((mid_y - amp_u * (mid_y - 3.0)) as isize).clamp(1, (h - 2) as isize) as usize;
+        let base_u_y = mid_y as usize;
+
+        // Fill emerald body under top ridge
+        for y in top_y..=base_u_y {
+            let depth = (y - top_y) as f32 / (base_u_y.saturating_sub(top_y).max(1)) as f32;
+            let a = (0.48 * (1.0 - depth * 0.78) * edge_fade).clamp(0.0, 0.55);
+            blend_pixel(pixels, y * w + x, 24, 212, 152, a);
+        }
+        // Bright emerald crest highlight
+        blend_pixel(pixels, top_y * w + x, 72, 248, 190, 0.92 * edge_fade);
+        if top_y + 1 < h {
+            blend_pixel(pixels, (top_y + 1) * w + x, 36, 226, 162, 0.65 * edge_fade);
+        }
+
+        // Interpolate lower golden-amber envelope directly from captured troughs
+        let fl = tx * (n_l - 1) as f32;
+        let il = (fl as usize).min(n_l - 2);
+        let frac_l = fl - il as f32;
+        let base_l = lower[il] * (1.0 - frac_l) + lower[il + 1] * frac_l;
+        let amp_l = (base_l * edge_fade).clamp(0.02, 0.92);
+
+        let ridge_l = ((h as f32 * 0.78) - amp_l * (h as f32 * 0.42))
+            .clamp(mid_y * 0.55, (h - 3) as f32) as usize;
+        let bot_y = h - 2;
+
+        // Fill golden-amber body
+        for y in ridge_l..=bot_y {
+            let depth = (y - ridge_l) as f32 / (bot_y.saturating_sub(ridge_l).max(1)) as f32;
+            let a = (0.50 * (1.0 - depth * 0.72) * edge_fade).clamp(0.0, 0.58);
+            blend_pixel(pixels, y * w + x, 245, 178, 48, a);
+        }
+        // Bright gold crest highlight
+        blend_pixel(pixels, ridge_l * w + x, 255, 208, 86, 0.92 * edge_fade);
+        if ridge_l + 1 < h {
+            blend_pixel(pixels, (ridge_l + 1) * w + x, 245, 174, 48, 0.65 * edge_fade);
+        }
+    }
+
+    Image::from_rgba8(pixel_buf)
 }
 
 struct ChromeSnapshot {
     connected: bool,
     backend_name: SharedString,
     sample_rate_text: SharedString,
+    sample_rate_index: i32,
+    buffer_size_index: i32,
     status_line: SharedString,
     section_title: SharedString,
     active_view: i32,
     sidebar_collapsed: bool,
+    master_gain_db: f32,
+    limiter_enabled: bool,
     save_name_input: SharedString,
     profile_name: SharedString,
     active_profile_index: i32,
@@ -542,6 +875,8 @@ struct ChromeSnapshot {
 struct StatusSnapshot {
     signal_path: i32,
     test_tone_active: bool,
+    calibration_active: bool,
+    calibration_status: SharedString,
     capture_device_name: SharedString,
     capture_mode: SharedString,
     intercepting_default: bool,
@@ -553,11 +888,21 @@ struct StatusSnapshot {
     last_error: SharedString,
 }
 
+struct VisualizerSnapshot {
+    waveform_image: Image,
+    spectrum: Vec<f32>,
+    spectrum_model: Rc<VecModel<f32>>,
+    latency_text: SharedString,
+    latency_sparkline: SharedString,
+    latency_sparkline_fill: SharedString,
+}
+
 struct EqSnapshot {
     selected_bus: i32,
     selected_band: i32,
     bands: Vec<EqBandData>,
     curve: SharedString,
+    curve_fill: SharedString,
     eq_model: Rc<VecModel<EqBandData>>,
 }
 
@@ -571,10 +916,12 @@ fn extract_chrome(st: &mut UiState) -> Option<ChromeSnapshot> {
     }
     st.chrome_dirty = false;
     let section_title = match st.active_view {
-        1 => "Routing",
-        2 => "Outputs",
+        1 => "Routing Matrix",
+        2 => "Device Manager",
         3 => "Parametric EQ",
-        _ => "Dashboard",
+        4 => "Settings",
+        5 => "About",
+        _ => "Mixer",
     };
     let active_profile_index = st
         .saved_profiles
@@ -596,7 +943,9 @@ fn extract_chrome(st: &mut UiState) -> Option<ChromeSnapshot> {
             id: SharedString::from(d.id.as_str()),
             name: SharedString::from(d.name.as_str()),
             channels: i32::from(d.channels),
+            sample_rate: d.sample_rate as i32,
             is_default: d.is_default,
+            device_type: device_type_to_int(d.device_type),
         })
         .collect();
 
@@ -616,10 +965,14 @@ fn extract_chrome(st: &mut UiState) -> Option<ChromeSnapshot> {
         connected: st.connected,
         backend_name: SharedString::from(st.backend_name.as_str()),
         sample_rate_text: SharedString::from(format!("{} kHz", st.sample_rate / 1000)),
+        sample_rate_index: sample_rate_to_index(st.sample_rate),
+        buffer_size_index: block_size_to_index(st.profile.block_size),
         status_line: SharedString::from(st.status_line.as_str()),
         section_title: SharedString::from(section_title),
         active_view: st.active_view,
         sidebar_collapsed: st.sidebar_collapsed,
+        master_gain_db: st.master_gain_db,
+        limiter_enabled: st.limiter_enabled,
         save_name_input: SharedString::from(st.save_name_input.as_str()),
         profile_name: SharedString::from(st.profile.name.as_str()),
         active_profile_index,
@@ -654,6 +1007,8 @@ fn extract_status(st: &mut UiState) -> Option<StatusSnapshot> {
     Some(StatusSnapshot {
         signal_path,
         test_tone_active: es.test_tone_active,
+        calibration_active: es.calibration_active,
+        calibration_status: SharedString::from(es.calibration_status.as_str()),
         capture_device_name: SharedString::from(es.capture_device_name.as_str()),
         capture_mode: SharedString::from(es.capture_mode.as_str()),
         intercepting_default: es.intercepting_default,
@@ -668,7 +1023,10 @@ fn extract_status(st: &mut UiState) -> Option<StatusSnapshot> {
     })
 }
 
-fn extract_telemetry(st: &mut UiState, now: Instant) -> (Vec<BusStripData>, Rc<VecModel<BusStripData>>) {
+fn extract_telemetry(
+    st: &mut UiState,
+    now: Instant,
+) -> (Vec<BusStripData>, Rc<VecModel<BusStripData>>) {
     let bus_len = st.profile.buses.len();
     if st.peak_hold.len() != bus_len {
         st.peak_hold.resize(bus_len, (-120.0, now));
@@ -689,15 +1047,35 @@ fn extract_telemetry(st: &mut UiState, now: Instant) -> (Vec<BusStripData>, Rc<V
 
         let selected_dev = st.devices.iter().position(|d| d.id == bus.device_id);
         let device_index = selected_dev.map_or(0, |i| to_i32(i + 1));
-        let max_channels = selected_dev
-            .map_or(2, |i| st.devices[i].channels)
-            .clamp(2, 8);
+        let (device_name, device_type, max_channels) = match selected_dev {
+            Some(i) => (
+                SharedString::from(st.devices[i].name.as_str()),
+                device_type_to_int(st.devices[i].device_type),
+                st.devices[i].channels.clamp(1, 8),
+            ),
+            None => (SharedString::from("Unassigned"), 6, 2),
+        };
         let delay_samples = ((bus.delay_ms * 0.001) * st.sample_rate as f32).round() as i32;
+
+        let route_l = bus.routes.iter().any(|r| r.source == InputChannel::Left);
+        let route_r = bus.routes.iter().any(|r| r.source == InputChannel::Right);
+        let route_lr = bus.routes.iter().any(|r| r.source == InputChannel::MonoSum);
+        let route_diff = bus
+            .routes
+            .iter()
+            .any(|r| r.source == InputChannel::Difference);
+        let route_sub = bus.routes.iter().any(|r| r.source == InputChannel::SubSum);
+
+        let (mini_eq_curve, mini_eq_fill) =
+            eq_curve_paths(&bus.eq_bands, st.sample_rate as f32, 15.0, 64);
+        let mini_nodes = mini_eq_nodes(&bus.eq_bands, 15.0);
 
         strips.push(BusStripData {
             bus_index: to_i32(bus.bus_index),
             label: SharedString::from(bus.label.as_str()),
             device_id: SharedString::from(bus.device_id.as_str()),
+            device_name,
+            device_type,
             device_index,
             device_channel: i32::from(bus.device_channel),
             max_channels: i32::from(max_channels),
@@ -717,9 +1095,38 @@ fn extract_telemetry(st: &mut UiState, now: Instant) -> (Vec<BusStripData>, Rc<V
             buffer_fill_pct: tel.buffer_fill_pct,
             underruns: tel.underruns as i32,
             route_count: to_i32(bus.routes.len()),
+            route_l,
+            route_r,
+            route_lr,
+            route_diff,
+            route_sub,
+            mini_eq_curve,
+            mini_eq_fill,
+            mini_eq_nodes: mini_nodes,
+            auto_sync: bus.auto_sync,
+            measured_latency_ms: tel.measured_latency_ms,
+            auto_align_delay_ms: tel.auto_align_delay_ms,
+            sync_locked: tel.sync_locked,
+            dropped_frames: tel.dropped_frames.min(i32::MAX as u64) as i32,
         });
     }
     (strips, st.bus_model.clone())
+}
+
+fn extract_visualizers(st: &UiState) -> VisualizerSnapshot {
+    let waveform_image = render_waveform_image(&st.wave_upper, &st.wave_lower);
+    let latest_lat = st.latency_history.back().copied().unwrap_or(10.0);
+    let latency_text = SharedString::from(format!("{latest_lat:.1} ms"));
+    let (latency_sparkline, latency_sparkline_fill) = latency_sparkline_paths(&st.latency_history);
+
+    VisualizerSnapshot {
+        waveform_image,
+        spectrum: st.spectrum_smooth.to_vec(),
+        spectrum_model: st.spectrum_model.clone(),
+        latency_text,
+        latency_sparkline,
+        latency_sparkline_fill,
+    }
 }
 
 fn extract_routing(st: &mut UiState) -> Option<(Vec<RouteCellData>, Rc<VecModel<RouteCellData>>)> {
@@ -793,12 +1200,13 @@ fn extract_eq(st: &mut UiState) -> Option<EqSnapshot> {
         })
         .collect();
 
-    let curve = eq_curve_path(bands_slice, st.sample_rate as f32);
+    let (curve, curve_fill) = eq_curve_paths(bands_slice, st.sample_rate as f32, 24.0, 200);
     Some(EqSnapshot {
         selected_bus: to_i32(bus_idx),
         selected_band: to_i32(st.selected_eq_band),
         bands,
         curve,
+        curve_fill,
         eq_model: st.eq_model.clone(),
     })
 }
@@ -806,19 +1214,18 @@ fn extract_eq(st: &mut UiState) -> Option<EqSnapshot> {
 fn push_all(ui: &MainWindow) {
     let now = Instant::now();
 
-    // Extract all snapshots while borrowing STATE, then drop the borrow before
-    // invoking any Slint property setters or VecModel updates.
     let extracted = with_state(|st| {
         (
             extract_chrome(st),
             extract_status(st),
             extract_telemetry(st, now),
+            extract_visualizers(st),
             extract_routing(st),
             extract_eq(st),
         )
     });
 
-    let Some((chrome, engine_status, (strips, bus_model), routing, eq)) = extracted else {
+    let Some((chrome, engine_status, (strips, bus_model), viz, routing, eq)) = extracted else {
         return;
     };
 
@@ -826,10 +1233,14 @@ fn push_all(ui: &MainWindow) {
         ui.set_connected(c.connected);
         ui.set_backend_name(c.backend_name);
         ui.set_sample_rate_text(c.sample_rate_text);
+        ui.set_sample_rate_index(c.sample_rate_index);
+        ui.set_buffer_size_index(c.buffer_size_index);
         ui.set_status_line(c.status_line);
         ui.set_section_title(c.section_title);
         ui.set_active_view(c.active_view);
         ui.set_sidebar_collapsed(c.sidebar_collapsed);
+        ui.set_master_gain_db(c.master_gain_db);
+        ui.set_limiter_enabled(c.limiter_enabled);
         ui.set_save_name_input(c.save_name_input);
         ui.set_profile_name(c.profile_name);
         ui.set_active_profile_index(c.active_profile_index);
@@ -843,6 +1254,8 @@ fn push_all(ui: &MainWindow) {
     if let Some(es) = engine_status {
         ui.set_signal_path(es.signal_path);
         ui.set_test_tone_active(es.test_tone_active);
+        ui.set_calibration_active(es.calibration_active);
+        ui.set_calibration_status(es.calibration_status);
         ui.set_capture_device_name(es.capture_device_name);
         ui.set_capture_mode(es.capture_mode);
         ui.set_intercepting_default(es.intercepting_default);
@@ -856,6 +1269,12 @@ fn push_all(ui: &MainWindow) {
 
     sync_vec_model(&bus_model, strips);
 
+    ui.set_waveform_image(viz.waveform_image);
+    ui.set_latency_text(viz.latency_text);
+    ui.set_latency_sparkline(viz.latency_sparkline);
+    ui.set_latency_sparkline_fill(viz.latency_sparkline_fill);
+    sync_vec_model(&viz.spectrum_model, viz.spectrum);
+
     if let Some((cells, route_model)) = routing {
         sync_vec_model(&route_model, cells);
     }
@@ -864,6 +1283,7 @@ fn push_all(ui: &MainWindow) {
         ui.set_selected_eq_bus(eq.selected_bus);
         ui.set_selected_eq_band(eq.selected_band);
         ui.set_eq_curve(eq.curve);
+        ui.set_eq_curve_fill(eq.curve_fill);
         sync_vec_model(&eq.eq_model, eq.bands);
     }
 }
@@ -886,6 +1306,7 @@ fn install_tray_timer(
     ui: &MainWindow,
     tray: Rc<RefCell<Option<TrayState>>>,
     window_visible: Arc<AtomicBool>,
+    vis_notify: Arc<Notify>,
     allow_quit: Arc<AtomicBool>,
 ) -> Timer {
     let weak = ui.as_weak();
@@ -904,6 +1325,7 @@ fn install_tray_timer(
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == show_id {
                 window_visible.store(true, Ordering::Relaxed);
+                vis_notify.notify_one();
                 if let Some(win) = weak.upgrade() {
                     let _ = win.show();
                 }
@@ -954,6 +1376,24 @@ fn wire_callbacks(ui: &MainWindow, allow_quit: &Arc<AtomicBool>) {
     });
 
     let weak = ui.as_weak();
+    ui.on_open_bus_eq(move |bus_idx| {
+        with_state(|st| {
+            if let Ok(bus_u) = usize::try_from(bus_idx) {
+                if bus_u < st.profile.buses.len() {
+                    st.selected_eq_bus = bus_u;
+                    st.selected_eq_band = 0;
+                }
+            }
+            st.active_view = 3;
+            st.chrome_dirty = true;
+            st.eq_dirty = true;
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
     ui.on_toggle_sidebar(move || {
         with_state(|st| {
             st.sidebar_collapsed = !st.sidebar_collapsed;
@@ -984,8 +1424,91 @@ fn wire_callbacks(ui: &MainWindow, allow_quit: &Arc<AtomicBool>) {
         with_state(|st| st.send_cmd(IpcCommand::RunConnectivityTest));
     });
 
+    ui.on_run_acoustic_calibration(|| {
+        with_state(|st| {
+            if st.engine_status.calibration_active {
+                st.send_cmd(IpcCommand::CancelAcousticCalibration);
+            } else {
+                st.send_cmd(IpcCommand::StartAcousticCalibration {
+                    input_device_id: None,
+                });
+            }
+        });
+    });
+
     ui.on_set_intercept(|enabled| {
         with_state(|st| st.send_cmd(IpcCommand::SetInterceptDefault { enabled }));
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_master_gain(move |gain_db| {
+        with_state(|st| {
+            let clamped = gain_db.clamp(-24.0, 12.0);
+            st.master_gain_db = clamped;
+            st.profile.master_gain_db = clamped;
+            st.send_cmd(IpcCommand::SetMasterGain { gain_db: clamped });
+            st.chrome_dirty = true;
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_limiter(move |enabled| {
+        with_state(|st| {
+            st.limiter_enabled = enabled;
+            st.profile.limiter_enabled = enabled;
+            st.send_cmd(IpcCommand::SetLimiter { enabled });
+            st.chrome_dirty = true;
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_sample_rate(move |idx| {
+        let sr = match idx {
+            0 => 44_100,
+            2 => 96_000,
+            _ => 48_000,
+        };
+        with_state(|st| {
+            st.sample_rate = sr;
+            st.profile.sample_rate = sr;
+            let bs = st.profile.block_size;
+            st.chrome_dirty = true;
+            st.send_cmd(IpcCommand::SetStreamConfig {
+                sample_rate: sr,
+                block_size: bs,
+            });
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_buffer_size(move |idx| {
+        let bs = match idx {
+            0 => 256,
+            2 => 512,
+            3 => 1024,
+            _ => 480,
+        };
+        with_state(|st| {
+            st.profile.block_size = bs;
+            let sr = st.profile.sample_rate;
+            st.chrome_dirty = true;
+            st.send_cmd(IpcCommand::SetStreamConfig {
+                sample_rate: sr,
+                block_size: bs,
+            });
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
     });
 
     let weak = ui.as_weak();
@@ -995,7 +1518,7 @@ fn wire_callbacks(ui: &MainWindow, allow_quit: &Arc<AtomicBool>) {
                 let idx = st.profile.buses.len();
                 st.profile.buses.push(OutputBusProfile {
                     bus_index: idx,
-                    label: format!("Aux Out {}", idx + 1),
+                    label: format!("Channel {}", idx + 1),
                     device_id: String::new(),
                     device_channel: 0,
                     routes: vec![RouteConfig::new(InputChannel::MonoSum)],
@@ -1004,6 +1527,8 @@ fn wire_callbacks(ui: &MainWindow, allow_quit: &Arc<AtomicBool>) {
                     crossover_order: CrossoverOrder::Lr4,
                     crossover_freq_hz: 80.0,
                     delay_ms: 0.0,
+                    calibrated_os_latency_ms: 0.0,
+                    auto_sync: false,
                     gain_db: 0.0,
                     mute: false,
                     solo: false,
@@ -1012,6 +1537,62 @@ fn wire_callbacks(ui: &MainWindow, allow_quit: &Arc<AtomicBool>) {
                 st.chrome_dirty = true;
                 st.routing_dirty = true;
                 st.send_cmd(IpcCommand::SetProfile(st.profile.clone()));
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_remove_bus(move |bus_idx| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            // Protect the core 3 channels (0: Main L, 1: Main R, 2: Subwoofer)
+            if bus_u < 3 || st.profile.buses.len() <= 3 || bus_u >= st.profile.buses.len() {
+                return;
+            }
+            st.profile.buses.remove(bus_u);
+            for (i, bus) in st.profile.buses.iter_mut().enumerate() {
+                bus.bus_index = i;
+            }
+            if st.selected_eq_bus >= st.profile.buses.len() {
+                st.selected_eq_bus = st.profile.buses.len().saturating_sub(1);
+                st.selected_eq_band = 0;
+            }
+            if bus_u < st.peak_hold.len() {
+                st.peak_hold.remove(bus_u);
+            }
+            st.chrome_dirty = true;
+            st.routing_dirty = true;
+            st.eq_dirty = true;
+            st.send_cmd(IpcCommand::SetProfile(st.profile.clone()));
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_rename_bus(move |bus_idx, new_name| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            let trimmed = new_name.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(bus) = st.profile.buses.get_mut(bus_u) {
+                bus.label = trimmed.to_owned();
+                let config = bus.clone();
+                st.chrome_dirty = true;
+                st.send_cmd(IpcCommand::SetBusConfig {
+                    bus_index: bus_u,
+                    config,
+                });
             }
         });
         if let Some(win) = weak.upgrade() {
@@ -1138,7 +1719,7 @@ fn wire_output_level_callbacks(ui: &MainWindow) {
                 .iter()
                 .find(|d| d.id == device_id.as_str())
                 .map_or(2, |d| d.channels)
-                .clamp(2, 8);
+                .clamp(1, 8);
             let clamped_ch = (channel.max(0) as u16).min(max_ch.saturating_sub(1));
             let Some(bus) = st.profile.buses.get_mut(bus_u) else {
                 return;
@@ -1236,7 +1817,6 @@ fn wire_output_level_callbacks(ui: &MainWindow) {
 }
 
 fn wire_output_dsp_callbacks(ui: &MainWindow) {
-
     let weak = ui.as_weak();
     ui.on_set_delay(move |bus_idx, delay_ms| {
         with_state(|st| {
@@ -1249,6 +1829,25 @@ fn wire_output_dsp_callbacks(ui: &MainWindow) {
                 st.send_cmd(IpcCommand::SetDelay {
                     bus_index: bus_u,
                     delay_ms: clamped,
+                });
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_auto_sync(move |bus_idx, enabled| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            if let Some(bus) = st.profile.buses.get_mut(bus_u) {
+                bus.auto_sync = enabled;
+                st.send_cmd(IpcCommand::SetAutoSync {
+                    bus_index: bus_u,
+                    enabled,
                 });
             }
         });
@@ -1378,11 +1977,13 @@ fn main() -> Result<()> {
         .init();
 
     let window_visible = Arc::new(AtomicBool::new(true));
+    let vis_notify = Arc::new(Notify::new());
     let allow_quit = Arc::new(AtomicBool::new(false));
 
     let ui = MainWindow::new()?;
     let tray = Rc::new(RefCell::new(TrayState::try_new()));
-    let (ipc_tx, evt_rx) = spawn_ipc_worker(Arc::clone(&window_visible));
+    let (ipc_tx, evt_rx) =
+        spawn_ipc_worker(Arc::clone(&window_visible), Arc::clone(&vis_notify));
 
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(UiState::new(ipc_tx, &ui));
@@ -1395,6 +1996,7 @@ fn main() -> Result<()> {
         &ui,
         Rc::clone(&tray),
         Arc::clone(&window_visible),
+        Arc::clone(&vis_notify),
         Arc::clone(&allow_quit),
     );
 
