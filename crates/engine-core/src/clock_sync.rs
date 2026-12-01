@@ -1,20 +1,25 @@
 //! Master-vs-follower hardware clock-drift estimator using a Proportional-Integral
-//! (PI) controller monitoring each output device's SPSC ring-buffer fill watermark.
+//! (PI) controller monitoring total pipeline latency (SPSC ring fill + OS endpoint
+//! padding/stream latency + hardware `IAudioClock` drift & dropped/padded slip).
 //!
 //! Outputs a subtle resampling ratio (`1.0 ± 0.0005` by default, i.e. ±500 ppm)
 //! fed directly into `core_dsp::resampler::FractionalResampler` so heterogeneous
 //! audio hardware clocks stay locked indefinitely without audible pitch shift or
 //! buffer underruns/overruns.
 
-/// PI controller tracking ring-buffer watermark error and computing adaptive
+use crate::traits::OutputTimingSnapshot;
+
+/// PI controller tracking pipeline latency watermark error and computing adaptive
 /// fractional resampling ratios.
 ///
-/// Strictly zero-allocation inside [`DriftController::update`].
+/// Strictly zero-allocation inside [`DriftController::update`] and
+/// [`DriftController::update_pipeline`].
 #[derive(Debug, Clone)]
 pub struct DriftController {
     target_watermark: f64,
     base_target_watermark: f64,
     sample_rate: f64,
+    channels: usize,
     /// Proportional gain (ratio adjustment per sample of watermark error).
     kp: f64,
     /// Integral gain (ratio adjustment per accumulated sample-block error).
@@ -33,8 +38,25 @@ pub struct DriftController {
     prev_ratio: f64,
     /// Consecutive stable update ticks.
     stable_ticks: u32,
+    /// Total update ticks since creation or reset (enforces startup grace window).
+    update_ticks: u64,
     /// Number of underruns observed.
     underrun_events: u64,
+    /// Baseline OS endpoint padding + stream latency latched on first valid timing snapshot.
+    os_baseline_frames: f64,
+    os_baseline_initialized: bool,
+    /// Smoothed total pipeline latency in milliseconds (SPSC + OS buffer + stream latency).
+    smoothed_total_latency_ms: f64,
+    latency_ema_initialized: bool,
+    /// Signed frame-slip offset caused by zero-padded underruns or dropped overruns.
+    stall_offset_frames: f64,
+    /// Previous `IAudioClock::GetPosition` & QPC timestamp for hardware rate estimation.
+    prev_clock_pos: u64,
+    prev_clock_qpc_100ns: u64,
+    hw_clock_ppm: f64,
+    /// Cumulative zero-padded & overrun-dropped frames accounted for.
+    total_padded_frames: u64,
+    total_dropped_frames: u64,
 }
 
 impl DriftController {
@@ -44,6 +66,8 @@ impl DriftController {
     pub const DEFAULT_KI: f64 = 1.0e-8;
     /// Default maximum clock pull (`±500 ppm` = `±0.05%`, well below pitch perception threshold).
     pub const DEFAULT_MAX_ADJUSTMENT: f64 = 0.0005;
+    /// Startup ticks during which zero-fill does not ratchet `target_watermark` upward.
+    pub const STARTUP_GRACE_TICKS: u64 = 8;
 
     /// Construct a new PI drift controller targeting `target_watermark_samples` in the
     /// output SPSC ring buffer at `sample_rate` Hz.
@@ -54,6 +78,7 @@ impl DriftController {
             target_watermark: target,
             base_target_watermark: target,
             sample_rate: f64::from(sample_rate.max(8000.0)),
+            channels: 1,
             kp: Self::DEFAULT_KP,
             ki: Self::DEFAULT_KI,
             ema_alpha: 0.15,
@@ -64,7 +89,18 @@ impl DriftController {
             last_ratio: 1.0,
             prev_ratio: 1.0,
             stable_ticks: 0,
+            update_ticks: 0,
             underrun_events: 0,
+            os_baseline_frames: 0.0,
+            os_baseline_initialized: false,
+            smoothed_total_latency_ms: 0.0,
+            latency_ema_initialized: false,
+            stall_offset_frames: 0.0,
+            prev_clock_pos: 0,
+            prev_clock_qpc_100ns: 0,
+            hw_clock_ppm: 0.0,
+            total_padded_frames: 0,
+            total_dropped_frames: 0,
         }
     }
 
@@ -72,9 +108,12 @@ impl DriftController {
     /// wired DACs, `50.0` ms for Bluetooth A2DP).
     #[must_use]
     pub fn from_latency_ms(target_latency_ms: f32, sample_rate: f32, channels: u16) -> Self {
+        let ch = usize::from(channels.max(1));
         let frames = ((target_latency_ms.max(2.0) * 0.001) * sample_rate).round() as usize;
-        let samples = frames * usize::from(channels.max(1));
-        Self::new(samples, sample_rate)
+        let samples = frames * ch;
+        let mut ctrl = Self::new(samples, sample_rate);
+        ctrl.channels = ch;
+        ctrl
     }
 
     /// Tune proportional and integral controller gains.
@@ -97,47 +136,130 @@ impl DriftController {
 
     /// Reset integrator and filter history (e.g., after a device reconnect).
     pub fn reset(&mut self) {
+        self.target_watermark = self.base_target_watermark;
         self.smoothed_fill = self.target_watermark;
         self.ema_initialized = false;
         self.integral = 0.0;
         self.last_ratio = 1.0;
         self.prev_ratio = 1.0;
         self.stable_ticks = 0;
+        self.update_ticks = 0;
+        self.os_baseline_frames = 0.0;
+        self.os_baseline_initialized = false;
+        self.smoothed_total_latency_ms = 0.0;
+        self.latency_ema_initialized = false;
+        self.stall_offset_frames = 0.0;
+        self.prev_clock_pos = 0;
+        self.prev_clock_qpc_100ns = 0;
+        self.hw_clock_ppm = 0.0;
     }
 
     /// Update the PI controller with the current SPSC ring-buffer fill level (in samples)
     /// and return the new resampling ratio (`output_rate / input_rate`).
     ///
-    /// Convention for `FractionalResampler`:
-    /// - When ring buffer is **draining** (`fill < target`, meaning follower clock is faster
-    ///   than master), `error = target - fill > 0`, so `ratio > 1.0` produces slightly *more*
-    ///   samples per master block to keep the buffer filled.
-    /// - When ring buffer is **filling up** (`fill > target`, meaning follower clock is slower
-    ///   than master), `error = target - fill < 0`, so `ratio < 1.0` produces slightly *fewer*
-    ///   samples per master block to drain excess latency.
-    ///
     /// Zero heap allocations.
     pub fn update(&mut self, current_fill_level: usize) -> f64 {
-        let fill = current_fill_level as f64;
+        let ch = self.channels.max(1);
+        self.update_pipeline(
+            current_fill_level,
+            ch,
+            &OutputTimingSnapshot::default(),
+            0,
+            0,
+        )
+    }
 
-        // Detect hard underrun and gently raise safety watermark (up to 2x base).
-        if current_fill_level == 0 {
+    /// Update the PI controller using the full audio pipeline state:
+    /// - SPSC ring-buffer fill level (`spsc_fill_samples`)
+    /// - OS render padding & stream latency (`IAudioClient::GetCurrentPadding` & `GetStreamLatency`)
+    /// - Hardware sample clock rate (`IAudioClock::GetPosition` / `GetFrequency` vs QPC)
+    /// - Exact zero-padded & overrun-dropped frames (`delta_padded_frames`, `delta_dropped_frames`)
+    ///
+    /// Zero heap allocations.
+    pub fn update_pipeline(
+        &mut self,
+        spsc_fill_samples: usize,
+        channels: usize,
+        timing: &OutputTimingSnapshot,
+        delta_padded_frames: u64,
+        delta_dropped_frames: u64,
+    ) -> f64 {
+        let ch = channels.max(1);
+        let ch_f64 = ch as f64;
+        self.channels = ch;
+
+        self.total_padded_frames = self.total_padded_frames.saturating_add(delta_padded_frames);
+        self.total_dropped_frames = self.total_dropped_frames.saturating_add(delta_dropped_frames);
+
+        // Only count & ratchet underruns after the startup grace window so empty initial
+        // ticks never permanently inflate target_watermark.
+        if spsc_fill_samples == 0 {
             self.underrun_events += 1;
-            let raised = (self.target_watermark * 1.1).min(self.base_target_watermark * 2.0);
-            self.target_watermark = raised;
+            if self.update_ticks >= Self::STARTUP_GRACE_TICKS {
+                let raised = (self.target_watermark * 1.1).min(self.base_target_watermark * 2.0);
+                self.target_watermark = raised;
+            }
+        }
+        self.update_ticks = self.update_ticks.saturating_add(1);
+
+        let spsc_frames = spsc_fill_samples as f64 / ch_f64;
+        let os_frames = if timing.valid {
+            let stream_frames =
+                f64::from(timing.stream_latency_ms.max(0.0)) * 0.001 * self.sample_rate;
+            f64::from(timing.os_padding_frames) + stream_frames
+        } else {
+            0.0
+        };
+
+        if timing.valid && !self.os_baseline_initialized {
+            self.os_baseline_frames = os_frames;
+            self.os_baseline_initialized = true;
         }
 
-        // Exponentially smooth raw fill level to reject single-quantum OS jitter.
-        if !self.ema_initialized {
-            self.smoothed_fill = fill;
-            self.ema_initialized = true;
+        let total_pipeline_frames = spsc_frames + os_frames;
+        let instant_latency_ms = (total_pipeline_frames / self.sample_rate) * 1000.0;
+        if self.latency_ema_initialized {
+            self.smoothed_total_latency_ms =
+                0.10 * instant_latency_ms + 0.90 * self.smoothed_total_latency_ms;
         } else {
+            self.smoothed_total_latency_ms = instant_latency_ms;
+            self.latency_ema_initialized = true;
+        }
+
+        self.update_hw_clock_ppm(timing);
+
+        // Account for exact frame slips (padded silence pushes follower ahead, dropped overrun frames
+        // leave follower behind), then gently damp as the PI controller absorbs the offset.
+        let base_frames = self.base_target_watermark / ch_f64;
+        if delta_padded_frames > 0 || delta_dropped_frames > 0 {
+            let net_slip = delta_padded_frames as f64 - delta_dropped_frames as f64;
+            self.stall_offset_frames =
+                (self.stall_offset_frames + net_slip).clamp(-base_frames, base_frames);
+        }
+        self.stall_offset_frames *= 0.985;
+        if self.stall_offset_frames.abs() < 1e-3 {
+            self.stall_offset_frames = 0.0;
+        }
+
+        // Drive the EMA & PI loop on total pipeline level (SPSC + OS delta relative to latched baseline).
+        let os_delta_samples = if timing.valid && self.os_baseline_initialized {
+            (os_frames - self.os_baseline_frames) * ch_f64
+        } else {
+            0.0
+        };
+        let effective_fill = (spsc_fill_samples as f64 + os_delta_samples).max(0.0);
+
+        if self.ema_initialized {
             self.smoothed_fill =
-                self.ema_alpha * fill + (1.0 - self.ema_alpha) * self.smoothed_fill;
+                self.ema_alpha * effective_fill + (1.0 - self.ema_alpha) * self.smoothed_fill;
+        } else {
+            self.smoothed_fill = effective_fill;
+            self.ema_initialized = true;
         }
 
         // Positive error => buffer below target => need higher ratio (> 1.0) to produce more samples.
-        let error = self.target_watermark - self.smoothed_fill;
+        let error =
+            self.target_watermark - self.smoothed_fill + (self.stall_offset_frames * ch_f64);
 
         // Anti-windup: clamp integral contribution within ±max_adjustment.
         let max_integral = if self.ki > 0.0 {
@@ -159,9 +281,52 @@ impl DriftController {
             self.stable_ticks = 0;
         }
 
+        // Smoothly decay any ratcheted safety watermark back down to base once lock is stable,
+        // slew-limiting the step so the resulting proportional delta stays < 0.25 ppm/block.
+        if self.is_stable() && self.target_watermark > self.base_target_watermark {
+            let slew_cap = if self.kp > 1.0e-9 {
+                0.25e-6 / self.kp
+            } else {
+                2.0
+            };
+            let step = (self.base_target_watermark * 0.002)
+                .min(slew_cap)
+                .max(0.25);
+            self.target_watermark = (self.target_watermark - step).max(self.base_target_watermark);
+        }
+
         self.prev_ratio = self.last_ratio;
         self.last_ratio = ratio;
         ratio
+    }
+
+    /// Estimate hardware crystal drift from `IAudioClock::GetPosition` vs QPC when available.
+    fn update_hw_clock_ppm(&mut self, timing: &OutputTimingSnapshot) {
+        if !timing.valid || timing.clock_frequency == 0 || timing.clock_qpc_100ns == 0 {
+            return;
+        }
+        if self.prev_clock_qpc_100ns > 0
+            && timing.clock_qpc_100ns > self.prev_clock_qpc_100ns
+            && timing.clock_position >= self.prev_clock_pos
+        {
+            let dt_sec =
+                (timing.clock_qpc_100ns - self.prev_clock_qpc_100ns) as f64 / 10_000_000.0;
+            if dt_sec >= 0.05 {
+                let dp = (timing.clock_position - self.prev_clock_pos) as f64;
+                let measured_hz = dp / dt_sec;
+                let ppm = ((measured_hz - timing.clock_frequency as f64)
+                    / timing.clock_frequency as f64)
+                    * 1_000_000.0;
+                if ppm.is_finite() && ppm.abs() < 10_000.0 {
+                    self.hw_clock_ppm = 0.2 * ppm + 0.8 * self.hw_clock_ppm;
+                }
+                self.prev_clock_pos = timing.clock_position;
+                self.prev_clock_qpc_100ns = timing.clock_qpc_100ns;
+            }
+        } else {
+            self.prev_clock_pos = timing.clock_position;
+            self.prev_clock_qpc_100ns = timing.clock_qpc_100ns;
+        }
     }
 
     /// Current resampling ratio (`1.0` = nominal).
@@ -178,11 +343,32 @@ impl DriftController {
         (self.last_ratio - 1.0) * 1_000_000.0
     }
 
+    /// Measured end-to-end pipeline latency (SPSC + OS padding + stream latency) in ms.
+    #[inline]
+    #[must_use]
+    pub fn measured_latency_ms(&self) -> f32 {
+        self.smoothed_total_latency_ms as f32
+    }
+
+    /// Hardware sample-clock offset estimated from `IAudioClock::GetPosition` vs QPC in ppm.
+    #[inline]
+    #[must_use]
+    pub fn hw_clock_ppm(&self) -> f64 {
+        self.hw_clock_ppm
+    }
+
     /// Target watermark in samples.
     #[inline]
     #[must_use]
     pub fn target_watermark(&self) -> f64 {
         self.target_watermark
+    }
+
+    /// Baseline target watermark in samples before any temporary underrun ratcheting.
+    #[inline]
+    #[must_use]
+    pub fn base_target_watermark(&self) -> f64 {
+        self.base_target_watermark
     }
 
     /// Sample rate configured for this controller.
@@ -205,6 +391,14 @@ impl DriftController {
     #[must_use]
     pub fn underrun_events(&self) -> u64 {
         self.underrun_events
+    }
+
+    /// Cumulative zero-padded + overrun-dropped frames accounted for by this controller.
+    #[inline]
+    #[must_use]
+    pub fn total_dropped_and_padded_frames(&self) -> u64 {
+        self.total_padded_frames
+            .saturating_add(self.total_dropped_frames)
     }
 }
 
@@ -258,7 +452,7 @@ mod tests {
         for _ in 0..10_000 {
             let r = ctrl.update(50_000);
             assert!(
-                r >= 0.9995 - 1e-12 && r <= 1.0005 + 1e-12,
+                (0.9995 - 1e-12..=1.0005 + 1e-12).contains(&r),
                 "ratio out of bounds: {r}"
             );
         }
@@ -268,5 +462,85 @@ mod tests {
             let _ = ctrl.update(100);
         }
         assert!(ctrl.current_ratio() > 1.0, "anti-windup failed to recover");
+    }
+
+    #[test]
+    fn startup_grace_ignores_zero_fill_then_decays_post_warmup_ratchet() {
+        let mut ctrl = DriftController::from_latency_ms(10.0, 48_000.0, 2);
+        let base = ctrl.base_target_watermark();
+        assert!((ctrl.target_watermark() - base).abs() < 1e-6);
+
+        // Startup zero-fill ticks within STARTUP_GRACE_TICKS must NOT permanently inflate watermark.
+        for _ in 0..DriftController::STARTUP_GRACE_TICKS {
+            let _ = ctrl.update(0);
+        }
+        assert!(
+            (ctrl.target_watermark() - base).abs() < 1e-6,
+            "target_watermark should not ratchet during startup grace"
+        );
+
+        // Post-grace underrun raises watermark safely.
+        let _ = ctrl.update(0);
+        assert!(ctrl.target_watermark() > base);
+
+        // Sustained stability decays watermark cleanly back to base_target_watermark.
+        for _ in 0..1000 {
+            let target_now = ctrl.target_watermark().round() as usize;
+            let _ = ctrl.update(target_now);
+        }
+        assert!(
+            (ctrl.target_watermark() - base).abs() <= 1.0,
+            "target_watermark failed to decay back to base: {} vs {base}",
+            ctrl.target_watermark()
+        );
+    }
+
+    #[test]
+    fn pipeline_update_tracks_os_latency_slips_and_hw_clock_ppm() {
+        let mut ctrl = DriftController::from_latency_ms(10.0, 48_000.0, 2);
+
+        // Simulate 10 ms SPSC (480 frames) + 10 ms OS padding (480 frames) + 5 ms stream latency = 25 ms total.
+        // Plus a +100 ppm hardware clock rate on IAudioClock.
+        for i in 0..40 {
+            let qpc = 1_000_000_u64 + (i as u64) * 1_000_000; // 100 ms steps
+            let pos = (i as u64) * 4800 + (i as u64) / 2; // ~+104 ppm above 48000 Hz
+            let timing = OutputTimingSnapshot {
+                os_padding_frames: 480,
+                os_buffer_frames: 960,
+                stream_latency_ms: 5.0,
+                clock_position: pos,
+                clock_frequency: 48_000,
+                clock_qpc_100ns: qpc,
+                zero_padded_frames: 0,
+                valid: true,
+            };
+            let _ = ctrl.update_pipeline(960, 2, &timing, 0, 0);
+        }
+
+        assert!(
+            (ctrl.measured_latency_ms() - 25.0).abs() < 0.5,
+            "expected ~25.0 ms pipeline latency, got {}",
+            ctrl.measured_latency_ms()
+        );
+        assert!(
+            ctrl.hw_clock_ppm() > 50.0 && ctrl.hw_clock_ppm() < 150.0,
+            "expected hw_clock_ppm near +104 ppm, got {}",
+            ctrl.hw_clock_ppm()
+        );
+
+        // Feed padded frames and verify slip compensation nudges ratio > 1.0.
+        let timing = OutputTimingSnapshot {
+            os_padding_frames: 480,
+            os_buffer_frames: 960,
+            stream_latency_ms: 5.0,
+            clock_position: 40 * 4800,
+            clock_frequency: 48_000,
+            clock_qpc_100ns: 1_000_000 + 40 * 1_000_000,
+            zero_padded_frames: 120,
+            valid: true,
+        };
+        let ratio = ctrl.update_pipeline(960, 2, &timing, 120, 0);
+        assert!(ratio > 1.0, "expected ratio > 1.0 after padded frames slip");
+        assert_eq!(ctrl.total_dropped_and_padded_frames(), 120);
     }
 }

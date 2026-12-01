@@ -29,6 +29,12 @@ pub struct OutputBusProfile {
     pub mute: bool,
     pub solo: bool,
     pub phase_invert: bool,
+    /// Enable per-channel drift-lock resampling & cross-output alignment (opt-in to save CPU).
+    #[serde(default)]
+    pub auto_sync: bool,
+    /// Baseline OS/wireless latency measured by Acoustic Calibration Mode (ms).
+    #[serde(default)]
+    pub calibrated_os_latency_ms: f32,
 }
 
 impl OutputBusProfile {
@@ -75,14 +81,22 @@ impl OutputBusProfile {
     }
 }
 
-/// Top-level serializable SoundMaster engine profile.
+/// Top-level serializable `SoundMaster` engine profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineProfile {
     pub name: String,
     pub sample_rate: u32,
     pub block_size: u32,
     pub virtual_input_pattern: String,
+    #[serde(default)]
+    pub master_gain_db: f32,
+    #[serde(default = "default_limiter_enabled")]
+    pub limiter_enabled: bool,
     pub buses: Vec<OutputBusProfile>,
+}
+
+const fn default_limiter_enabled() -> bool {
+    true
 }
 
 impl Default for EngineProfile {
@@ -103,6 +117,8 @@ impl EngineProfile {
             sample_rate: 48_000,
             block_size: 480,
             virtual_input_pattern: "SoundMaster Virtual".to_string(),
+            master_gain_db: 0.0,
+            limiter_enabled: true,
             buses: vec![
                 OutputBusProfile {
                     bus_index: 0,
@@ -119,6 +135,8 @@ impl EngineProfile {
                     mute: false,
                     solo: false,
                     phase_invert: false,
+                    auto_sync: false,
+                    calibrated_os_latency_ms: 0.0,
                 },
                 OutputBusProfile {
                     bus_index: 1,
@@ -135,6 +153,8 @@ impl EngineProfile {
                     mute: false,
                     solo: false,
                     phase_invert: false,
+                    auto_sync: false,
+                    calibrated_os_latency_ms: 0.0,
                 },
                 OutputBusProfile {
                     bus_index: 2,
@@ -151,6 +171,8 @@ impl EngineProfile {
                     mute: false,
                     solo: false,
                     phase_invert: false,
+                    auto_sync: false,
+                    calibrated_os_latency_ms: 0.0,
                 },
             ],
         }
@@ -177,10 +199,17 @@ impl EngineProfile {
                 device_id: b.device_id.clone(),
                 device_channel: b.device_channel,
                 active: !b.device_id.is_empty(),
+                auto_sync: b.auto_sync,
+                calibrated_os_latency_ms: b.calibrated_os_latency_ms,
             })
             .collect();
 
-        DspGraphConfig { generation, buses }
+        DspGraphConfig {
+            generation,
+            master_gain_db: self.master_gain_db.clamp(-60.0, 24.0),
+            limiter_enabled: self.limiter_enabled,
+            buses,
+        }
     }
 
     /// Serialize to pretty TOML.
@@ -402,5 +431,33 @@ mod tests {
 
         assert_eq!(cfg.buses[2].device_id, "");
         assert!(!cfg.buses[2].active);
+    }
+
+    #[test]
+    fn old_toml_profile_without_auto_sync_loads_with_false() {
+        let mut p = EngineProfile::default_profile();
+        p.buses[0].device_id = "dac-1".to_string();
+        let toml_full = p.to_toml_string().expect("serialize");
+        let old_toml: String = toml_full
+            .lines()
+            .filter(|line| {
+                let t = line.trim_start();
+                !t.starts_with("auto_sync")
+                    && !t.starts_with("calibrated_os_latency_ms")
+                    && !t.starts_with("master_gain_db")
+                    && !t.starts_with("limiter_enabled")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!old_toml.contains("auto_sync"));
+
+        let parsed = EngineProfile::from_toml_str(&old_toml).expect("parse legacy TOML");
+        assert_eq!(parsed.master_gain_db, 0.0);
+        assert!(parsed.limiter_enabled);
+        assert!(parsed.buses.iter().all(|b| !b.auto_sync));
+        assert!(parsed
+            .buses
+            .iter()
+            .all(|b| b.calibrated_os_latency_ms == 0.0));
     }
 }

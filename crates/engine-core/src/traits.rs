@@ -90,13 +90,40 @@ pub trait AudioBackend: Send + Sync {
     fn name(&self) -> &str;
 }
 
-/// Platform device enumerator for playback endpoints.
+/// Hardware render buffer & OS audio clock telemetry snapshot reported by an
+/// [`AudioOutputStream`] for pipeline-wide drift-lock & latency measurement.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OutputTimingSnapshot {
+    /// Queued frames currently buffered inside the OS render endpoint (`GetCurrentPadding`).
+    pub os_padding_frames: u32,
+    /// Total hardware/endpoint buffer capacity in frames (`GetBufferSize`).
+    pub os_buffer_frames: u32,
+    /// Endpoint stream latency reported by the OS in milliseconds (`GetStreamLatency`).
+    pub stream_latency_ms: f32,
+    /// Raw hardware stream position from `IAudioClock::GetPosition`.
+    pub clock_position: u64,
+    /// Raw hardware clock tick frequency from `IAudioClock::GetFrequency`.
+    pub clock_frequency: u64,
+    /// QPC timestamp in 100-ns units paired with `clock_position`.
+    pub clock_qpc_100ns: u64,
+    /// Cumulative zero-padded frames inserted on render underruns.
+    pub zero_padded_frames: u64,
+    /// True once the render thread has populated valid OS buffer/clock data.
+    pub valid: bool,
+}
+
+/// Platform device enumerator for playback and capture endpoints.
 pub trait DeviceEnumerator: Send + Sync {
     /// Enumerate all active render (playback) endpoints.
     fn enumerate_outputs(&self) -> anyhow::Result<Vec<DeviceInfo>>;
 
     /// Query the OS default render endpoint, if one exists.
     fn default_output(&self) -> anyhow::Result<Option<DeviceInfo>>;
+
+    /// Enumerate active capture (microphone/line-in) endpoints for acoustic calibration.
+    fn enumerate_inputs(&self) -> anyhow::Result<Vec<DeviceInfo>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Listener notified asynchronously when OS audio devices are plugged, unplugged,
@@ -117,6 +144,14 @@ pub trait AudioOutputStream: Send {
     /// Cumulative number of buffer underruns observed by the render callback.
     fn underrun_count(&self) -> u64 {
         0
+    }
+    /// Cumulative zero-padded frames submitted during partial or full underruns.
+    fn zero_padded_frames(&self) -> u64 {
+        0
+    }
+    /// Live OS endpoint buffer & hardware clock snapshot for drift-lock telemetry.
+    fn timing_snapshot(&self) -> OutputTimingSnapshot {
+        OutputTimingSnapshot::default()
     }
     /// Cumulative audio frames successfully submitted to the OS render endpoint.
     fn rendered_frames(&self) -> u64 {
@@ -181,6 +216,35 @@ pub struct BusTelemetry {
     pub delay_samples: u32,
     /// Cumulative render underrun count.
     pub underruns: u64,
+    /// Live measured end-to-end pipeline latency (SPSC + OS buffer + stream + bus delay) in ms.
+    #[serde(default)]
+    pub measured_latency_ms: f32,
+    /// Dynamic cross-output alignment delay currently applied in ms.
+    #[serde(default)]
+    pub auto_align_delay_ms: f32,
+    /// Cumulative dropped/zero-padded frames on this sink.
+    #[serde(default)]
+    pub dropped_frames: u64,
+    /// True when `auto_sync` is enabled and the PI drift controller has locked onto the clock.
+    #[serde(default)]
+    pub sync_locked: bool,
+}
+
+/// Summary of an acoustically calibrated output endpoint's baseline latency.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationResultEntry {
+    pub device_id: String,
+    pub device_name: String,
+    pub measured_latency_ms: f32,
+    pub applied_delay_ms: f32,
+}
+
+/// Live post-DSP audio waveform envelope & 28-band log-frequency spectrum snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisualizerData {
+    pub wave_upper: Vec<f32>,
+    pub wave_lower: Vec<f32>,
+    pub spectrum: Vec<f32>,
 }
 
 /// Live capture, interception, and connectivity status reported by the daemon.
@@ -206,6 +270,12 @@ pub struct EngineStatus {
     pub render_frames: u64,
     /// True while the built-in L/R connectivity test tone is playing.
     pub test_tone_active: bool,
+    /// True while acoustic mic/loopback latency calibration is in progress.
+    #[serde(default)]
+    pub calibration_active: bool,
+    /// Human-readable status or latest summary from acoustic calibration.
+    #[serde(default)]
+    pub calibration_status: String,
     /// Latest capture or initialization error, if any.
     pub last_error: Option<String>,
 }
@@ -223,6 +293,8 @@ impl Default for EngineStatus {
             active_sinks: 0,
             render_frames: 0,
             test_tone_active: false,
+            calibration_active: false,
+            calibration_status: String::new(),
             last_error: None,
         }
     }
@@ -233,6 +305,7 @@ impl Default for EngineStatus {
 pub enum IpcCommand {
     Ping,
     GetDevices,
+    GetInputDevices,
     GetProfile,
     SetProfile(EngineProfile),
     SetBusConfig {
@@ -250,6 +323,10 @@ pub enum IpcCommand {
     SetDelay {
         bus_index: usize,
         delay_ms: f32,
+    },
+    SetAutoSync {
+        bus_index: usize,
+        enabled: bool,
     },
     SetCrossover {
         bus_index: usize,
@@ -269,9 +346,24 @@ pub enum IpcCommand {
         bus_index: usize,
         gain_db: f32,
     },
+    SetMasterGain {
+        gain_db: f32,
+    },
+    SetLimiter {
+        enabled: bool,
+    },
+    SetStreamConfig {
+        sample_rate: u32,
+        block_size: u32,
+    },
     GetTelemetry,
+    GetVisualizer,
     GetStatus,
     RunConnectivityTest,
+    StartAcousticCalibration {
+        input_device_id: Option<String>,
+    },
+    CancelAcousticCalibration,
     SetInterceptDefault {
         enabled: bool,
     },
@@ -291,6 +383,7 @@ pub enum IpcResponse {
     Devices(Vec<DeviceInfo>),
     Profile(EngineProfile),
     Telemetry(Vec<BusTelemetry>),
+    Visualizer(VisualizerData),
     Status(EngineStatus),
     Profiles(Vec<String>),
     Ok,
