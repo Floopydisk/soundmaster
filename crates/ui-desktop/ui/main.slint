@@ -141,6 +141,7 @@ export component MainWindow inherits Window {
     callback set-phase(int, bool);
     callback set-delay(int, float);
     callback set-auto-sync(int, bool);
+    callback set-exclusive-mode(int, bool);
     callback set-crossover(int, int, int, float);
     callback select-eq-bus(int);
     callback select-eq-band(int);
@@ -551,6 +552,7 @@ export component MainWindow inherits Window {
                         set-crossover(b, m, o, f) => { root.set-crossover(b, m, o, f); }
                         set-route(b, s, a) => { root.set-route(b, s, a); }
                         set-auto-sync(b, en) => { root.set-auto-sync(b, en); }
+                        set-exclusive-mode(b, en) => { root.set-exclusive-mode(b, en); }
                         open-eq(b) => { root.open-bus-eq(b); }
                         set-master-gain(g) => { root.set-master-gain(g); }
                         set-intercept(e) => { root.set-intercept(e); }
