@@ -53,6 +53,10 @@ mod backend_impl {
         fn default_output(&self) -> Result<Option<DeviceInfo>> {
             self.enumerator.default_output()
         }
+
+        fn enumerate_inputs(&self) -> Result<Vec<DeviceInfo>> {
+            self.enumerator.enumerate_captures()
+        }
     }
 
     impl StreamFactory for WindowsBackend {

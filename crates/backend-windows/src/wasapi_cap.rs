@@ -648,3 +648,119 @@ impl Drop for WasapiLoopbackCapture {
         let _ = self.stop();
     }
 }
+
+/// Record mono-summed `f32` audio for Acoustic Calibration Mode from either an explicit
+/// `eCapture` device ID or the OS default capture (microphone) endpoint.
+///
+/// Updates `recorded_frames_counter` after every captured packet so the calibration
+/// coordinator knows the exact sample index at which the test chirp was triggered.
+pub fn record_calibration_input(
+    capture_device_id: Option<&str>,
+    sample_rate: u32,
+    duration_ms: u32,
+    recorded_frames_counter: &AtomicU64,
+    cancel: &AtomicBool,
+) -> Result<(Vec<f32>, String)> {
+    use crate::enumerator::create_enumerator;
+    use windows::Win32::Media::Audio::{eCapture, eConsole};
+
+    let _com = ComGuard::init_mta()?;
+    let enumerator = create_enumerator()?;
+
+    let device = if let Some(id) = capture_device_id.filter(|s| !s.is_empty()) {
+        find_imm_device(id)?
+    } else {
+        unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
+            .context("no default Windows capture (microphone) endpoint found for calibration")?
+    };
+
+    let dev_name = crate::enumerator::inspect_device(&device, None)
+        .map_or_else(|_| "Default Microphone".to_string(), |d| d.name);
+
+    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .context("IAudioClient activation failed for calibration input")?;
+
+    let cfg = StreamConfig {
+        sample_rate,
+        channels: 1,
+        buffer_size: 480,
+        exclusive_mode: false,
+    };
+
+    let (active_fmt, event_guard) =
+        initialize_capture_client(&client, &cfg, CaptureStreamKind::NativeCapture)?;
+    let capture_client: IAudioCaptureClient =
+        unsafe { client.GetService() }.context("GetService::<IAudioCaptureClient> failed")?;
+
+    let target_frames = ((u64::from(duration_ms.max(100)) * u64::from(sample_rate)) / 1000) as usize;
+    let mut recorded = Vec::with_capacity(target_frames + 1024);
+
+    unsafe { client.Start() }.context("IAudioClient::Start failed for calibration input")?;
+
+    let deadline = Instant::now() + Duration::from_millis(u64::from(duration_ms) + 800);
+    while recorded.len() < target_frames
+        && !cancel.load(Ordering::Acquire)
+        && Instant::now() < deadline
+    {
+        if let Some(ev) = &event_guard {
+            let wait = unsafe { WaitForSingleObject(ev.0, 50) };
+            if wait != WAIT_OBJECT_0 {
+                continue;
+            }
+        } else {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        loop {
+            let Ok(packet_frames) = (unsafe { capture_client.GetNextPacketSize() }) else {
+                break;
+            };
+            if packet_frames == 0 {
+                break;
+            }
+
+            let mut data_ptr: *mut u8 = std::ptr::null_mut();
+            let mut num_frames: u32 = 0;
+            let mut buffer_flags: u32 = 0;
+            if unsafe {
+                capture_client.GetBuffer(
+                    &mut data_ptr,
+                    &mut num_frames,
+                    &mut buffer_flags,
+                    None,
+                    None,
+                )
+            }
+            .is_err()
+            {
+                break;
+            }
+
+            let frames_in = num_frames as usize;
+            let is_silent = (buffer_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
+            if frames_in > 0 {
+                if is_silent || data_ptr.is_null() {
+                    recorded.resize(recorded.len() + frames_in, 0.0);
+                } else {
+                    let ch_count = active_fmt.src_channels.max(1);
+                    for f in 0..frames_in {
+                        let mut sum = 0.0_f32;
+                        for ch in 0..ch_count {
+                            sum += unsafe { read_capture_sample(data_ptr, f, ch, active_fmt) };
+                        }
+                        recorded.push(sum / ch_count as f32);
+                    }
+                }
+                recorded_frames_counter.store(recorded.len() as u64, Ordering::Release);
+            }
+
+            let _ = unsafe { capture_client.ReleaseBuffer(num_frames) };
+            if recorded.len() >= target_frames {
+                break;
+            }
+        }
+    }
+
+    let _ = unsafe { client.Stop() };
+    Ok((recorded, dev_name))
+}
