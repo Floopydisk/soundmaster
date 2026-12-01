@@ -4,13 +4,23 @@ export struct DeviceEntry {
     id: string,
     name: string,
     channels: int,
+    sample-rate: int,
     is-default: bool,
+    device-type: int, // 0=Speakers, 1=Headphones, 2=Hdmi, 3=Bluetooth, 4=UsbDac, 5=Virtual, 6=Unknown
+}
+
+export struct MiniEqNode {
+    x: float,
+    y: float,
+    enabled: bool,
 }
 
 export struct BusStripData {
     bus-index: int,
     label: string,
     device-id: string,
+    device-name: string,
+    device-type: int,
     device-index: int,
     device-channel: int,
     max-channels: int,
@@ -30,6 +40,22 @@ export struct BusStripData {
     buffer-fill-pct: float,
     underruns: int,
     route-count: int,
+    // Direct virtual source toggles for the 5 routing pills on each channel card
+    route-l: bool,
+    route-r: bool,
+    route-lr: bool,
+    route-diff: bool,
+    route-sub: bool,
+    // Pre-computed mini EQ curve (1000x1000 viewbox, +/-15 dB) & band nodes
+    mini-eq-curve: string,
+    mini-eq-fill: string,
+    mini-eq-nodes: [MiniEqNode],
+    // Phase 5: per-channel Auto-Sync & Drift-Lock telemetry
+    auto-sync: bool,
+    measured-latency-ms: float,
+    auto-align-delay-ms: float,
+    sync-locked: bool,
+    dropped-frames: int,
 }
 
 export struct RouteCellData {

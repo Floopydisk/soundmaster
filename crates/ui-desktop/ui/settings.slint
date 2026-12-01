@@ -1,0 +1,240 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { DarkSelect, GlassPanel, PillButton, StatusBadge, SurfaceCard } from "widgets.slint";
+
+export component SettingsView inherits ScrollView {
+    in property <bool> connected;
+    in property <string> backend-name;
+    in property <string> sample-rate-text;
+    in property <string> status-line;
+    in property <string> profile-name;
+    in-out property <string> save-name-input;
+    in property <[string]> saved-profiles;
+    in property <int> active-profile-index: -1;
+
+    callback save-profile(string);
+    callback load-profile(string);
+    callback reconnect();
+    callback refresh-devices();
+    callback quit-app();
+
+    VerticalLayout {
+        spacing: 12px;
+        alignment: start;
+
+        // Profile Management Card
+        GlassPanel {
+            panel-padding: 16px;
+            panel-spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "Profiles & Presets";
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: Theme.text;
+                    }
+                    Text {
+                        text: "Save and switch complete routing, EQ, crossover, and delay configurations";
+                        font-size: 12px;
+                        color: Theme.text-dim;
+                    }
+                }
+
+                StatusBadge {
+                    text: "ACTIVE: " + root.profile-name;
+                    tone: "accent";
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+
+                LineEdit {
+                    width: 220px;
+                    height: 32px;
+                    text <=> root.save-name-input;
+                    placeholder-text: "Profile name";
+                }
+
+                PillButton {
+                    text: "Save Profile";
+                    tone: "accent";
+                    active: true;
+                    enabled: root.save-name-input != "";
+                    clicked => { root.save-profile(root.save-name-input); }
+                }
+
+                Rectangle { width: 12px; }
+
+                Text {
+                    text: "Load saved:";
+                    font-size: 12px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
+                }
+
+                DarkSelect {
+                    width: 200px;
+                    height: 32px;
+                    model: root.saved-profiles;
+                    current-index: root.active-profile-index;
+                    placeholder: "Select profile...";
+                    selected(idx) => {
+                        if idx >= 0 && idx < root.saved-profiles.length {
+                            root.load-profile(root.saved-profiles[idx]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Engine & Daemon Control Card
+        GlassPanel {
+            panel-padding: 16px;
+            panel-spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "Audio Engine & Daemon";
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: Theme.text;
+                    }
+                    Text {
+                        text: "Local IPC connection to soundmaster-daemon";
+                        font-size: 12px;
+                        color: Theme.text-dim;
+                    }
+                }
+
+                StatusBadge {
+                    text: root.connected ? "ENGINE RUNNING" : "ENGINE OFFLINE";
+                    tone: root.connected ? "ok" : "warn";
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+
+                SurfaceCard {
+                    horizontal-stretch: 1;
+                    card-padding: 10px;
+                    card-spacing: 4px;
+                    Text { text: "BACKEND"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+                    Text { text: root.backend-name; font-family: Theme.font-mono; font-size: 13px; font-weight: 700; color: Theme.text; }
+                }
+
+                SurfaceCard {
+                    horizontal-stretch: 1;
+                    card-padding: 10px;
+                    card-spacing: 4px;
+                    Text { text: "SAMPLE RATE"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+                    Text { text: root.sample-rate-text + " · 32-bit float"; font-family: Theme.font-mono; font-size: 13px; font-weight: 700; color: Theme.accent-bright; }
+                }
+
+                SurfaceCard {
+                    horizontal-stretch: 1.4;
+                    card-padding: 10px;
+                    card-spacing: 4px;
+                    Text { text: "STATUS"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+                    Text { text: root.status-line; font-size: 12px; color: Theme.text-secondary; overflow: elide; }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                PillButton {
+                    text: "Reconnect Daemon";
+                    tone: "accent";
+                    clicked => { root.reconnect(); }
+                }
+                PillButton {
+                    text: "Refresh Audio Devices";
+                    tone: "info";
+                    clicked => { root.refresh-devices(); }
+                }
+                PillButton {
+                    text: "Quit SoundMaster UI";
+                    tone: "error";
+                    clicked => { root.quit-app(); }
+                }
+            }
+
+            Text {
+                text: "Closing the window minimizes SoundMaster to the system tray (~0% CPU) while audio routing continues uninterrupted.";
+                font-size: 11.5px;
+                color: Theme.text-muted;
+            }
+        }
+    }
+}
+
+export component AboutView inherits VerticalLayout {
+    in property <string> backend-name;
+    in property <string> sample-rate-text;
+
+    alignment: start;
+    spacing: 12px;
+
+    GlassPanel {
+        panel-padding: 24px;
+        panel-spacing: 14px;
+
+        HorizontalLayout {
+            spacing: 16px;
+            alignment: start;
+
+            Image {
+                width: 64px;
+                height: 64px;
+                source: @image-url("../../assets/icon.png");
+            }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 4px;
+
+                Text {
+                    text: "SoundMaster";
+                    font-size: 22px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+                Text {
+                    text: "Virtual Audio Router, Multi-Bus Mixer & Real-Time DSP Control Room";
+                    font-size: 13px;
+                    color: Theme.text-secondary;
+                }
+                Text {
+                    text: "v0.1.0 · Backend: " + root.backend-name + " · " + root.sample-rate-text + " · 32-bit float";
+                    font-family: Theme.font-mono;
+                    font-size: 11.5px;
+                    color: Theme.accent-bright;
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.border; }
+
+        Text {
+            text: "SoundMaster routes system audio through lock-free ring buffers to multiple physical audio endpoints with independent routing matrices, 5-band parametric EQ, Linkwitz-Riley crossovers, microsecond delay alignment, and automatic hardware clock-drift compensation.";
+            font-size: 12.5px;
+            color: Theme.text-dim;
+            wrap: word-wrap;
+        }
+    }
+}

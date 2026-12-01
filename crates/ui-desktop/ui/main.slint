@@ -1,21 +1,55 @@
 import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { BusStripData, DeviceEntry, EqBandData, RouteCellData } from "types.slint";
-import { IconButton, NavItem, PillButton, StatusBadge } from "widgets.slint";
-import { DashboardView } from "dashboard.slint";
+import { BusStripData, DeviceEntry, EqBandData, MiniEqNode, RouteCellData } from "types.slint";
+import { HorizontalSlider, SidebarNavItem, SvgIconButton } from "widgets.slint";
+import { MixerView } from "mixer.slint";
 import { RoutingView } from "routing.slint";
-import { OutputsView } from "outputs.slint";
+import { DevicesView } from "devices.slint";
 import { EqView } from "eq.slint";
+import { AboutView, SettingsView } from "settings.slint";
 
-export { DeviceEntry, BusStripData, RouteCellData, EqBandData }
+export { DeviceEntry, BusStripData, RouteCellData, EqBandData, MiniEqNode }
+
+component TitlebarButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> danger: false;
+    callback clicked();
+
+    width: 36px;
+    height: 28px;
+    border-radius: 7px;
+    background: ta.pressed ? (root.danger ? #E03E3ECC : #243642) :
+        ta.has-hover ? (root.danger ? #E03E3E88 : #182630) : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+
+    animate background { duration: 110ms; }
+
+    Image {
+        width: 13px;
+        height: 13px;
+        source: root.icon;
+        colorize: ta.has-hover ? #FFFFFF : Theme.text-secondary;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
 
 export component MainWindow inherits Window {
     title: "SoundMaster — Virtual Audio Router & DSP";
     icon: @image-url("../../assets/icon.png");
-    preferred-width: 1120px;
-    preferred-height: 680px;
-    min-width: 840px;
-    min-height: 520px;
+    no-frame: true;
+    resize-border-width: 6px;
+    preferred-width: 1280px;
+    preferred-height: 756px;
+    min-width: 980px;
+    min-height: 640px;
     default-font-family: "Segoe UI";
     background: Theme.bg-base;
 
@@ -27,18 +61,35 @@ export component MainWindow inherits Window {
     in property <bool> connected: false;
     in property <string> backend-name: "standalone-preview";
     in property <string> sample-rate-text: "48 kHz";
+    in property <int> sample-rate-index: 1;
+    in property <int> buffer-size-index: 1;
     in property <string> status-line: "Connecting to soundmaster-daemon...";
-    in property <string> section-title: "Dashboard";
-    in-out property <int> active-view: 0;
+    in property <string> section-title: "Mixer";
+    in-out property <int> active-view: 0; // 0=Mixer, 1=Routing, 2=Devices, 3=EQ, 4=Settings, 5=About
     in-out property <bool> sidebar-collapsed: false;
 
-    // Dashboard / profile / engine status
+    // Master / visualizer / global controls
+    in property <image> waveform-image;
+    in property <float> master-gain-db: 0.0;
+    in property <bool> limiter-enabled: true;
+    in property <[float]> spectrum-bars: [
+        0.10, 0.14, 0.22, 0.34, 0.45, 0.56, 0.50, 0.42, 0.62, 0.54,
+        0.40, 0.48, 0.58, 0.52, 0.46, 0.64, 0.58, 0.50, 0.62, 0.55,
+        0.44, 0.36, 0.30, 0.24, 0.18, 0.14, 0.10, 0.08
+    ];
+    in property <string> latency-text: "10.0 ms";
+    in property <string> latency-sparkline: "";
+    in property <string> latency-sparkline-fill: "";
+
+    // Profile / engine diagnostics
     in-out property <string> save-name-input: "default";
     in property <string> profile-name: "default";
     in property <[string]> saved-profiles: ["default"];
     in property <int> active-profile-index: 0;
     in property <int> signal-path: 0;
     in property <bool> test-tone-active: false;
+    in property <bool> calibration-active: false;
+    in property <string> calibration-status: "";
     in property <string> capture-device-name: "";
     in property <string> capture-mode: "";
     in property <bool> intercepting-default: false;
@@ -58,6 +109,7 @@ export component MainWindow inherits Window {
     in property <[RouteCellData]> route-cells;
     in property <[EqBandData]> eq-bands;
     in property <string> eq-curve: "";
+    in property <string> eq-curve-fill: "";
     in property <int> selected-eq-bus: 0;
     in property <int> selected-eq-band: 0;
 
@@ -70,8 +122,15 @@ export component MainWindow inherits Window {
     callback save-profile(string);
     callback load-profile(string);
     callback run-test-tone();
+    callback run-acoustic-calibration();
     callback set-intercept(bool);
+    callback set-master-gain(float);
+    callback set-limiter(bool);
+    callback set-sample-rate(int);
+    callback set-buffer-size(int);
     callback add-bus();
+    callback remove-bus(int);
+    callback rename-bus(int, string);
     callback set-route(int, int, bool);
     callback set-route-gain(int, int, float);
     callback set-route-phase(int, int, bool);
@@ -81,295 +140,559 @@ export component MainWindow inherits Window {
     callback set-solo(int, bool);
     callback set-phase(int, bool);
     callback set-delay(int, float);
+    callback set-auto-sync(int, bool);
     callback set-crossover(int, int, int, float);
     callback select-eq-bus(int);
     callback select-eq-band(int);
     callback set-eq-band(int, int, bool, int, float, float, float);
     callback flatten-eq(int);
+    callback open-bus-eq(int);
 
-    VerticalLayout {
-        spacing: 0px;
+    // Ambient Aurora Backdrop (replace crates/assets/aurora-bg.svg or PNG anytime)
+    Image {
+        width: 100%;
+        height: 100%;
+        source: @image-url("../../assets/aurora-bg.svg");
+        image-fit: cover;
+    }
 
-        // Top Bar
+    // Subtle frameless window outer bezel
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-width: root.maximized ? 0px : 1px;
+        border-color: #1A343B;
+        background: transparent;
+    }
+
+    // Main Application Shell
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 12px;
+
+        // === LEFT NAVIGATION SIDEBAR ===
         Rectangle {
-            height: 54px;
-            background: #0E141C;
+            width: 186px;
+            background: Theme.bg-sidebar;
             border-width: 1px;
-            border-color: Theme.border-subtle;
+            border-color: #1A2C33;
+            border-radius: 16px;
 
-            HorizontalLayout {
-                padding-left: 16px;
-                padding-right: 16px;
-                spacing: 12px;
+            VerticalLayout {
+                padding-top: 16px;
+                padding-bottom: 14px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 6px;
 
-                HorizontalLayout {
-                    spacing: 10px;
-                    alignment: start;
+                // Draggable Brand Logo + Title Header
+                Rectangle {
+                    height: 106px;
+                    background: transparent;
 
-                    Text {
-                        text: root.connected ? "◈" : "◇";
-                        font-size: 23px;
-                        font-weight: 700;
-                        color: Theme.accent;
-                        vertical-alignment: center;
+                    WindowMoveArea {
+                        TouchArea {
+                            double-clicked => { root.maximized = !root.maximized; }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 8px;
+
+                            Image {
+                                width: 54px;
+                                height: 54px;
+                                source: @image-url("../../assets/icon.png");
+                                x: (parent.width - self.width) / 2;
+                            }
+
+                            Text {
+                                text: "SoundMaster";
+                                font-size: 18px;
+                                font-weight: 700;
+                                letter-spacing: 0.3px;
+                                color: #FFFFFF;
+                                horizontal-alignment: center;
+                            }
+                        }
                     }
+                }
+
+                // Navigation items
+                nav-mixer := SidebarNavItem {
+                    icon: @image-url("../../assets/icons/mixer.svg");
+                    label: "Mixer";
+                    active: root.active-view == 0;
+                    clicked => { root.navigate(0); }
+                }
+
+                nav-devices := SidebarNavItem {
+                    icon: @image-url("../../assets/icons/devices.svg");
+                    label: "Device Manager";
+                    active: root.active-view == 2;
+                    clicked => { root.navigate(2); }
+                }
+
+                nav-routing := SidebarNavItem {
+                    icon: @image-url("../../assets/icons/routing.svg");
+                    label: "Routing Matrix";
+                    active: root.active-view == 1;
+                    clicked => { root.navigate(1); }
+                }
+
+                nav-settings := SidebarNavItem {
+                    icon: @image-url("../../assets/icons/settings.svg");
+                    label: "Settings";
+                    active: root.active-view == 4;
+                    clicked => { root.navigate(4); }
+                }
+
+                nav-about := SidebarNavItem {
+                    icon: @image-url("../../assets/icons/about.svg");
+                    label: "About";
+                    active: root.active-view == 5;
+                    clicked => { root.navigate(5); }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                // Bottom Engine Status Pill Card
+                Rectangle {
+                    height: 58px;
+                    border-radius: 11px;
+                    background: eng-ta.pressed ? #1A2B34F0 :
+                        eng-ta.has-hover ? #131F26F0 : #0D151BE6;
+                    border-width: 1px;
+                    border-color: root.connected ? #1B3635 : Theme.warn.with-alpha(0.45);
 
                     VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 10px;
                         alignment: center;
-                        spacing: 1px;
-                        Text {
-                            text: "SOUNDMASTER";
-                            font-size: 15px;
-                            font-weight: 700;
-                            letter-spacing: 0.7px;
-                            color: Theme.text;
+                        spacing: 4px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            Rectangle {
+                                width: 9px;
+                                height: 9px;
+                                border-radius: 5px;
+                                background: root.connected ? Theme.ok : Theme.warn;
+                                drop-shadow-blur: 8px;
+                                drop-shadow-color: (root.connected ? Theme.ok : Theme.warn).with-alpha(0.75);
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            Text {
+                                text: root.connected ? "Engine Running" : "Engine Offline";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
                         }
+
                         Text {
-                            text: "AUDIO CONTROL ROOM";
-                            font-size: 10px;
-                            font-weight: 600;
-                            letter-spacing: 0.9px;
-                            color: Theme.text-muted;
+                            text: root.connected ? (root.sample-rate-text + " • 32 bit") : "Click to reconnect";
+                            font-family: Theme.font-mono;
+                            font-size: 10.5px;
+                            color: root.connected ? Theme.text-dim : Theme.warn;
                         }
                     }
 
-                    Rectangle {
-                        width: 1px;
-                        height: 26px;
-                        background: Theme.border;
-                        y: (parent.height - self.height) / 2;
-                    }
-
-                    Text {
-                        text: root.section-title;
-                        font-size: 15px;
-                        font-weight: 600;
-                        color: #B9CBD7;
-                        vertical-alignment: center;
+                    eng-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if root.connected {
+                                root.navigate(2);
+                            } else {
+                                root.reconnect();
+                            }
+                        }
                     }
                 }
+            }
+        }
 
-                Rectangle { horizontal-stretch: 1; }
+        // === RIGHT MAIN CONTENT AREA ===
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 8px;
+
+            // Custom Frameless Titlebar Strip (WindowMoveArea + - / □ / × controls matching mockup)
+            Rectangle {
+                height: 30px;
+                background: transparent;
 
                 HorizontalLayout {
-                    spacing: 10px;
-                    alignment: end;
-                    padding-top: 12px;
-                    padding-bottom: 12px;
+                    spacing: 4px;
 
-                    Text {
-                        text: root.sample-rate-text;
-                        font-family: Theme.font-mono;
-                        font-size: 12px;
-                        color: Theme.text-dim;
-                        vertical-alignment: center;
+                    // Draggable title region
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 30px;
+                        background: transparent;
+
+                        WindowMoveArea {
+                            TouchArea {
+                                double-clicked => { root.maximized = !root.maximized; }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                spacing: 10px;
+                                alignment: start;
+
+                                Text {
+                                    text: root.section-title;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    letter-spacing: 0.4px;
+                                    color: Theme.text-dim;
+                                    vertical-alignment: center;
+                                }
+
+                                Text {
+                                    text: "•";
+                                    font-size: 11px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+
+                                Text {
+                                    text: root.status-line;
+                                    font-size: 11px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
                     }
 
-                    StatusBadge {
-                        text: root.connected ? "ENGINE ONLINE" : "ENGINE OFFLINE";
-                        tone: root.connected ? "ok" : "warn";
+                    // Window control buttons (- □ ×)
+                    TitlebarButton {
+                        icon: @image-url("../../assets/icons/minimize.svg");
+                        label: "Minimize";
+                        clicked => { root.minimized = true; }
                     }
 
-                    IconButton {
-                        glyph: "↻";
-                        tooltip: "Refresh audio devices";
-                        clicked => { root.refresh-devices(); }
+                    TitlebarButton {
+                        icon: root.maximized ?
+                            @image-url("../../assets/icons/restore.svg") :
+                            @image-url("../../assets/icons/maximize.svg");
+                        label: root.maximized ? "Restore" : "Maximize";
+                        clicked => { root.maximized = !root.maximized; }
                     }
 
-                    PillButton {
-                        text: "Reconnect";
-                        height: 28px;
-                        clicked => { root.reconnect(); }
-                    }
-
-                    IconButton {
-                        glyph: "×";
-                        tooltip: "Quit SoundMaster UI";
-                        clicked => { root.quit-app(); }
+                    TitlebarButton {
+                        icon: @image-url("../../assets/icons/close.svg");
+                        label: "Minimize to tray";
+                        danger: true;
+                        clicked => { root.close(); }
                     }
                 }
             }
-        }
 
-        // Body: Sidebar + Content Area
-        HorizontalLayout {
-            vertical-stretch: 1;
-            spacing: 0px;
-
-            // Left Sidebar
+            // Top Dual-Layer Waveform Banner + Transport + Master Volume
             Rectangle {
-                width: root.sidebar-collapsed ? 58px : 202px;
-                background: #0D131A;
+                height: 74px;
+                border-radius: 15px;
+                background: #0A1318D8;
                 border-width: 1px;
-                border-color: Theme.border-subtle;
+                border-color: #1B3338;
 
-                VerticalLayout {
-                    padding: 10px;
-                    spacing: 6px;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 16px;
+                    spacing: 14px;
 
-                    PillButton {
-                        text: root.sidebar-collapsed ? "›" : "‹  Collapse";
-                        clicked => { root.toggle-sidebar(); }
-                    }
+                    // Circular glowing Play/Pause (Connectivity Test / Active Engine indicator) button
+                    Rectangle {
+                        width: 46px;
+                        height: 46px;
+                        border-radius: 23px;
+                        y: (parent.height - self.height) / 2;
+                        background: play-ta.pressed ?
+                            @linear-gradient(145deg, #2AD69F 0%, #157E62 100%) :
+                            play-ta.has-hover ?
+                            @linear-gradient(145deg, #25B889 0%, #11644E 100%) :
+                            @linear-gradient(145deg, #1A8F6B 0%, #0E4D3E 100%);
+                        border-width: 1.5px;
+                        border-color: root.test-tone-active ? Theme.warn : Theme.accent-bright;
+                        drop-shadow-blur: 14px;
+                        drop-shadow-color: (root.test-tone-active ? Theme.warn : Theme.accent).with-alpha(0.5);
 
-                    Rectangle { height: 8px; }
-
-                    NavItem {
-                        glyph: "◌";
-                        label: "Dashboard";
-                        active: root.active-view == 0;
-                        collapsed: root.sidebar-collapsed;
-                        clicked => { root.navigate(0); }
-                    }
-                    NavItem {
-                        glyph: "⌘";
-                        label: "Routing";
-                        active: root.active-view == 1;
-                        collapsed: root.sidebar-collapsed;
-                        clicked => { root.navigate(1); }
-                    }
-                    NavItem {
-                        glyph: "▥";
-                        label: "Outputs";
-                        active: root.active-view == 2;
-                        collapsed: root.sidebar-collapsed;
-                        clicked => { root.navigate(2); }
-                    }
-                    NavItem {
-                        glyph: "⌁";
-                        label: "Parametric EQ";
-                        active: root.active-view == 3;
-                        collapsed: root.sidebar-collapsed;
-                        clicked => { root.navigate(3); }
-                    }
-
-                    Rectangle { vertical-stretch: 1; }
-
-                    if !root.sidebar-collapsed : VerticalLayout {
-                        spacing: 4px;
-                        Rectangle { height: 1px; background: Theme.border-subtle; }
-                        Rectangle { height: 4px; }
-                        Text {
-                            text: root.connected ? "DAEMON CONNECTED" : "DAEMON UNAVAILABLE";
-                            font-size: 11px;
-                            font-weight: 700;
-                            color: root.connected ? Theme.ok : Theme.warn;
+                        Image {
+                            width: 19px;
+                            height: 19px;
+                            source: root.signal-path == 2 || root.test-tone-active ?
+                                @image-url("../../assets/icons/pause.svg") :
+                                @image-url("../../assets/icons/play.svg");
+                            colorize: #FFFFFF;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
                         }
-                        Text {
-                            text: root.backend-name;
-                            font-family: Theme.font-mono;
-                            font-size: 11px;
-                            color: Theme.text-muted;
-                            overflow: elide;
+
+                        play-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.run-test-tone(); }
+                        }
+                    }
+
+                    // Live Dual-Layer Emerald/Gold Waveform Visualizer
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 54px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 8px;
+                        background: transparent;
+                        clip: true;
+
+                        Image {
+                            width: 100%;
+                            height: 100%;
+                            source: root.waveform-image;
+                            image-fit: fill;
+                        }
+                    }
+
+                    // Right Master Volume Controls + dB Pill
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 10px;
+
+                        Image {
+                            width: 17px;
+                            height: 17px;
+                            source: @image-url("../../assets/icons/speaker.svg");
+                            colorize: Theme.text-secondary;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        HorizontalSlider {
+                            width: 112px;
+                            value: root.master-gain-db;
+                            minimum: -24.0;
+                            maximum: 12.0;
+                            default-value: 0.0;
+                            accent: Theme.accent;
+                            y: (parent.height - self.height) / 2;
+                            changed(v) => { root.set-master-gain(v); }
+                            reset => { root.set-master-gain(0.0); }
+                        }
+
+                        // Dark dB readout pill
+                        Rectangle {
+                            width: 68px;
+                            height: 28px;
+                            border-radius: 8px;
+                            background: #10181F;
+                            border-width: 1px;
+                            border-color: #21323C;
+                            y: (parent.height - self.height) / 2;
+
+                            Text {
+                                text: (root.master-gain-db > 0.05 ? "+" : "") + (Math.round(root.master-gain-db * 10.0) / 10.0) + " dB";
+                                font-family: Theme.font-mono;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
                         }
                     }
                 }
             }
 
-            // Content Viewport
-            Rectangle {
-                horizontal-stretch: 1;
-                vertical-stretch: 1;
-                background: Theme.bg-base;
-
-                if root.active-view == 0 : DashboardView {
-                    width: parent.width;
-                    height: parent.height;
-                    connected: root.connected;
-                    sample-rate-text: root.sample-rate-text;
-                    bus-count: root.bus-count;
-                    profile-name: root.profile-name;
-                    save-name-input <=> root.save-name-input;
-                    saved-profiles: root.saved-profiles;
-                    active-profile-index: root.active-profile-index;
-                    signal-path: root.signal-path;
-                    test-tone-active: root.test-tone-active;
-                    capture-device-name: root.capture-device-name;
-                    capture-mode: root.capture-mode;
-                    intercepting-default: root.intercepting-default;
-                    previous-default-device: root.previous-default-device;
-                    capture-frames: root.capture-frames;
-                    non-silent-frames: root.non-silent-frames;
-                    active-sinks: root.active-sinks;
-                    render-frames: root.render-frames;
-                    last-error: root.last-error;
-                    bus-strips: root.bus-strips;
-                    save-profile(n) => { root.save-profile(n); }
-                    load-profile(n) => { root.load-profile(n); }
-                    run-test-tone => { root.run-test-tone(); }
-                    set-intercept(e) => { root.set-intercept(e); }
-                    reconnect => { root.reconnect(); }
-                }
-
-                if root.active-view == 1 : RoutingView {
-                    width: parent.width;
-                    height: parent.height;
-                    bus-count: root.bus-count;
-                    bus-labels: root.bus-labels;
-                    route-cells: root.route-cells;
-                    add-bus => { root.add-bus(); }
-                    set-route(b, s, a) => { root.set-route(b, s, a); }
-                    set-route-gain(b, s, g) => { root.set-route-gain(b, s, g); }
-                    set-route-phase(b, s, p) => { root.set-route-phase(b, s, p); }
-                }
-
-                if root.active-view == 2 : OutputsView {
-                    width: parent.width;
-                    height: parent.height;
-                    bus-strips: root.bus-strips;
-                    bus-count: root.bus-count;
-                    devices: root.devices;
-                    device-names: root.device-names;
-                    set-bus-device(b, d, c) => { root.set-bus-device(b, d, c); }
-                    set-gain(b, g) => { root.set-gain(b, g); }
-                    set-mute(b, m) => { root.set-mute(b, m); }
-                    set-solo(b, s) => { root.set-solo(b, s); }
-                    set-phase(b, p) => { root.set-phase(b, p); }
-                    set-delay(b, d) => { root.set-delay(b, d); }
-                    set-crossover(b, m, o, f) => { root.set-crossover(b, m, o, f); }
-                }
-
-                if root.active-view == 3 : EqView {
-                    width: parent.width;
-                    height: parent.height;
-                    bus-count: root.bus-count;
-                    bus-labels: root.bus-labels;
-                    selected-eq-bus: root.selected-eq-bus;
-                    selected-eq-band: root.selected-eq-band;
-                    eq-bands: root.eq-bands;
-                    eq-curve: root.eq-curve;
-                    select-eq-bus(b) => { root.select-eq-bus(b); }
-                    select-eq-band(idx) => { root.select-eq-band(idx); }
-                    set-eq-band(b, idx, en, ft, f, g, q) => { root.set-eq-band(b, idx, en, ft, f, g, q); }
-                    flatten-eq(b) => { root.flatten-eq(b); }
-                }
-            }
-        }
-
-        // Bottom Status Bar
-        Rectangle {
-            height: 28px;
-            background: #0C1117;
-            border-width: 1px;
-            border-color: Theme.border-subtle;
-
+            // Main Workspace + Right Edge Quick Tool Dock
             HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                alignment: space-between;
+                vertical-stretch: 1;
+                spacing: 10px;
 
-                Text {
-                    text: root.status-line;
-                    font-size: 11px;
-                    color: Theme.text-dim;
-                    vertical-alignment: center;
+                // Active View Viewport
+                Rectangle {
+                    horizontal-stretch: 1;
+                    vertical-stretch: 1;
+                    background: transparent;
+
+                    if root.active-view == 0 : MixerView {
+                        width: parent.width;
+                        height: parent.height;
+                        connected: root.connected;
+                        profile-name: root.profile-name;
+                        sample-rate-text: root.sample-rate-text;
+                        sample-rate-index: root.sample-rate-index;
+                        buffer-size-index: root.buffer-size-index;
+                        master-gain-db: root.master-gain-db;
+                        intercepting-default: root.intercepting-default;
+                        capture-mode: root.capture-mode;
+                        limiter-enabled: root.limiter-enabled;
+                        latency-text: root.latency-text;
+                        latency-sparkline: root.latency-sparkline;
+                        latency-sparkline-fill: root.latency-sparkline-fill;
+                        spectrum-bars: root.spectrum-bars;
+                        bus-strips: root.bus-strips;
+                        bus-count: root.bus-count;
+                        devices: root.devices;
+                        device-names: root.device-names;
+                        add-bus => { root.add-bus(); }
+                        remove-bus(b) => { root.remove-bus(b); }
+                        rename-bus(b, name) => { root.rename-bus(b, name); }
+                        set-bus-device(b, d, c) => { root.set-bus-device(b, d, c); }
+                        set-gain(b, g) => { root.set-gain(b, g); }
+                        set-mute(b, m) => { root.set-mute(b, m); }
+                        set-solo(b, s) => { root.set-solo(b, s); }
+                        set-phase(b, p) => { root.set-phase(b, p); }
+                        set-delay(b, d) => { root.set-delay(b, d); }
+                        set-crossover(b, m, o, f) => { root.set-crossover(b, m, o, f); }
+                        set-route(b, s, a) => { root.set-route(b, s, a); }
+                        set-auto-sync(b, en) => { root.set-auto-sync(b, en); }
+                        open-eq(b) => { root.open-bus-eq(b); }
+                        set-master-gain(g) => { root.set-master-gain(g); }
+                        set-intercept(e) => { root.set-intercept(e); }
+                        set-limiter(e) => { root.set-limiter(e); }
+                        set-sample-rate(i) => { root.set-sample-rate(i); }
+                        set-buffer-size(i) => { root.set-buffer-size(i); }
+                    }
+
+                    if root.active-view == 1 : RoutingView {
+                        width: parent.width;
+                        height: parent.height;
+                        bus-count: root.bus-count;
+                        bus-labels: root.bus-labels;
+                        route-cells: root.route-cells;
+                        add-bus => { root.add-bus(); }
+                        set-route(b, s, a) => { root.set-route(b, s, a); }
+                        set-route-gain(b, s, g) => { root.set-route-gain(b, s, g); }
+                        set-route-phase(b, s, p) => { root.set-route-phase(b, s, p); }
+                    }
+
+                    if root.active-view == 2 : DevicesView {
+                        width: parent.width;
+                        height: parent.height;
+                        connected: root.connected;
+                        backend-name: root.backend-name;
+                        sample-rate-text: root.sample-rate-text;
+                        signal-path: root.signal-path;
+                        test-tone-active: root.test-tone-active;
+                        calibration-active: root.calibration-active;
+                        calibration-status: root.calibration-status;
+                        capture-device-name: root.capture-device-name;
+                        capture-mode: root.capture-mode;
+                        intercepting-default: root.intercepting-default;
+                        previous-default-device: root.previous-default-device;
+                        capture-frames: root.capture-frames;
+                        non-silent-frames: root.non-silent-frames;
+                        active-sinks: root.active-sinks;
+                        render-frames: root.render-frames;
+                        last-error: root.last-error;
+                        devices: root.devices;
+                        bus-strips: root.bus-strips;
+                        refresh-devices => { root.refresh-devices(); }
+                        run-test-tone => { root.run-test-tone(); }
+                        run-acoustic-calibration => { root.run-acoustic-calibration(); }
+                        set-intercept(e) => { root.set-intercept(e); }
+                        reconnect => { root.reconnect(); }
+                    }
+
+                    if root.active-view == 3 : EqView {
+                        width: parent.width;
+                        height: parent.height;
+                        bus-count: root.bus-count;
+                        bus-labels: root.bus-labels;
+                        selected-eq-bus: root.selected-eq-bus;
+                        selected-eq-band: root.selected-eq-band;
+                        eq-bands: root.eq-bands;
+                        eq-curve: root.eq-curve;
+                        eq-curve-fill: root.eq-curve-fill;
+                        select-eq-bus(b) => { root.select-eq-bus(b); }
+                        select-eq-band(idx) => { root.select-eq-band(idx); }
+                        set-eq-band(b, idx, en, ft, f, g, q) => { root.set-eq-band(b, idx, en, ft, f, g, q); }
+                        flatten-eq(b) => { root.flatten-eq(b); }
+                        back-to-mixer => { root.navigate(0); }
+                    }
+
+                    if root.active-view == 4 : SettingsView {
+                        width: parent.width;
+                        height: parent.height;
+                        connected: root.connected;
+                        backend-name: root.backend-name;
+                        sample-rate-text: root.sample-rate-text;
+                        status-line: root.status-line;
+                        profile-name: root.profile-name;
+                        save-name-input <=> root.save-name-input;
+                        saved-profiles: root.saved-profiles;
+                        active-profile-index: root.active-profile-index;
+                        save-profile(n) => { root.save-profile(n); }
+                        load-profile(n) => { root.load-profile(n); }
+                        reconnect => { root.reconnect(); }
+                        refresh-devices => { root.refresh-devices(); }
+                        quit-app => { root.quit-app(); }
+                    }
+
+                    if root.active-view == 5 : AboutView {
+                        width: parent.width;
+                        height: parent.height;
+                        backend-name: root.backend-name;
+                        sample-rate-text: root.sample-rate-text;
+                    }
                 }
 
-                Text {
-                    text: "Closing window minimizes to tray · Audio daemon runs independently";
-                    font-size: 11px;
-                    color: Theme.text-muted;
-                    vertical-alignment: center;
+                // Right-Edge Quick-Action Dock (Parametric EQ, Routing, Diagnostics)
+                VerticalLayout {
+                    width: 42px;
+                    padding-top: 38px;
+                    spacing: 12px;
+                    alignment: start;
+
+                    dock-eq := SvgIconButton {
+                        width: 40px;
+                        height: 40px;
+                        icon: @image-url("../../assets/icons/eq-sliders.svg");
+                        tooltip: "Parametric EQ";
+                        active: root.active-view == 3;
+                        clicked => {
+                            if root.active-view == 3 {
+                                root.navigate(0);
+                            } else {
+                                root.navigate(3);
+                            }
+                        }
+                    }
+
+                    dock-routing := SvgIconButton {
+                        width: 40px;
+                        height: 40px;
+                        icon: @image-url("../../assets/icons/spectrum.svg");
+                        tooltip: "Routing Matrix";
+                        active: root.active-view == 1;
+                        clicked => {
+                            if root.active-view == 1 {
+                                root.navigate(0);
+                            } else {
+                                root.navigate(1);
+                            }
+                        }
+                    }
+
+                    dock-devices := SvgIconButton {
+                        width: 40px;
+                        height: 40px;
+                        icon: @image-url("../../assets/icons/waveform.svg");
+                        tooltip: "Audio Interception & Devices";
+                        active: root.active-view == 2;
+                        clicked => {
+                            if root.active-view == 2 {
+                                root.navigate(0);
+                            } else {
+                                root.navigate(2);
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -1,48 +1,90 @@
-// SoundMaster Control-Room Dark Theme
+// SoundMaster Obsidian-Emerald Modern Theme (AuraSplit-inspired aesthetic)
 
 export global Theme {
-    // Surface palette
-    out property <color> bg-base: #0A0E13;
-    out property <color> bg-card: #131B25;
-    out property <color> bg-inset: #0D141C;
-    out property <color> bg-hover: #1B2734;
-    out property <color> bg-control: #1C2632;
-    out property <color> border: #2B3D4B;
-    out property <color> border-subtle: #1E2C38;
+    // Deep void & glass-panel surfaces
+    out property <color> bg-base: #060B0E;
+    out property <color> bg-sidebar: #0A1116E8;
+    out property <color> bg-panel: #0B1217D4;
+    out property <color> bg-card: #10171EE0;
+    out property <color> bg-card-hover: #141E27EA;
+    out property <color> bg-inset: #0B1015E8;
+    out property <color> bg-control: #151E26;
+    out property <color> bg-control-hover: #1C2833;
+    out property <color> bg-popup: #0E151CF6;
 
-    // Accents & semantic tones
-    out property <color> accent: #24CAE8;
-    out property <color> accent-soft: #24CAE829;
-    out property <color> accent-dim: #0D8BA8;
-    out property <color> ok: #32D69A;
-    out property <color> ok-soft: #32D69A24;
-    out property <color> warn: #F5AB42;
-    out property <color> warn-soft: #F5AB4224;
-    out property <color> error: #EF4444;
-    out property <color> error-soft: #EF444424;
+    // Borders
+    out property <color> border: #1E2E37;
+    out property <color> border-subtle: #16232B;
+    out property <color> border-bright: #2B424D;
+    out property <color> border-emerald: #1FE09E59;
+
+    // Primary emerald-mint accent & semantic tones
+    out property <color> accent: #1FE09E;
+    out property <color> accent-bright: #3CF5B5;
+    out property <color> accent-soft: #1FE09E29;
+    out property <color> accent-dim: #108C66;
+
+    out property <color> ok: #1FE09E;
+    out property <color> ok-soft: #1FE09E24;
+    out property <color> warn: #F5B02E;
+    out property <color> warn-soft: #F5B02E24;
+    out property <color> error: #F05252;
+    out property <color> error-soft: #F0525224;
+    out property <color> info: #279DF8;
+    out property <color> info-soft: #279DF824;
+
+    // Per-channel signature accents (matching reference design)
+    out property <color> ch-0: #1FE09E; // Emerald Mint
+    out property <color> ch-1: #279DF8; // Electric Blue
+    out property <color> ch-2: #F5B02E; // Warm Amber Gold
+    out property <color> ch-3: #9E63F5; // Vivid Violet
+    out property <color> ch-4: #F45F7C; // Coral Rose
+    out property <color> ch-5: #22D3EE; // Bright Cyan
+    out property <color> ch-6: #A3E635; // Neon Lime
+    out property <color> ch-7: #FB923C; // Tangerine
 
     // Typography colors
-    out property <color> text: #D7E3EC;
-    out property <color> text-dim: #8A9AA8;
-    out property <color> text-muted: #5C6B78;
+    out property <color> text: #ECF4F8;
+    out property <color> text-secondary: #B4C5D0;
+    out property <color> text-dim: #7C919E;
+    out property <color> text-muted: #4E626F;
 
     // Radii
-    out property <length> radius-sm: 4px;
+    out property <length> radius-xs: 4px;
+    out property <length> radius-sm: 6px;
     out property <length> radius-md: 8px;
     out property <length> radius-lg: 12px;
+    out property <length> radius-xl: 14px;
 
     // Fonts
     out property <string> font-mono: "Consolas";
 
-    // Normalize dB (-60 .. 0 dB) into 0.0 .. 1.0 for meters and faders
+    // Normalize dB (-60 .. 0 dB) into 0.0 .. 1.0 for meters
     public pure function db-to-norm(db: float) -> float {
         return Math.clamp((db + 60.0) / 60.0, 0.0, 1.0);
+    }
+
+    // Normalize fader gain (-60 .. +12 dB) into 0.0 .. 1.0
+    public pure function gain-to-norm(db: float) -> float {
+        return Math.clamp((db + 60.0) / 72.0, 0.0, 1.0);
+    }
+
+    public pure function channel-color(index: int) -> color {
+        if Math.mod(index, 8) == 0 { return ch-0; }
+        if Math.mod(index, 8) == 1 { return ch-1; }
+        if Math.mod(index, 8) == 2 { return ch-2; }
+        if Math.mod(index, 8) == 3 { return ch-3; }
+        if Math.mod(index, 8) == 4 { return ch-4; }
+        if Math.mod(index, 8) == 5 { return ch-5; }
+        if Math.mod(index, 8) == 6 { return ch-6; }
+        return ch-7;
     }
 
     public pure function tone-color(tone: string) -> color {
         if tone == "ok" { return ok; }
         if tone == "warn" { return warn; }
         if tone == "error" { return error; }
+        if tone == "info" { return info; }
         return accent;
     }
 
@@ -50,6 +92,7 @@ export global Theme {
         if tone == "ok" { return ok-soft; }
         if tone == "warn" { return warn-soft; }
         if tone == "error" { return error-soft; }
+        if tone == "info" { return info-soft; }
         return accent-soft;
     }
 }

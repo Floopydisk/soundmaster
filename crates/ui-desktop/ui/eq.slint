@@ -1,12 +1,20 @@
-import { ScrollView, Switch } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { EqBandData } from "types.slint";
-import { HorizontalSlider, PillButton, SelectBox, SurfaceCard } from "widgets.slint";
+import {
+    DarkSelect,
+    GlassPanel,
+    HorizontalSlider,
+    PillButton,
+    ToggleSwitch,
+} from "widgets.slint";
 
 component EqCurveCanvas inherits Rectangle {
     in property <string> curve-commands;
+    in property <string> fill-commands;
     in property <[EqBandData]> nodes;
     in property <int> selected-band;
+    in property <color> accent: Theme.accent;
 
     callback node-selected(int);
     callback node-moved(int, float, float);
@@ -15,11 +23,11 @@ component EqCurveCanvas inherits Rectangle {
     property <[string]> grid-freq-labels: ["20", "50", "100", "200", "500", "1k", "2k", "5k", "10k", "20k"];
     property <[float]> grid-dbs: [24.0, 12.0, 0.0, -12.0, -24.0];
 
-    height: 268px;
-    background: Theme.bg-inset;
+    height: 246px;
+    background: #091015;
     border-width: 1px;
     border-color: Theme.border;
-    border-radius: Theme.radius-md;
+    border-radius: 12px;
     clip: true;
 
     // Vertical log-frequency grid lines & labels
@@ -29,10 +37,10 @@ component EqCurveCanvas inherits Rectangle {
         y: 0px;
         width: 1px;
         height: parent.height;
-        background: Theme.border-subtle;
+        background: #15212A;
 
-        Text {
-            x: 4px;
+        if i > 0 : Text {
+            x: i == root.grid-freqs.length - 1 ? -24px : 4px;
             y: parent.height - 16px;
             text: root.grid-freq-labels[i];
             font-family: Theme.font-mono;
@@ -48,11 +56,11 @@ component EqCurveCanvas inherits Rectangle {
         y: ny * parent.height;
         width: parent.width;
         height: db == 0.0 ? 1.5px : 1px;
-        background: db == 0.0 ? Theme.border : Theme.border-subtle;
+        background: db == 0.0 ? #273A46 : #15212A;
 
         Text {
             x: 6px;
-            y: db <= -20.0 ? -14px : 2px;
+            y: db <= -20.0 ? -15px : 3px;
             text: (db > 0.0 ? "+" : "") + Math.round(db) + " dB";
             font-family: Theme.font-mono;
             font-size: 10px;
@@ -60,44 +68,80 @@ component EqCurveCanvas inherits Rectangle {
         }
     }
 
-    // Composite frequency response curve
-    Path {
+    // Translucent area fill
+    if root.fill-commands != "" : Path {
         width: parent.width;
         height: parent.height;
         viewbox-width: 1000;
         viewbox-height: 1000;
+        fit: fill;
+        commands: root.fill-commands;
+        fill: @linear-gradient(180deg, root.accent.with-alpha(0.25) 0%, root.accent.with-alpha(0.02) 100%);
+        stroke: transparent;
+    }
+
+    // Soft glow behind curve
+    if root.curve-commands != "" : Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 1000;
+        viewbox-height: 1000;
+        fit: fill;
         commands: root.curve-commands;
-        stroke: Theme.accent;
-        stroke-width: 2.5px;
+        stroke: root.accent.with-alpha(0.28);
+        stroke-width: 6px;
         fill: transparent;
     }
 
-    // Draggable EQ node handles
+    // Composite frequency response curve
+    if root.curve-commands != "" : Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 1000;
+        viewbox-height: 1000;
+        fit: fill;
+        commands: root.curve-commands;
+        stroke: root.accent;
+        stroke-width: 2.2px;
+        fill: transparent;
+    }
+
+    // Draggable EQ node handles (generous touch/stylus target)
     for n in root.nodes : Rectangle {
         property <bool> is-sel: n.index == root.selected-band;
-        x: n.x * parent.width - 8px;
-        y: n.y * parent.height - 8px;
-        width: 16px;
-        height: 16px;
-        border-radius: 8px;
-        background: !n.enabled ? Theme.text-muted :
-            is-sel ? Theme.accent : #FACC15;
-        border-width: is-sel ? 2px : 1px;
-        border-color: #0A0E13;
+        x: n.x * parent.width - 14px;
+        y: n.y * parent.height - 14px;
+        width: 28px;
+        height: 28px;
+        background: transparent;
 
-        Text {
-            text: n.index + 1;
-            font-size: 9px;
-            font-weight: 700;
-            color: #0A0E13;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+        Rectangle {
+            x: 5px;
+            y: 5px;
+            width: 18px;
+            height: 18px;
+            border-radius: 9px;
+            background: !n.enabled ? Theme.text-muted :
+                is-sel ? #FFFFFF : root.accent;
+            border-width: 2px;
+            border-color: is-sel ? root.accent : #091015;
+            drop-shadow-blur: n.enabled ? (is-sel ? 12px : 7px) : 0px;
+            drop-shadow-color: root.accent;
+
+            Text {
+                text: n.index + 1;
+                font-size: 9px;
+                font-weight: 700;
+                color: #081014;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
         }
 
         ta := TouchArea {
             mouse-cursor: grab;
             pointer-event(event) => {
-                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                if event.kind == PointerEventKind.down && event.button != PointerEventButton.right && event.button != PointerEventButton.middle {
                     root.node-selected(n.index);
                 }
             }
@@ -124,76 +168,103 @@ export component EqView inherits VerticalLayout {
     in property <int> selected-eq-band;
     in property <[EqBandData]> eq-bands;
     in property <string> eq-curve;
+    in property <string> eq-curve-fill;
 
     callback select-eq-bus(int);
     callback select-eq-band(int);
     callback set-eq-band(int, int, bool, int, float, float, float);
     callback flatten-eq(int);
+    callback back-to-mixer();
 
-    padding: 18px;
+    property <color> bus-accent: Theme.channel-color(root.selected-eq-bus);
+
     spacing: 12px;
 
-    // Header + Bus selector tabs + Flatten
-    HorizontalLayout {
-        spacing: 8px;
-        alignment: space-between;
+    GlassPanel {
+        vertical-stretch: 1;
+        panel-padding: 15px;
+        panel-spacing: 12px;
 
+        // Header + Bus selector tabs + Flatten
         HorizontalLayout {
             spacing: 8px;
-            alignment: start;
+            alignment: space-between;
 
-            Text {
-                text: "Parametric EQ Editor";
-                font-size: 21px;
-                font-weight: 700;
-                color: Theme.text;
-                vertical-alignment: center;
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                PillButton {
+                    text: "← Mixer";
+                    font-size: 11.5px;
+                    clicked => { root.back-to-mixer(); }
+                }
+
+                Rectangle {
+                    width: 1px;
+                    height: 20px;
+                    background: Theme.border;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                Image {
+                    width: 16px;
+                    height: 16px;
+                    source: @image-url("../../assets/icons/eq-sliders.svg");
+                    colorize: root.bus-accent;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                Text {
+                    text: "Parametric EQ";
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+
+                for i in root.bus-count : PillButton {
+                    text: root.bus-labels[i];
+                    font-size: 11.5px;
+                    active: root.selected-eq-bus == i;
+                    use-custom-accent: true;
+                    custom-accent: Theme.channel-color(i);
+                    clicked => { root.select-eq-bus(i); }
+                }
             }
 
-            Rectangle { width: 1px; height: 22px; background: Theme.border; }
-
-            for i in root.bus-count : PillButton {
-                text: "Bus " + i + ": " + root.bus-labels[i];
-                active: root.selected-eq-bus == i;
-                tone: "accent";
-                clicked => { root.select-eq-bus(i); }
+            PillButton {
+                text: "Flatten EQ";
+                tone: "warn";
+                enabled: root.bus-count > 0;
+                clicked => { root.flatten-eq(root.selected-eq-bus); }
             }
         }
 
-        PillButton {
-            text: "Flatten selected bus";
-            tone: "warn";
-            enabled: root.bus-count > 0;
-            clicked => { root.flatten-eq(root.selected-eq-bus); }
-        }
-    }
-
-    // Interactive EQ response plot
-    EqCurveCanvas {
-        curve-commands: root.eq-curve;
-        nodes: root.eq-bands;
-        selected-band: root.selected-eq-band;
-        node-selected(idx) => { root.select-eq-band(idx); }
-        node-moved(idx, freq, gain) => {
-            if idx >= 0 && idx < root.eq-bands.length {
-                root.set-eq-band(
-                    root.selected-eq-bus,
-                    idx,
-                    root.eq-bands[idx].enabled,
-                    root.eq-bands[idx].filter-type,
-                    freq,
-                    gain,
-                    root.eq-bands[idx].q
-                );
+        // Interactive EQ response plot
+        EqCurveCanvas {
+            curve-commands: root.eq-curve;
+            fill-commands: root.eq-curve-fill;
+            nodes: root.eq-bands;
+            selected-band: root.selected-eq-band;
+            accent: root.bus-accent;
+            node-selected(idx) => { root.select-eq-band(idx); }
+            node-moved(idx, freq, gain) => {
+                if idx >= 0 && idx < root.eq-bands.length {
+                    root.set-eq-band(
+                        root.selected-eq-bus,
+                        idx,
+                        root.eq-bands[idx].enabled,
+                        root.eq-bands[idx].filter-type,
+                        freq,
+                        gain,
+                        root.eq-bands[idx].q
+                    );
+                }
             }
         }
-    }
 
-    // Per-band parameter strip
-    SurfaceCard {
-        vertical-stretch: 1;
-        card-padding: 12px;
-
+        // Per-band parameter strip
         ScrollView {
             vertical-stretch: 1;
 
@@ -204,192 +275,217 @@ export component EqView inherits VerticalLayout {
                 // Header
                 HorizontalLayout {
                     spacing: 12px;
+                    padding-left: 6px;
+                    padding-right: 6px;
 
-                    Text { width: 52px; text: "Band"; font-size: 12px; font-weight: 700; color: Theme.text-dim; }
-                    Text { width: 52px; text: "On"; font-size: 12px; font-weight: 700; color: Theme.text-dim; }
-                    Text { width: 130px; text: "Type"; font-size: 12px; font-weight: 700; color: Theme.text-dim; }
-                    Text { horizontal-stretch: 1; text: "Frequency (Hz)"; font-size: 12px; font-weight: 700; color: Theme.text-dim; }
-                    Text { horizontal-stretch: 1; text: "Gain (dB)"; font-size: 12px; font-weight: 700; color: Theme.text-dim; }
-                    Text { horizontal-stretch: 1; text: "Q Factor"; font-size: 12px; font-weight: 700; color: Theme.text-dim; }
+                    Text { width: 48px; text: "BAND"; font-size: 10.5px; font-weight: 700; color: Theme.text-muted; }
+                    Text { width: 52px; text: "ACTIVE"; font-size: 10.5px; font-weight: 700; color: Theme.text-muted; }
+                    Text { width: 128px; text: "FILTER TYPE"; font-size: 10.5px; font-weight: 700; color: Theme.text-muted; }
+                    Text { horizontal-stretch: 1; text: "FREQUENCY"; font-size: 10.5px; font-weight: 700; color: Theme.text-muted; }
+                    Text { horizontal-stretch: 1; text: "GAIN"; font-size: 10.5px; font-weight: 700; color: Theme.text-muted; }
+                    Text { horizontal-stretch: 1; text: "Q FACTOR"; font-size: 10.5px; font-weight: 700; color: Theme.text-muted; }
                 }
 
-                Rectangle { height: 1px; background: Theme.border; }
+                Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                for band in root.eq-bands : HorizontalLayout {
-                    spacing: 12px;
-                    height: 34px;
-
-                    PillButton {
-                        width: 52px;
-                        text: "B" + (band.index + 1);
-                        active: band.index == root.selected-eq-band;
-                        tone: "accent";
-                        clicked => { root.select-eq-band(band.index); }
-                    }
-
-                    Rectangle {
-                        width: 52px;
-                        Switch {
-                            checked: band.enabled;
-                            toggled => {
-                                root.set-eq-band(
-                                    root.selected-eq-bus,
-                                    band.index,
-                                    self.checked,
-                                    band.filter-type,
-                                    band.freq-hz,
-                                    band.gain-db,
-                                    band.q
-                                );
-                            }
-                        }
-                    }
-
-                    SelectBox {
-                        width: 130px;
-                        model: ["PeakingEq", "LowShelf", "HighShelf", "LowPass", "HighPass", "Notch"];
-                        current-index: band.filter-type;
-                        selected(ft) => {
-                            root.set-eq-band(
-                                root.selected-eq-bus,
-                                band.index,
-                                band.enabled,
-                                ft,
-                                band.freq-hz,
-                                band.gain-db,
-                                band.q
-                            );
-                        }
-                    }
+                for band in root.eq-bands : Rectangle {
+                    height: 40px;
+                    border-radius: 8px;
+                    background: band.index == root.selected-eq-band ? #131F28 : #0D141A88;
+                    border-width: 1px;
+                    border-color: band.index == root.selected-eq-band ? root.bus-accent.with-alpha(0.45) : Theme.border-subtle;
 
                     HorizontalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 6px;
-                        HorizontalSlider {
-                            horizontal-stretch: 1;
-                            value: band.freq-hz;
-                            minimum: 20.0;
-                            maximum: 20000.0;
-                            default-value: 1000.0;
-                            log-scale: true;
-                            changed(f) => {
-                                root.set-eq-band(
-                                    root.selected-eq-bus,
-                                    band.index,
-                                    band.enabled,
-                                    band.filter-type,
-                                    f,
-                                    band.gain-db,
-                                    band.q
-                                );
-                            }
-                            reset => {
-                                root.set-eq-band(
-                                    root.selected-eq-bus,
-                                    band.index,
-                                    band.enabled,
-                                    band.filter-type,
-                                    1000.0,
-                                    band.gain-db,
-                                    band.q
-                                );
-                            }
-                        }
-                        Text {
-                            width: 60px;
-                            text: Math.round(band.freq-hz) + " Hz";
-                            font-family: Theme.font-mono;
-                            font-size: 11px;
-                            color: Theme.text;
-                            vertical-alignment: center;
-                            horizontal-alignment: right;
-                        }
-                    }
+                        padding-left: 6px;
+                        padding-right: 10px;
+                        spacing: 12px;
 
-                    HorizontalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 6px;
-                        HorizontalSlider {
-                            horizontal-stretch: 1;
-                            value: band.gain-db;
-                            minimum: -24.0;
-                            maximum: 24.0;
-                            default-value: 0.0;
-                            changed(g) => {
-                                root.set-eq-band(
-                                    root.selected-eq-bus,
-                                    band.index,
-                                    band.enabled,
-                                    band.filter-type,
-                                    band.freq-hz,
-                                    g,
-                                    band.q
-                                );
-                            }
-                            reset => {
-                                root.set-eq-band(
-                                    root.selected-eq-bus,
-                                    band.index,
-                                    band.enabled,
-                                    band.filter-type,
-                                    band.freq-hz,
-                                    0.0,
-                                    band.q
-                                );
-                            }
-                        }
-                        Text {
-                            width: 56px;
-                            text: (band.gain-db >= 0.0 ? "+" : "") + (Math.round(band.gain-db * 10.0) / 10.0) + " dB";
-                            font-family: Theme.font-mono;
+                        PillButton {
+                            width: 48px;
+                            height: 26px;
+                            text: "B" + (band.index + 1);
                             font-size: 11px;
-                            color: Theme.text;
-                            vertical-alignment: center;
-                            horizontal-alignment: right;
+                            active: band.index == root.selected-eq-band;
+                            use-custom-accent: true;
+                            custom-accent: root.bus-accent;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.select-eq-band(band.index); }
                         }
-                    }
 
-                    HorizontalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 6px;
-                        HorizontalSlider {
-                            horizontal-stretch: 1;
-                            value: band.q;
-                            minimum: 0.1;
-                            maximum: 18.0;
-                            default-value: 0.707;
-                            log-scale: true;
-                            changed(q) => {
-                                root.set-eq-band(
-                                    root.selected-eq-bus,
-                                    band.index,
-                                    band.enabled,
-                                    band.filter-type,
-                                    band.freq-hz,
-                                    band.gain-db,
-                                    q
-                                );
+                        Rectangle {
+                            width: 52px;
+                            ToggleSwitch {
+                                checked: band.enabled;
+                                accent: root.bus-accent;
+                                y: (parent.height - self.height) / 2;
+                                toggled(en) => {
+                                    root.set-eq-band(
+                                        root.selected-eq-bus,
+                                        band.index,
+                                        en,
+                                        band.filter-type,
+                                        band.freq-hz,
+                                        band.gain-db,
+                                        band.q
+                                    );
+                                }
                             }
-                            reset => {
+                        }
+
+                        DarkSelect {
+                            width: 128px;
+                            height: 28px;
+                            y: (parent.height - self.height) / 2;
+                            model: ["Peaking EQ", "Low Shelf", "High Shelf", "Low Pass", "High Pass", "Notch"];
+                            current-index: band.filter-type;
+                            selected(ft) => {
                                 root.set-eq-band(
                                     root.selected-eq-bus,
                                     band.index,
                                     band.enabled,
-                                    band.filter-type,
+                                    ft,
                                     band.freq-hz,
                                     band.gain-db,
-                                    0.707
+                                    band.q
                                 );
                             }
                         }
-                        Text {
-                            width: 44px;
-                            text: (Math.round(band.q * 100.0) / 100.0) + "";
-                            font-family: Theme.font-mono;
-                            font-size: 11px;
-                            color: Theme.text;
-                            vertical-alignment: center;
-                            horizontal-alignment: right;
+
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 6px;
+                            HorizontalSlider {
+                                horizontal-stretch: 1;
+                                value: band.freq-hz;
+                                minimum: 20.0;
+                                maximum: 20000.0;
+                                default-value: 1000.0;
+                                log-scale: true;
+                                accent: root.bus-accent;
+                                y: (parent.height - self.height) / 2;
+                                changed(f) => {
+                                    root.set-eq-band(
+                                        root.selected-eq-bus,
+                                        band.index,
+                                        band.enabled,
+                                        band.filter-type,
+                                        f,
+                                        band.gain-db,
+                                        band.q
+                                    );
+                                }
+                                reset => {
+                                    root.set-eq-band(
+                                        root.selected-eq-bus,
+                                        band.index,
+                                        band.enabled,
+                                        band.filter-type,
+                                        1000.0,
+                                        band.gain-db,
+                                        band.q
+                                    );
+                                }
+                            }
+                            Text {
+                                width: 58px;
+                                text: Math.round(band.freq-hz) + " Hz";
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                horizontal-alignment: right;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 6px;
+                            HorizontalSlider {
+                                horizontal-stretch: 1;
+                                value: band.gain-db;
+                                minimum: -24.0;
+                                maximum: 24.0;
+                                default-value: 0.0;
+                                accent: root.bus-accent;
+                                y: (parent.height - self.height) / 2;
+                                changed(g) => {
+                                    root.set-eq-band(
+                                        root.selected-eq-bus,
+                                        band.index,
+                                        band.enabled,
+                                        band.filter-type,
+                                        band.freq-hz,
+                                        g,
+                                        band.q
+                                    );
+                                }
+                                reset => {
+                                    root.set-eq-band(
+                                        root.selected-eq-bus,
+                                        band.index,
+                                        band.enabled,
+                                        band.filter-type,
+                                        band.freq-hz,
+                                        0.0,
+                                        band.q
+                                    );
+                                }
+                            }
+                            Text {
+                                width: 54px;
+                                text: (band.gain-db >= 0.0 ? "+" : "") + (Math.round(band.gain-db * 10.0) / 10.0) + " dB";
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                horizontal-alignment: right;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 6px;
+                            HorizontalSlider {
+                                horizontal-stretch: 1;
+                                value: band.q;
+                                minimum: 0.1;
+                                maximum: 18.0;
+                                default-value: 0.707;
+                                log-scale: true;
+                                accent: root.bus-accent;
+                                y: (parent.height - self.height) / 2;
+                                changed(q) => {
+                                    root.set-eq-band(
+                                        root.selected-eq-bus,
+                                        band.index,
+                                        band.enabled,
+                                        band.filter-type,
+                                        band.freq-hz,
+                                        band.gain-db,
+                                        q
+                                    );
+                                }
+                                reset => {
+                                    root.set-eq-band(
+                                        root.selected-eq-bus,
+                                        band.index,
+                                        band.enabled,
+                                        band.filter-type,
+                                        band.freq-hz,
+                                        band.gain-db,
+                                        0.707
+                                    );
+                                }
+                            }
+                            Text {
+                                width: 42px;
+                                text: (Math.round(band.q * 100.0) / 100.0) + "";
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                horizontal-alignment: right;
+                            }
                         }
                     }
                 }

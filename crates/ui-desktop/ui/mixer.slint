@@ -1,0 +1,1352 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { BusStripData, DeviceEntry } from "types.slint";
+import {
+    ArcGainGauge,
+    DarkSelect,
+    DualPeakMeter,
+    GlassPanel,
+    HorizontalSlider,
+    MiniEqPlot,
+    PillButton,
+    RingBar,
+    RotaryKnob,
+    RoutingPill,
+    SectionLabel,
+    SlimVerticalFader,
+    ToggleSwitch,
+} from "widgets.slint";
+
+component ChannelCard inherits Rectangle {
+    in property <BusStripData> bus;
+    in property <int> bus-count: 3;
+    in property <[DeviceEntry]> devices;
+    in property <[string]> device-names;
+
+    callback device-changed(int, string, int);
+    callback gain-changed(float);
+    callback mute-toggled();
+    callback solo-toggled();
+    callback phase-toggled();
+    callback delay-changed(float);
+    callback crossover-changed(int, int, float);
+    callback route-toggled(int, bool);
+    callback auto-sync-toggled(bool);
+    callback open-eq(int);
+    callback rename-channel(string);
+    callback remove-channel();
+
+    property <color> accent: Theme.channel-color(root.bus.bus-index);
+    property <bool> show-dsp: false;
+    property <bool> editing-name: false;
+    property <string> draft-name: "";
+    // Core 3 channels (0=L, 1=R, 2=Sub) cannot be deleted
+    property <bool> can-remove: root.bus.bus-index >= 3 && root.bus-count > 3;
+
+    pure function channels-for(n: int) -> [string] {
+        if n <= 2 { return ["Ch 1", "Ch 2"]; }
+        if n == 3 { return ["Ch 1", "Ch 2", "Ch 3"]; }
+        if n == 4 { return ["Ch 1", "Ch 2", "Ch 3", "Ch 4"]; }
+        if n == 5 { return ["Ch 1", "Ch 2", "Ch 3", "Ch 4", "Ch 5"]; }
+        if n == 6 { return ["Ch 1", "Ch 2", "Ch 3", "Ch 4", "Ch 5", "Ch 6"]; }
+        if n == 7 { return ["Ch 1", "Ch 2", "Ch 3", "Ch 4", "Ch 5", "Ch 6", "Ch 7"]; }
+        return ["Ch 1", "Ch 2", "Ch 3", "Ch 4", "Ch 5", "Ch 6", "Ch 7", "Ch 8"];
+    }
+
+    pure function device-icon-for(dt: int) -> image {
+        if dt == 1 || dt == 3 { return @image-url("../../assets/icons/headphones.svg"); }
+        if dt == 2 { return @image-url("../../assets/icons/hdmi.svg"); }
+        if dt == 4 { return @image-url("../../assets/icons/usb.svg"); }
+        return @image-url("../../assets/icons/speaker.svg");
+    }
+
+    pure function xo-order-text(ord: int) -> string {
+        if ord == 0 { return "LR2"; }
+        if ord == 2 { return "LR8"; }
+        return "LR4";
+    }
+
+    pure function format-meter-db(db: float) -> string {
+        if db <= -119.0 { return "--"; }
+        return (Math.round(db * 10.0) / 10.0) + "";
+    }
+
+    min-width: 266px;
+    background: @linear-gradient(180deg, #131B22E6 0%, #0D141AE8 100%);
+    border-width: 1px;
+    border-color: root.show-dsp ? root.accent.with-alpha(0.5) : #1F2E37;
+    border-radius: 12px;
+
+    animate border-color { duration: 150ms; }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 9px;
+
+        // Card header: glowing dot + Channel title (inline renameable) + M/S + Trash (if added) + Advanced SVG button
+        HorizontalLayout {
+            height: 28px;
+            spacing: 5px;
+            alignment: start;
+
+            Rectangle {
+                width: 9px;
+                height: 9px;
+                border-radius: 5px;
+                background: root.bus.mute ? Theme.error : root.accent;
+                drop-shadow-blur: 8px;
+                drop-shadow-color: (root.bus.mute ? Theme.error : root.accent).with-alpha(0.75);
+                y: (parent.height - self.height) / 2;
+            }
+
+            // Display channel name (double-tap to rename) OR inline TextInput
+            if !root.editing-name : Rectangle {
+                horizontal-stretch: 1;
+                height: 26px;
+                border-radius: 5px;
+                background: name-ta.has-hover ? #1A252F88 : transparent;
+                y: (parent.height - self.height) / 2;
+
+                HorizontalLayout {
+                    padding-left: 3px;
+                    padding-right: 4px;
+                    spacing: 5px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.bus.label;
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    // Subtle pencil rename trigger (touch & mouse friendly)
+                    Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        border-radius: 5px;
+                        background: edit-ta.pressed ? #263846 :
+                            edit-ta.has-hover ? #1E2C37 : transparent;
+                        y: (parent.height - self.height) / 2;
+
+                        Image {
+                            width: 12px;
+                            height: 12px;
+                            source: @image-url("../../assets/icons/edit.svg");
+                            colorize: edit-ta.has-hover ? root.accent :
+                                name-ta.has-hover ? Theme.text-secondary : Theme.text-muted;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        edit-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.draft-name = root.bus.label;
+                                root.editing-name = true;
+                            }
+                        }
+                    }
+                }
+
+                name-ta := TouchArea {
+                    x: 0px;
+                    width: Math.max(1px, parent.width - 26px);
+                    height: parent.height;
+                    mouse-cursor: text;
+                    double-clicked => {
+                        root.draft-name = root.bus.label;
+                        root.editing-name = true;
+                    }
+                }
+            }
+
+            if root.editing-name : HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 4px;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 26px;
+                    border-radius: 6px;
+                    background: #0B1218;
+                    border-width: 1px;
+                    border-color: root.accent;
+                    y: (parent.height - self.height) / 2;
+                    clip: true;
+
+                    name-input := TextInput {
+                        x: 6px;
+                        width: parent.width - 12px;
+                        height: parent.height;
+                        text <=> root.draft-name;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        color: #FFFFFF;
+                        vertical-alignment: center;
+                        single-line: true;
+                        init => { self.focus(); }
+                        accepted => {
+                            if root.draft-name != "" {
+                                root.rename-channel(root.draft-name);
+                            }
+                            root.editing-name = false;
+                        }
+                        key-pressed(ev) => {
+                            if ev.text == Key.Escape {
+                                root.editing-name = false;
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                }
+
+                // Confirm rename button
+                Rectangle {
+                    width: 24px;
+                    height: 26px;
+                    border-radius: 6px;
+                    background: ok-ta.pressed ? root.accent : root.accent.with-alpha(0.25);
+                    border-width: 1px;
+                    border-color: root.accent;
+                    y: (parent.height - self.height) / 2;
+
+                    Image {
+                        width: 12px;
+                        height: 12px;
+                        source: @image-url("../../assets/icons/check.svg");
+                        colorize: #FFFFFF;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    ok-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if root.draft-name != "" {
+                                root.rename-channel(root.draft-name);
+                            }
+                            root.editing-name = false;
+                        }
+                    }
+                }
+            }
+
+            // Touch-friendly Mute micro-button
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 5px;
+                background: root.bus.mute ? Theme.error.with-alpha(0.32) :
+                    m-ta.pressed ? #263542 :
+                    m-ta.has-hover ? #1E2B35 : transparent;
+                border-width: 1px;
+                border-color: root.bus.mute ? Theme.error :
+                    m-ta.has-hover ? Theme.border-bright : #22303A;
+                y: (parent.height - self.height) / 2;
+
+                Text {
+                    text: "M";
+                    font-size: 10px;
+                    font-weight: 700;
+                    color: root.bus.mute ? #FFFFFF : Theme.text-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                m-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.mute-toggled(); }
+                }
+            }
+
+            // Touch-friendly Solo micro-button
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 5px;
+                background: root.bus.solo ? Theme.warn.with-alpha(0.32) :
+                    s-ta.pressed ? #263542 :
+                    s-ta.has-hover ? #1E2B35 : transparent;
+                border-width: 1px;
+                border-color: root.bus.solo ? Theme.warn :
+                    s-ta.has-hover ? Theme.border-bright : #22303A;
+                y: (parent.height - self.height) / 2;
+
+                Text {
+                    text: "S";
+                    font-size: 10px;
+                    font-weight: 700;
+                    color: root.bus.solo ? #FFFFFF : Theme.text-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                s-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.solo-toggled(); }
+                }
+            }
+
+            // Remove Channel button (only on added channels; core L, R, Sub protected)
+            if root.can-remove : Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 5px;
+                background: rm-ta.pressed ? Theme.error.with-alpha(0.38) :
+                    rm-ta.has-hover ? Theme.error.with-alpha(0.20) : transparent;
+                border-width: 1px;
+                border-color: rm-ta.has-hover ? Theme.error.with-alpha(0.7) : transparent;
+                y: (parent.height - self.height) / 2;
+                accessible-role: button;
+                accessible-label: "Remove channel";
+
+                Image {
+                    width: 13px;
+                    height: 13px;
+                    source: @image-url("../../assets/icons/trash.svg");
+                    colorize: rm-ta.has-hover ? Theme.error : Theme.text-muted;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                rm-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.remove-channel(); }
+                }
+            }
+
+            // Advanced DSP drawer toggle using crates/assets/advanced.svg
+            adv-btn := Rectangle {
+                width: 26px;
+                height: 24px;
+                border-radius: 6px;
+                background: root.show-dsp ? root.accent.with-alpha(0.24) :
+                    adv-ta.pressed ? #263643 :
+                    adv-ta.has-hover ? #1E2A34 : transparent;
+                border-width: 1px;
+                border-color: root.show-dsp ? root.accent.with-alpha(0.6) : transparent;
+                y: (parent.height - self.height) / 2;
+                accessible-role: button;
+                accessible-label: "Advanced DSP settings";
+
+                Image {
+                    width: 15px;
+                    height: 15px;
+                    source: @image-url("../../assets/advanced.svg");
+                    colorize: root.show-dsp ? root.accent :
+                        adv-ta.has-hover ? Theme.text : Theme.text-dim;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                adv-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.show-dsp = !root.show-dsp; }
+                }
+            }
+        }
+
+        // Device selector dropdown
+        DarkSelect {
+            model: root.device-names;
+            current-index: root.bus.device-index;
+            placeholder: "Unassigned";
+            show-icon: true;
+            leading-icon: root.device-icon-for(root.bus.device-type);
+            icon-tint: root.bus.device-index > 0 ? Theme.text-secondary : Theme.text-muted;
+            selected(idx) => {
+                if idx <= 0 {
+                    root.device-changed(root.bus.bus-index, "", 0);
+                } else if (idx - 1) < root.devices.length {
+                    root.device-changed(
+                        root.bus.bus-index,
+                        root.devices[idx - 1].id,
+                        Math.min(root.bus.device-channel, Math.max(1, Math.min(8, root.devices[idx - 1].channels)) - 1)
+                    );
+                }
+            }
+        }
+
+        // 5 Input Routing Pills: L, R, L + R, L - R, Sub
+        HorizontalLayout {
+            spacing: 4px;
+
+            RoutingPill {
+                label: "L";
+                active: root.bus.route-l;
+                accent: root.accent;
+                clicked => { root.route-toggled(0, !root.bus.route-l); }
+            }
+            RoutingPill {
+                label: "R";
+                active: root.bus.route-r;
+                accent: root.accent;
+                clicked => { root.route-toggled(1, !root.bus.route-r); }
+            }
+            RoutingPill {
+                label: "L + R";
+                active: root.bus.route-lr;
+                accent: root.accent;
+                clicked => { root.route-toggled(2, !root.bus.route-lr); }
+            }
+            RoutingPill {
+                label: "L - R";
+                active: root.bus.route-diff;
+                accent: root.accent;
+                clicked => { root.route-toggled(3, !root.bus.route-diff); }
+            }
+            RoutingPill {
+                label: "Sub";
+                active: root.bus.route-sub;
+                accent: root.accent;
+                clicked => { root.route-toggled(4, !root.bus.route-sub); }
+            }
+        }
+
+        // === PRIMARY MIXER FACE ===
+        if !root.show-dsp : VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 8px;
+
+            // Fader + Arc Gain Gauge + Peak/RMS Readouts + Dual Stereo VU Meter
+            HorizontalLayout {
+                alignment: space-between;
+                padding-left: 0px;
+                padding-right: 0px;
+                padding-top: 2px;
+
+                SlimVerticalFader {
+                    value: root.bus.gain-db;
+                    minimum: -60.0;
+                    maximum: 12.0;
+                    default-value: 0.0;
+                    accent: root.accent;
+                    changed(v) => { root.gain-changed(v); }
+                    reset => { root.gain-changed(0.0); }
+                }
+
+                ArcGainGauge {
+                    value: root.bus.gain-db;
+                    minimum: -60.0;
+                    maximum: 12.0;
+                    accent: root.accent;
+                    muted: root.bus.mute;
+                    changed(v) => { root.gain-changed(v); }
+                    reset => { root.gain-changed(0.0); }
+                }
+
+                // Peak & RMS numeric values directly to the left of the vertical peak bars
+                HorizontalLayout {
+                    spacing: 5px;
+
+                    VerticalLayout {
+                        width: 40px;
+                        alignment: center;
+                        spacing: 1px;
+
+                        Text {
+                            text: "PK";
+                            font-size: 8.5px;
+                            font-weight: 700;
+                            letter-spacing: 0.5px;
+                            color: Theme.text-muted;
+                            horizontal-alignment: right;
+                        }
+                        Text {
+                            text: root.format-meter-db(root.bus.peak-db);
+                            font-family: Theme.font-mono;
+                            font-size: 11px;
+                            font-weight: 700;
+                            color: root.bus.peak-db >= -1.0 ? Theme.error :
+                                root.bus.peak-db >= -12.0 ? Theme.warn :
+                                root.bus.peak-db > -119.0 ? Theme.text : Theme.text-muted;
+                            horizontal-alignment: right;
+                        }
+
+                        Rectangle { height: 7px; }
+
+                        Text {
+                            text: "RMS";
+                            font-size: 8.5px;
+                            font-weight: 700;
+                            letter-spacing: 0.5px;
+                            color: Theme.text-muted;
+                            horizontal-alignment: right;
+                        }
+                        Text {
+                            text: root.format-meter-db(root.bus.rms-db);
+                            font-family: Theme.font-mono;
+                            font-size: 10.5px;
+                            font-weight: 600;
+                            color: root.bus.rms-db > -119.0 ? Theme.text-secondary : Theme.text-muted;
+                            horizontal-alignment: right;
+                        }
+                    }
+
+                    DualPeakMeter {
+                        peak-db: root.bus.peak-db;
+                        rms-db: root.bus.rms-db;
+                        peak-hold-db: root.bus.peak-hold-db;
+                    }
+                }
+            }
+
+            // Auto-Sync toggle & live measured latency readout
+            HorizontalLayout {
+                height: 22px;
+                spacing: 6px;
+                alignment: space-between;
+
+                PillButton {
+                    min-height: 22px;
+                    font-size: 9.5px;
+                    text: root.bus.auto-sync ?
+                        (root.bus.sync-locked ? "SYNC LOCKED" : "AUTO-SYNC") :
+                        "SYNC OFF";
+                    active: root.bus.auto-sync;
+                    tone: root.bus.sync-locked ? "ok" : "accent";
+                    clicked => { root.auto-sync-toggled(!root.bus.auto-sync); }
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: end;
+
+                    Text {
+                        text: root.bus.measured-latency-ms > 0.05 ?
+                            ((Math.round(root.bus.measured-latency-ms * 10.0) / 10.0) + "ms") : "--";
+                        font-family: Theme.font-mono;
+                        font-size: 10px;
+                        font-weight: 600;
+                        color: root.bus.auto-sync ? Theme.text-secondary : Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+
+                    if root.bus.auto-sync && root.bus.auto-align-delay-ms > 0.1 : Text {
+                        text: "+" + (Math.round(root.bus.auto-align-delay-ms * 10.0) / 10.0) + "ms";
+                        font-family: Theme.font-mono;
+                        font-size: 9.5px;
+                        font-weight: 600;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // EQ header + Open EQ button
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    Text {
+                        text: "EQ";
+                        font-size: 12.5px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: root.bus.crossover-mode == 1 ?
+                                ("HPF " + root.xo-order-text(root.bus.crossover-order) + " " + Math.round(root.bus.crossover-freq-hz) + "Hz") :
+                            root.bus.crossover-mode == 2 ?
+                                ("LPF " + root.xo-order-text(root.bus.crossover-order) + " " + Math.round(root.bus.crossover-freq-hz) + "Hz") :
+                            root.bus.delay-ms > 0.05 ?
+                                ((Math.round(root.bus.delay-ms * 10.0) / 10.0) + "ms") :
+                            "EQ";
+                        font-size: 10.5px;
+                        color: root.bus.crossover-mode != 0 || root.bus.delay-ms > 0.05 ? root.accent : Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // "Open EQ ↗" touch-friendly pill button
+                Rectangle {
+                    height: 26px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: eq-btn-ta.has-hover ? root.accent : #22353D;
+                    background: eq-btn-ta.pressed ? root.accent.with-alpha(0.28) :
+                        eq-btn-ta.has-hover ? root.accent.with-alpha(0.18) : #141E25;
+
+                    HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 8px;
+                        spacing: 5px;
+
+                        Text {
+                            text: "Open EQ";
+                            font-size: 10.5px;
+                            font-weight: 600;
+                            color: eq-btn-ta.has-hover ? #FFFFFF : Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+
+                        Image {
+                            width: 11px;
+                            height: 11px;
+                            source: @image-url("../../assets/icons/external.svg");
+                            colorize: eq-btn-ta.has-hover ? root.accent : Theme.text-dim;
+                            y: (parent.height - self.height) / 2;
+                        }
+                    }
+
+                    eq-btn-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-eq(root.bus.bus-index); }
+                    }
+                }
+            }
+
+            // Mini EQ Frequency Response Graph
+            MiniEqPlot {
+                vertical-stretch: 1;
+                curve-commands: root.bus.mini-eq-curve;
+                fill-commands: root.bus.mini-eq-fill;
+                nodes: root.bus.mini-eq-nodes;
+                accent: root.accent;
+                clicked => { root.open-eq(root.bus.bus-index); }
+            }
+        }
+
+        // === ADVANCED DSP & ALIGNMENT FACE (toggled via advanced.svg icon) ===
+        if root.show-dsp : VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 7px;
+
+            // Output channel + Phase invert
+            HorizontalLayout {
+                spacing: 6px;
+
+                DarkSelect {
+                    horizontal-stretch: 1;
+                    height: 28px;
+                    model: root.channels-for(root.bus.max-channels);
+                    current-index: root.bus.device-channel;
+                    selected(ch) => {
+                        root.device-changed(root.bus.bus-index, root.bus.device-id, ch);
+                    }
+                }
+
+                PillButton {
+                    text: "Phase Ø";
+                    font-size: 10.5px;
+                    min-height: 28px;
+                    active: root.bus.phase-invert;
+                    use-custom-accent: true;
+                    custom-accent: root.accent;
+                    clicked => { root.phase-toggled(); }
+                }
+            }
+
+            SectionLabel { label-text: "CROSSOVER MODE & SLOPE"; font-size: 9.5px; }
+
+            // Crossover Mode row: Off | HPF | LPF
+            HorizontalLayout {
+                spacing: 4px;
+                RoutingPill {
+                    label: "Off";
+                    height: 24px;
+                    active: root.bus.crossover-mode == 0;
+                    accent: root.accent;
+                    clicked => { root.crossover-changed(0, root.bus.crossover-order, root.bus.crossover-freq-hz); }
+                }
+                RoutingPill {
+                    label: "HPF";
+                    height: 24px;
+                    active: root.bus.crossover-mode == 1;
+                    accent: root.accent;
+                    clicked => { root.crossover-changed(1, root.bus.crossover-order, root.bus.crossover-freq-hz); }
+                }
+                RoutingPill {
+                    label: "LPF";
+                    height: 24px;
+                    active: root.bus.crossover-mode == 2;
+                    accent: root.accent;
+                    clicked => { root.crossover-changed(2, root.bus.crossover-order, root.bus.crossover-freq-hz); }
+                }
+            }
+
+            // Explicit Linkwitz-Riley Order row: LR2 | LR4 | LR8
+            HorizontalLayout {
+                spacing: 4px;
+                RoutingPill {
+                    label: "LR2";
+                    height: 24px;
+                    active: root.bus.crossover-order == 0;
+                    accent: root.accent;
+                    clicked => { root.crossover-changed(root.bus.crossover-mode, 0, root.bus.crossover-freq-hz); }
+                }
+                RoutingPill {
+                    label: "LR4";
+                    height: 24px;
+                    active: root.bus.crossover-order == 1;
+                    accent: root.accent;
+                    clicked => { root.crossover-changed(root.bus.crossover-mode, 1, root.bus.crossover-freq-hz); }
+                }
+                RoutingPill {
+                    label: "LR8";
+                    height: 24px;
+                    active: root.bus.crossover-order == 2;
+                    accent: root.accent;
+                    clicked => { root.crossover-changed(root.bus.crossover-mode, 2, root.bus.crossover-freq-hz); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                HorizontalSlider {
+                    horizontal-stretch: 1;
+                    height: 24px;
+                    value: root.bus.crossover-freq-hz;
+                    minimum: 40.0;
+                    maximum: 200.0;
+                    default-value: 80.0;
+                    log-scale: true;
+                    enabled: root.bus.crossover-mode != 0;
+                    accent: root.accent;
+                    changed(f) => { root.crossover-changed(root.bus.crossover-mode, root.bus.crossover-order, f); }
+                    reset => { root.crossover-changed(root.bus.crossover-mode, root.bus.crossover-order, 80.0); }
+                }
+                Text {
+                    width: 46px;
+                    text: Math.round(root.bus.crossover-freq-hz) + " Hz";
+                    font-family: Theme.font-mono;
+                    font-size: 10.5px;
+                    color: root.bus.crossover-mode != 0 ? Theme.text : Theme.text-muted;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                }
+            }
+
+            SectionLabel { label-text: "DELAY & CLOCK"; font-size: 9.5px; }
+
+            HorizontalLayout {
+                spacing: 6px;
+                HorizontalSlider {
+                    horizontal-stretch: 1;
+                    height: 24px;
+                    value: root.bus.delay-ms;
+                    minimum: 0.0;
+                    maximum: 500.0;
+                    default-value: 0.0;
+                    accent: root.accent;
+                    changed(d) => { root.delay-changed(d); }
+                    reset => { root.delay-changed(0.0); }
+                }
+                Text {
+                    width: 48px;
+                    text: (Math.round(root.bus.delay-ms * 10.0) / 10.0) + " ms";
+                    font-family: Theme.font-mono;
+                    font-size: 10.5px;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                }
+            }
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Auto-Sync (Drift-Lock)";
+                    font-size: 10.5px;
+                    font-weight: 600;
+                    color: root.bus.auto-sync ? Theme.text : Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+                ToggleSwitch {
+                    checked: root.bus.auto-sync;
+                    toggled(val) => { root.auto-sync-toggled(val); }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: root.bus.delay-samples + " smp";
+                    font-family: Theme.font-mono;
+                    font-size: 10px;
+                    color: Theme.text-dim;
+                }
+                Text {
+                    text: root.bus.auto-sync ?
+                        ((root.bus.drift-ppm >= 0.0 ? "+" : "") + (Math.round(root.bus.drift-ppm * 10.0) / 10.0) + " ppm") :
+                        "BYPASS";
+                    font-family: Theme.font-mono;
+                    font-size: 10px;
+                    color: root.bus.auto-sync ? Theme.text-dim : Theme.text-muted;
+                }
+            }
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Lat: " + (root.bus.measured-latency-ms > 0.05 ?
+                        ((Math.round(root.bus.measured-latency-ms * 10.0) / 10.0) + " ms") : "--");
+                    font-family: Theme.font-mono;
+                    font-size: 10px;
+                    color: Theme.text-secondary;
+                }
+                Text {
+                    text: root.bus.auto-sync && root.bus.auto-align-delay-ms > 0.1 ?
+                        ("Trim: +" + (Math.round(root.bus.auto-align-delay-ms * 10.0) / 10.0) + " ms") :
+                        (root.bus.dropped-frames > 0 ? ("Drop: " + root.bus.dropped-frames) : "Trim: 0.0 ms");
+                    font-family: Theme.font-mono;
+                    font-size: 10px;
+                    color: root.bus.auto-sync && root.bus.auto-align-delay-ms > 0.1 ? Theme.accent : Theme.text-dim;
+                }
+            }
+
+            RingBar {
+                fill-pct: root.bus.buffer-fill-pct;
+                underruns: root.bus.underruns;
+            }
+
+            if root.can-remove : PillButton {
+                text: "Remove Channel";
+                font-size: 11px;
+                min-height: 26px;
+                tone: "error";
+                clicked => { root.remove-channel(); }
+            }
+        }
+    }
+}
+
+export component MixerView inherits VerticalLayout {
+    in property <bool> connected;
+    in property <string> profile-name;
+    in property <string> sample-rate-text;
+    in property <int> sample-rate-index: 1;
+    in property <int> buffer-size-index: 1;
+    in property <float> master-gain-db: 0.0;
+    in property <bool> intercepting-default: false;
+    in property <string> capture-mode: "";
+    in property <bool> limiter-enabled: true;
+    in property <string> latency-text: "10.0 ms";
+    in property <string> latency-sparkline: "";
+    in property <string> latency-sparkline-fill: "";
+    in property <[float]> spectrum-bars;
+
+    in property <[BusStripData]> bus-strips;
+    in property <int> bus-count;
+    in property <[DeviceEntry]> devices;
+    in property <[string]> device-names;
+
+    callback add-bus();
+    callback remove-bus(int);
+    callback rename-bus(int, string);
+    callback set-bus-device(int, string, int);
+    callback set-gain(int, float);
+    callback set-mute(int, bool);
+    callback set-solo(int, bool);
+    callback set-phase(int, bool);
+    callback set-delay(int, float);
+    callback set-crossover(int, int, int, float);
+    callback set-route(int, int, bool);
+    callback set-auto-sync(int, bool);
+    callback open-eq(int);
+    callback set-master-gain(float);
+    callback set-intercept(bool);
+    callback set-limiter(bool);
+    callback set-sample-rate(int);
+    callback set-buffer-size(int);
+
+    spacing: 12px;
+
+    // === OUTPUT CHANNELS CONTAINER ===
+    GlassPanel {
+        vertical-stretch: 1;
+        panel-padding: 13px;
+        panel-spacing: 10px;
+
+        // Section Header
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                Image {
+                    width: 16px;
+                    height: 16px;
+                    source: @image-url("../../assets/icons/layers.svg");
+                    colorize: Theme.text-secondary;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                Text {
+                    text: "Output Channels";
+                    font-size: 13.5px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    height: 22px;
+                    border-radius: 11px;
+                    background: #142028;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    y: (parent.height - self.height) / 2;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            text: "Profile: " + root.profile-name;
+                            font-size: 10.5px;
+                            color: Theme.text-dim;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // Right header actions: Horizontal scroll arrows (when overflowing) + "+ Add Channel"
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+
+                if sv.content-width > sv.visible-width + 2px : HorizontalLayout {
+                    spacing: 4px;
+
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 7px;
+                        background: sl-ta.pressed ? #1D2D38 :
+                            sl-ta.has-hover ? #16232C : #101920;
+                        border-width: 1px;
+                        border-color: sv.content-x < -1px ? Theme.border-bright : Theme.border-subtle;
+                        opacity: sv.content-x < -1px ? 1.0 : 0.4;
+
+                        Image {
+                            width: 14px;
+                            height: 14px;
+                            source: @image-url("../../assets/icons/chevron-left.svg");
+                            colorize: Theme.text;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        sl-ta := TouchArea {
+                            enabled: sv.content-x < -1px;
+                            mouse-cursor: pointer;
+                            clicked => {
+                                sv.content-x = Math.min(0px, sv.content-x + 280px);
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 7px;
+                        background: sr-ta.pressed ? #1D2D38 :
+                            sr-ta.has-hover ? #16232C : #101920;
+                        border-width: 1px;
+                        border-color: -sv.content-x < (sv.content-width - sv.visible-width - 1px) ? Theme.border-bright : Theme.border-subtle;
+                        opacity: -sv.content-x < (sv.content-width - sv.visible-width - 1px) ? 1.0 : 0.4;
+
+                        Image {
+                            width: 14px;
+                            height: 14px;
+                            source: @image-url("../../assets/icons/chevron-right.svg");
+                            colorize: Theme.text;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        sr-ta := TouchArea {
+                            enabled: -sv.content-x < (sv.content-width - sv.visible-width - 1px);
+                            mouse-cursor: pointer;
+                            clicked => {
+                                sv.content-x = Math.max(-(sv.content-width - sv.visible-width), sv.content-x - 280px);
+                            }
+                        }
+                    }
+                }
+
+                // "+ Add Channel" emerald pill button
+                add-channel-btn := Rectangle {
+                    height: 28px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: root.bus-count < 16 ? Theme.accent.with-alpha(0.75) : Theme.border;
+                    background: add-ta.pressed && root.bus-count < 16 ? #1A4E42 :
+                        add-ta.has-hover && root.bus-count < 16 ? #143B32 : #0D2723;
+                    drop-shadow-blur: add-ta.has-hover ? 10px : 4px;
+                    drop-shadow-color: Theme.accent.with-alpha(0.3);
+                    opacity: root.bus-count < 16 ? 1.0 : 0.45;
+
+                    animate background { duration: 130ms; }
+
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 12px;
+                        spacing: 6px;
+
+                        Image {
+                            width: 12px;
+                            height: 12px;
+                            source: @image-url("../../assets/icons/plus.svg");
+                            colorize: Theme.accent-bright;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        Text {
+                            text: "Add Channel";
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: Theme.accent-bright;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    add-ta := TouchArea {
+                        enabled: root.bus-count < 16;
+                        mouse-cursor: root.bus-count < 16 ? pointer : default;
+                        clicked => { root.add-bus(); }
+                    }
+                }
+            }
+        }
+
+        // Horizontally scrollable Channel Strip Row (supports touch flick, stylus/mouse drag-pan, scrollbar, and nudge arrows)
+        sv := ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: as-needed;
+            vertical-scrollbar-policy: always-off;
+            mouse-drag-pan-enabled: true;
+
+            property <length> needed-w: root.bus-count * 268px + Math.max(0, root.bus-count - 1) * 10px;
+            content-width: Math.max(self.visible-width, self.needed-w);
+            content-height: self.visible-height;
+
+            HorizontalLayout {
+                width: sv.content-width;
+                height: sv.visible-height;
+                spacing: 10px;
+
+                for bus[idx] in root.bus-strips : ChannelCard {
+                    horizontal-stretch: 1;
+                    height: sv.visible-height;
+                    bus: bus;
+                    bus-count: root.bus-count;
+                    devices: root.devices;
+                    device-names: root.device-names;
+                    device-changed(b, dev, ch) => { root.set-bus-device(b, dev, ch); }
+                    gain-changed(g) => { root.set-gain(idx, g); }
+                    mute-toggled => { root.set-mute(idx, !bus.mute); }
+                    solo-toggled => { root.set-solo(idx, !bus.solo); }
+                    phase-toggled => { root.set-phase(idx, !bus.phase-invert); }
+                    delay-changed(d) => { root.set-delay(idx, d); }
+                    crossover-changed(m, o, f) => { root.set-crossover(idx, m, o, f); }
+                    route-toggled(src, active) => { root.set-route(idx, src, active); }
+                    auto-sync-toggled(en) => { root.set-auto-sync(idx, en); }
+                    open-eq(b) => { root.open-eq(b); }
+                    rename-channel(new-name) => { root.rename-bus(idx, new-name); }
+                    remove-channel => { root.remove-bus(idx); }
+                }
+            }
+        }
+    }
+
+    // === BOTTOM ROW: Global Controls | Spectrum Analyzer | Latency ===
+    HorizontalLayout {
+        height: 118px;
+        spacing: 12px;
+
+        // 1. Global Controls Card
+        GlassPanel {
+            horizontal-stretch: 2.15;
+            panel-padding: 12px;
+            panel-spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 7px;
+                alignment: start;
+
+                Image {
+                    width: 14px;
+                    height: 14px;
+                    source: @image-url("../../assets/icons/eq-sliders.svg");
+                    colorize: Theme.text-secondary;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                Text {
+                    text: "Global Controls";
+                    font-size: 12.5px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 12px;
+                alignment: space-between;
+                padding-left: 4px;
+                padding-right: 4px;
+
+                // Master Gain Rotary Knob + Label
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    RotaryKnob {
+                        value: root.master-gain-db;
+                        minimum: -24.0;
+                        maximum: 12.0;
+                        accent: Theme.accent;
+                        y: (parent.height - self.height) / 2;
+                        changed(v) => { root.set-master-gain(v); }
+                        reset => { root.set-master-gain(0.0); }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 3px;
+
+                        Text {
+                            text: "Master Gain";
+                            font-size: 11px;
+                            color: Theme.text-dim;
+                        }
+                        Text {
+                            text: (root.master-gain-db > 0.05 ? "+" : "") + (Math.round(root.master-gain-db * 10.0) / 10.0) + " dB";
+                            font-family: Theme.font-mono;
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: Theme.text;
+                        }
+                    }
+                }
+
+                // Virtual Endpoint Interception Toggle (when virtual endpoint active)
+                if root.capture-mode == "virtual-intercept" : VerticalLayout {
+                    alignment: center;
+                    spacing: 6px;
+
+                    Text {
+                        text: "Intercept";
+                        font-size: 11px;
+                        color: Theme.text-dim;
+                    }
+
+                    ToggleSwitch {
+                        checked: root.intercepting-default;
+                        enabled: root.connected;
+                        toggled(val) => { root.set-intercept(val); }
+                    }
+                }
+
+                // Safety Peak Limiter (-0.3 dBFS) Toggle
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 6px;
+
+                    Text {
+                        text: "Limiter";
+                        font-size: 11px;
+                        color: Theme.text-dim;
+                    }
+
+                    ToggleSwitch {
+                        checked: root.limiter-enabled;
+                        enabled: root.connected;
+                        toggled(val) => { root.set-limiter(val); }
+                    }
+                }
+
+                // Sample Rate selector
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 5px;
+                    width: 96px;
+
+                    Text {
+                        text: "Sample Rate";
+                        font-size: 11px;
+                        color: Theme.text-dim;
+                    }
+
+                    DarkSelect {
+                        height: 28px;
+                        model: ["44.1 kHz", "48 kHz", "96 kHz"];
+                        current-index: root.sample-rate-index;
+                        placeholder: root.sample-rate-text;
+                        enabled: root.connected;
+                        selected(idx) => { root.set-sample-rate(idx); }
+                    }
+                }
+
+                // Buffer Size selector
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 5px;
+                    width: 80px;
+
+                    Text {
+                        text: "Buffer Size";
+                        font-size: 11px;
+                        color: Theme.text-dim;
+                    }
+
+                    DarkSelect {
+                        height: 28px;
+                        model: ["256", "480", "512", "1024"];
+                        current-index: root.buffer-size-index;
+                        placeholder: "480";
+                        enabled: root.connected;
+                        selected(idx) => { root.set-buffer-size(idx); }
+                    }
+                }
+            }
+        }
+
+        // 2. Spectrum Analyzer Card
+        GlassPanel {
+            horizontal-stretch: 1.45;
+            panel-padding: 12px;
+            panel-spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 7px;
+                alignment: start;
+
+                Image {
+                    width: 14px;
+                    height: 14px;
+                    source: @image-url("../../assets/icons/spectrum.svg");
+                    colorize: Theme.text-secondary;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                Text {
+                    text: "Spectrum Analyzer";
+                    font-size: 12.5px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+            }
+
+            // 28-bar Emerald -> Lime -> Amber -> Coral live spectrum
+            Rectangle {
+                vertical-stretch: 1;
+                background: #080E12A0;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #152129;
+                clip: true;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    padding-top: 8px;
+                    padding-bottom: 6px;
+                    spacing: 3px;
+
+                    for level[i] in root.spectrum-bars : Rectangle {
+                        horizontal-stretch: 1;
+                        property <float> t: i / Math.max(1.0, root.spectrum-bars.length - 1.0);
+                        property <float> clamped: Math.clamp(level, 0.04, 1.0);
+                        property <color> bar-col: t < 0.38 ? #1FE09E :
+                            t < 0.58 ? #7EE052 :
+                            t < 0.78 ? #F5B02E : #E67638;
+
+                        Rectangle {
+                            x: 0px;
+                            y: parent.height * (1.0 - clamped);
+                            width: parent.width;
+                            height: Math.max(2px, parent.height * clamped);
+                            border-radius: 2px;
+                            background: @linear-gradient(180deg, bar-col 0%, bar-col.with-alpha(0.55) 100%);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Latency Card
+        GlassPanel {
+            horizontal-stretch: 0.9;
+            min-width: 146px;
+            panel-padding: 12px;
+            panel-spacing: 6px;
+
+            HorizontalLayout {
+                spacing: 7px;
+                alignment: start;
+
+                Image {
+                    width: 14px;
+                    height: 14px;
+                    source: @image-url("../../assets/icons/clock.svg");
+                    colorize: Theme.text-secondary;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                Text {
+                    text: "Latency";
+                    font-size: 12.5px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                text: root.latency-text;
+                font-family: Theme.font-mono;
+                font-size: 17px;
+                font-weight: 700;
+                color: Theme.accent-bright;
+                horizontal-alignment: center;
+            }
+
+            // Live Latency Sparkline
+            Rectangle {
+                vertical-stretch: 1;
+                background: transparent;
+                clip: true;
+
+                if root.latency-sparkline-fill != "" : Path {
+                    width: parent.width;
+                    height: parent.height;
+                    viewbox-width: 1000;
+                    viewbox-height: 1000;
+                    fit: fill;
+                    commands: root.latency-sparkline-fill;
+                    fill: @linear-gradient(180deg, Theme.accent.with-alpha(0.28) 0%, transparent 100%);
+                    stroke: transparent;
+                }
+
+                if root.latency-sparkline != "" : Path {
+                    width: parent.width;
+                    height: parent.height;
+                    viewbox-width: 1000;
+                    viewbox-height: 1000;
+                    fit: fill;
+                    commands: root.latency-sparkline;
+                    stroke: Theme.accent;
+                    stroke-width: 1.6px;
+                    fill: transparent;
+                }
+            }
+        }
+    }
+}

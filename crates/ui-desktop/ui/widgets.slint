@@ -1,16 +1,32 @@
-import { ComboBox } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { MiniEqNode } from "types.slint";
 
 export component SectionLabel inherits Text {
     in property <string> label-text <=> root.text;
     font-size: 11px;
     font-weight: 700;
-    letter-spacing: 0.8px;
+    letter-spacing: 0.7px;
     color: Theme.text-dim;
 }
 
+export component GlassPanel inherits Rectangle {
+    in property <length> panel-padding: 14px;
+    in property <length> panel-spacing: 12px;
+    background: Theme.bg-panel;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: Theme.radius-xl;
+
+    VerticalLayout {
+        padding: root.panel-padding;
+        spacing: root.panel-spacing;
+        @children
+    }
+}
+
 export component SurfaceCard inherits Rectangle {
-    in property <length> card-padding: 16px;
+    in property <length> card-padding: 14px;
     in property <length> card-spacing: 10px;
     background: Theme.bg-card;
     border-width: 1px;
@@ -21,30 +37,6 @@ export component SurfaceCard inherits Rectangle {
         padding: root.card-padding;
         spacing: root.card-spacing;
         @children
-    }
-}
-
-export component KpiCard inherits SurfaceCard {
-    in property <string> label;
-    in property <string> value;
-    in property <color> accent: Theme.text;
-    card-padding: 14px;
-    card-spacing: 6px;
-
-    Text {
-        text: root.label;
-        font-size: 11px;
-        font-weight: 700;
-        letter-spacing: 0.8px;
-        color: Theme.text-muted;
-    }
-
-    Text {
-        text: root.value;
-        font-size: 20px;
-        font-weight: 700;
-        color: root.accent;
-        overflow: elide;
     }
 }
 
@@ -71,6 +63,8 @@ export component StatusBadge inherits Rectangle {
             height: 7px;
             border-radius: 4px;
             background: root.fg;
+            drop-shadow-blur: 6px;
+            drop-shadow-color: root.fg.with-alpha(0.7);
             y: (parent.height - self.height) / 2;
         }
 
@@ -89,10 +83,13 @@ export component PillButton inherits Rectangle {
     in property <bool> active: false;
     in property <bool> enabled: true;
     in property <string> tone: "accent";
+    in property <color> custom-accent: transparent;
+    in property <bool> use-custom-accent: false;
+    in property <length> font-size: 12px;
     callback clicked();
 
-    property <color> tone-fg: Theme.tone-color(root.tone);
-    property <color> tone-bg: Theme.tone-soft(root.tone);
+    property <color> tone-fg: root.use-custom-accent ? root.custom-accent : Theme.tone-color(root.tone);
+    property <color> tone-bg: root.use-custom-accent ? root.custom-accent.with-alpha(0.22) : Theme.tone-soft(root.tone);
 
     min-height: 28px;
     min-width: 34px;
@@ -100,26 +97,30 @@ export component PillButton inherits Rectangle {
     border-width: 1px;
     border-color: !root.enabled ? Theme.border-subtle :
         root.active ? root.tone-fg :
-        ta.has-hover ? root.tone-fg.with-alpha(0.6) : Theme.border;
+        ta.has-hover ? root.tone-fg.with-alpha(0.65) : Theme.border;
     background: !root.enabled ? Theme.bg-inset :
         root.active ? root.tone-bg :
-        ta.pressed ? Theme.bg-hover :
-        ta.has-hover ? Theme.bg-hover : Theme.bg-control;
+        ta.pressed ? Theme.bg-control-hover :
+        ta.has-hover ? Theme.bg-control-hover : Theme.bg-control;
+    drop-shadow-blur: root.active && root.enabled ? 10px : 0px;
+    drop-shadow-color: root.tone-fg.with-alpha(0.35);
     opacity: root.enabled ? 1.0 : 0.45;
+
+    animate background, border-color { duration: 140ms; }
 
     HorizontalLayout {
         padding-left: 11px;
         padding-right: 11px;
-        padding-top: 5px;
-        padding-bottom: 5px;
+        padding-top: 4px;
+        padding-bottom: 4px;
         alignment: center;
 
         Text {
             text: root.text;
-            font-size: 12px;
+            font-size: root.font-size;
             font-weight: root.active ? 700 : 600;
             color: !root.enabled ? Theme.text-muted :
-                root.active ? root.tone-fg : Theme.text;
+                root.active ? #FFFFFF : Theme.text-secondary;
             vertical-alignment: center;
             horizontal-alignment: center;
         }
@@ -132,32 +133,76 @@ export component PillButton inherits Rectangle {
     }
 }
 
-export component IconButton inherits Rectangle {
-    in property <string> glyph;
-    in property <string> tooltip;
-    in property <bool> enabled: true;
+export component RoutingPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <color> accent: Theme.accent;
     callback clicked();
 
-    width: 30px;
-    height: 30px;
-    border-radius: Theme.radius-md;
+    height: 28px;
+    horizontal-stretch: 1;
+    border-radius: 6px;
     border-width: 1px;
-    border-color: !root.enabled ? Theme.border-subtle :
-        ta.has-hover ? Theme.accent.with-alpha(0.6) : Theme.border;
-    background: !root.enabled ? Theme.bg-inset :
-        ta.pressed ? Theme.bg-hover :
-        ta.has-hover ? Theme.bg-hover : Theme.bg-control;
+    border-color: root.active ? root.accent :
+        ta.has-hover ? root.accent.with-alpha(0.5) : #23303A;
+    background: root.active ?
+        @linear-gradient(180deg, root.accent.with-alpha(0.55) 0%, root.accent.with-alpha(0.28) 100%) :
+        ta.pressed ? #21303B :
+        ta.has-hover ? #1C2730 : #151E25;
+    drop-shadow-blur: root.active ? 10px : 0px;
+    drop-shadow-color: root.accent.with-alpha(0.45);
+
+    animate background, border-color { duration: 120ms; }
+
+    Text {
+        text: root.label;
+        font-size: 11px;
+        font-weight: root.active ? 700 : 600;
+        color: root.active ? #FFFFFF : Theme.text-secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SvgIconButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> tooltip;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <color> accent: Theme.accent;
+    in property <length> icon-size: 16px;
+    callback clicked();
+
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: root.active ? root.accent :
+        ta.has-hover ? root.accent.with-alpha(0.55) : Theme.border;
+    background: root.active ? root.accent.with-alpha(0.2) :
+        ta.pressed ? Theme.bg-control-hover :
+        ta.has-hover ? Theme.bg-control-hover : Theme.bg-control;
+    drop-shadow-blur: root.active ? 12px : 0px;
+    drop-shadow-color: root.accent.with-alpha(0.45);
     opacity: root.enabled ? 1.0 : 0.45;
     accessible-role: button;
     accessible-label: root.tooltip;
 
-    Text {
-        text: root.glyph;
-        font-size: 15px;
-        font-weight: 700;
-        color: root.enabled ? Theme.text : Theme.text-muted;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    animate background, border-color { duration: 140ms; }
+
+    Image {
+        width: root.icon-size;
+        height: root.icon-size;
+        source: root.icon;
+        colorize: root.active ? root.accent :
+            ta.has-hover ? Theme.text : Theme.text-secondary;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
     }
 
     ta := TouchArea {
@@ -167,38 +212,56 @@ export component IconButton inherits Rectangle {
     }
 }
 
-export component NavItem inherits Rectangle {
-    in property <string> glyph;
+export component SidebarNavItem inherits Rectangle {
+    in property <image> icon;
     in property <string> label;
     in property <bool> active: false;
-    in property <bool> collapsed: false;
     callback clicked();
 
-    height: 38px;
-    border-radius: Theme.radius-md;
+    height: 40px;
+    border-radius: 10px;
     border-width: 1px;
-    border-color: root.active ? Theme.accent.with-alpha(0.55) : transparent;
-    background: root.active ? Theme.accent-soft :
-        ta.has-hover ? Theme.bg-hover : transparent;
+    border-color: root.active ? Theme.accent.with-alpha(0.65) :
+        ta.has-hover ? Theme.border : transparent;
+    background: root.active ?
+        @linear-gradient(90deg, #1FE09E66 0%, #166F5944 55%, #0D292622 100%) :
+        ta.has-hover ? #131E26AA : transparent;
+    drop-shadow-blur: root.active ? 14px : 0px;
+    drop-shadow-color: Theme.accent.with-alpha(0.32);
+
+    animate background, border-color { duration: 150ms; }
+
+    // Left emerald active indicator glow bar
+    if root.active : Rectangle {
+        x: 0px;
+        y: 8px;
+        width: 3px;
+        height: parent.height - 16px;
+        border-radius: 2px;
+        background: Theme.accent-bright;
+    }
 
     HorizontalLayout {
-        padding-left: root.collapsed ? 0px : 12px;
-        padding-right: root.collapsed ? 0px : 12px;
-        spacing: 10px;
-        alignment: root.collapsed ? center : start;
+        padding-left: 14px;
+        padding-right: 12px;
+        spacing: 11px;
+        alignment: start;
 
-        Text {
-            text: root.glyph;
-            font-size: 16px;
-            color: root.active ? Theme.accent : Theme.text-dim;
-            vertical-alignment: center;
+        Image {
+            width: 17px;
+            height: 17px;
+            source: root.icon;
+            colorize: root.active ? #FFFFFF :
+                ta.has-hover ? Theme.text : Theme.text-dim;
+            y: (parent.height - self.height) / 2;
         }
 
-        if !root.collapsed : Text {
+        Text {
             text: root.label;
             font-size: 13px;
             font-weight: root.active ? 700 : 500;
-            color: root.active ? Theme.text : Theme.text-dim;
+            color: root.active ? #FFFFFF :
+                ta.has-hover ? Theme.text : Theme.text-secondary;
             vertical-alignment: center;
         }
     }
@@ -209,108 +272,236 @@ export component NavItem inherits Rectangle {
     }
 }
 
-export component SelectBox inherits Rectangle {
+export component ToggleSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <color> accent: Theme.accent;
+    callback toggled(bool);
+
+    width: 44px;
+    height: 24px;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: root.checked ? root.accent : Theme.border-bright;
+    background: root.checked ?
+        @linear-gradient(90deg, #169B71 0%, root.accent 100%) : #162028;
+    drop-shadow-blur: root.checked ? 10px : 0px;
+    drop-shadow-color: root.accent.with-alpha(0.45);
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    animate background, border-color { duration: 150ms; }
+
+    Rectangle {
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        y: (parent.height - self.height) / 2;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: #FFFFFF;
+        drop-shadow-blur: 4px;
+        drop-shadow-color: #00000066;
+
+        animate x { duration: 150ms; easing: ease-out; }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.toggled(!root.checked); }
+    }
+}
+
+export component DarkSelect inherits Rectangle {
     in property <[string]> model;
     in property <int> current-index: -1;
+    in property <string> placeholder: "Select...";
     in property <bool> enabled: true;
+    in property <bool> show-icon: false;
+    in property <image> leading-icon;
+    in property <color> icon-tint: Theme.text-secondary;
     callback selected(int);
 
-    height: 30px;
+    height: 32px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: ta.has-hover && root.enabled ? Theme.border-bright : #22303A;
+    background: ta.pressed && root.enabled ? #1F2C36 :
+        ta.has-hover && root.enabled ? #1A242D : #141D24;
+    opacity: root.enabled ? 1.0 : 0.5;
 
-    cb := ComboBox {
-        width: parent.width;
-        height: parent.height;
-        model: root.model;
-        current-index: root.current-index;
+    animate background, border-color { duration: 120ms; }
+
+    property <string> current-text: (root.current-index >= 0 && root.current-index < root.model.length) ?
+        root.model[root.current-index] : root.placeholder;
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 8px;
+        spacing: 7px;
+
+        if root.show-icon : Image {
+            width: 14px;
+            height: 14px;
+            source: root.leading-icon;
+            colorize: root.icon-tint;
+            y: (parent.height - self.height) / 2;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.current-text;
+            font-size: 11.5px;
+            font-weight: 500;
+            color: (root.current-index >= 0 && root.current-index < root.model.length) ? Theme.text : Theme.text-dim;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Image {
+            width: 12px;
+            height: 12px;
+            source: @image-url("../../assets/icons/chevron-down.svg");
+            colorize: Theme.text-dim;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+
+    ta := TouchArea {
         enabled: root.enabled;
-        selected(val) => {
-            root.selected(self.current-index);
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if root.model.length > 0 {
+                popup.show();
+            }
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: Math.max(root.width, 168px);
+        height: Math.min(240px, root.model.length * 34px + 12px);
+        close-policy: close-on-click-outside;
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Theme.bg-popup;
+            border-width: 1px;
+            border-color: Theme.border-bright;
+            border-radius: 9px;
+            drop-shadow-blur: 16px;
+            drop-shadow-color: #00000099;
+            clip: true;
+
+            ScrollView {
+                width: 100%;
+                height: 100%;
+
+                VerticalLayout {
+                    padding: 5px;
+                    spacing: 2px;
+                    alignment: start;
+
+                    for item[idx] in root.model : Rectangle {
+                        height: 32px;
+                        border-radius: 6px;
+                        background: idx == root.current-index ? Theme.accent-soft :
+                            item-ta.pressed ? #223240 :
+                            item-ta.has-hover ? #1B2833 : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 9px;
+
+                            Text {
+                                text: item;
+                                font-size: 11.5px;
+                                font-weight: idx == root.current-index ? 700 : 500;
+                                color: idx == root.current-index ? Theme.accent-bright : Theme.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        item-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.selected(idx);
+                                popup.close();
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
-export component AudioFader inherits Rectangle {
+// Slim glowing vertical fader matching left side of each channel card (touch & stylus friendly)
+export component SlimVerticalFader inherits Rectangle {
     in property <float> value: 0.0;
     in property <float> minimum: -60.0;
     in property <float> maximum: 12.0;
     in property <float> default-value: 0.0;
-    in property <length> handle-height: 20px;
+    in property <color> accent: Theme.accent;
     callback changed(float);
     callback reset();
 
-    width: 34px;
-    height: 124px;
+    width: 24px;
+    height: 118px;
     background: transparent;
 
+    property <length> thumb-h: 16px;
     property <float> norm: Math.clamp((root.value - root.minimum) / Math.max(0.0001, root.maximum - root.minimum), 0.0, 1.0);
-    property <length> travel: Math.max(1px, root.height - root.handle-height);
+    property <length> travel: Math.max(1px, root.height - root.thumb-h);
     property <length> thumb-y: (1.0 - root.norm) * root.travel;
     property <length> drag-offset: 0px;
 
     public pure function value-at(y-pos: length) -> float {
-        return root.minimum + (1.0 - Math.clamp((y-pos - root.handle-height / 2) / root.travel, 0.0, 1.0)) * (root.maximum - root.minimum);
+        return root.minimum + (1.0 - Math.clamp((y-pos - root.thumb-h / 2) / root.travel, 0.0, 1.0)) * (root.maximum - root.minimum);
     }
 
-    // Recessed track
+    // Track
     Rectangle {
         x: (parent.width - self.width) / 2;
-        y: root.handle-height / 2;
-        width: 6px;
-        height: parent.height - root.handle-height;
-        border-radius: 3px;
-        background: Theme.bg-inset;
-        border-width: 1px;
-        border-color: Theme.border-subtle;
+        y: root.thumb-h / 2;
+        width: 4px;
+        height: parent.height - root.thumb-h;
+        border-radius: 2px;
+        background: #1A242D;
 
-        // Cyan glow fill from bottom up to thumb center
+        // Active glowing fill from bottom up to thumb
         Rectangle {
-            x: 1px;
-            y: Math.max(1px, (1.0 - root.norm) * (parent.height - 2px));
-            width: parent.width - 2px;
-            height: Math.max(0px, parent.height - 1px - self.y);
+            x: 0px;
+            y: Math.max(0px, (1.0 - root.norm) * parent.height);
+            width: parent.width;
+            height: Math.max(0px, parent.height - self.y);
             border-radius: 2px;
-            background: Theme.accent;
+            background: @linear-gradient(180deg, #F5B02E 0%, root.accent 55%, root.accent.with-alpha(0.6) 100%);
         }
     }
 
-    // Unity 0 dB tick mark
-    if root.minimum < 0.0 && root.maximum > 0.0 : Rectangle {
-        property <float> unity-norm: (0.0 - root.minimum) / (root.maximum - root.minimum);
-        x: 2px;
-        y: root.handle-height / 2 + (1.0 - unity-norm) * root.travel;
-        width: 6px;
-        height: 1px;
-        background: Theme.text-muted;
-    }
-
-    // Machined fader cap
+    // Glowing fader pill thumb
     Rectangle {
         x: (parent.width - self.width) / 2;
         y: root.thumb-y;
-        width: 24px;
-        height: root.handle-height;
-        border-radius: Theme.radius-sm;
-        background: ta.pressed || ta.has-hover ? #2C3D4E : #202D3B;
-        border-width: 1px;
-        border-color: ta.pressed ? Theme.accent : ta.has-hover ? Theme.accent.with-alpha(0.75) : Theme.border;
-
-        // Center notch line
-        Rectangle {
-            x: 4px;
-            y: (parent.height - self.height) / 2;
-            width: parent.width - 8px;
-            height: 2px;
-            border-radius: 1px;
-            background: Theme.accent;
-        }
+        width: 14px;
+        height: root.thumb-h;
+        border-radius: 7px;
+        background: ta.pressed || ta.has-hover ? #FFFFFF : #D8E6EE;
+        border-width: 2px;
+        border-color: root.accent;
+        drop-shadow-blur: 8px;
+        drop-shadow-color: root.accent.with-alpha(0.65);
     }
 
     ta := TouchArea {
         mouse-cursor: ns-resize;
         pointer-event(event) => {
-            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                if ta.mouse-y >= root.thumb-y && ta.mouse-y <= root.thumb-y + root.handle-height {
-                    root.drag-offset = ta.mouse-y - (root.thumb-y + root.handle-height / 2);
+            if event.kind == PointerEventKind.down && event.button != PointerEventButton.right && event.button != PointerEventButton.middle {
+                if ta.mouse-y >= root.thumb-y - 6px && ta.mouse-y <= root.thumb-y + root.thumb-h + 6px {
+                    root.drag-offset = ta.mouse-y - (root.thumb-y + root.thumb-h / 2);
                 } else {
                     root.drag-offset = 0px;
                     root.changed(root.value-at(ta.mouse-y));
@@ -328,6 +519,449 @@ export component AudioFader inherits Rectangle {
     }
 }
 
+// Signature Radial Arc Gain Gauge in center of each Channel Card (touch & stylus friendly)
+export component ArcGainGauge inherits Rectangle {
+    in property <float> value: 0.0;
+    in property <float> minimum: -60.0;
+    in property <float> maximum: 12.0;
+    in property <color> accent: Theme.accent;
+    in property <bool> muted: false;
+    callback changed(float);
+    callback reset();
+
+    width: 114px;
+    height: 114px;
+    background: transparent;
+
+    property <float> norm: Math.clamp((root.value - root.minimum) / Math.max(0.0001, root.maximum - root.minimum), 0.0, 1.0);
+    property <color> active-color: root.muted ? Theme.text-muted : root.accent;
+
+    // 270 deg horseshoe: starts at 135 deg (bottom-left), sweeps clockwise to 45 deg (bottom-right)
+    property <float> cx: 50.0;
+    property <float> cy: 52.0;
+    property <float> r: 38.0;
+    property <float> start-x: cx + r * Math.cos(135deg);
+    property <float> start-y: cy + r * Math.sin(135deg);
+    property <float> track-end-x: cx + r * Math.cos(45deg);
+    property <float> track-end-y: cy + r * Math.sin(45deg);
+
+    property <float> sweep-frac: Math.max(0.012, root.norm);
+    property <angle> val-angle: 135deg + root.sweep-frac * 270deg;
+    property <float> val-x: cx + r * Math.cos(val-angle);
+    property <float> val-y: cy + r * Math.sin(val-angle);
+    property <bool> val-large: (root.sweep-frac * 270.0) > 180.0;
+
+    property <float> drag-start-val: 0.0;
+    property <length> drag-start-y: 0px;
+
+    // Dark recessed track arc
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        stroke: #1C2731;
+        stroke-width: 7px;
+        stroke-line-cap: round;
+        fill: transparent;
+
+        MoveTo { x: root.start-x; y: root.start-y; }
+        ArcTo {
+            x: root.track-end-x;
+            y: root.track-end-y;
+            radius-x: root.r;
+            radius-y: root.r;
+            large-arc: true;
+            sweep: true;
+        }
+    }
+
+    // Soft outer glow layer for active arc
+    if root.norm > 0.005 : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        stroke: root.active-color.with-alpha(0.24);
+        stroke-width: 13px;
+        stroke-line-cap: round;
+        fill: transparent;
+
+        MoveTo { x: root.start-x; y: root.start-y; }
+        ArcTo {
+            x: root.val-x;
+            y: root.val-y;
+            radius-x: root.r;
+            radius-y: root.r;
+            large-arc: root.val-large;
+            sweep: true;
+        }
+    }
+
+    // Crisp glowing active arc
+    if root.norm > 0.005 : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        stroke: root.active-color;
+        stroke-width: 7px;
+        stroke-line-cap: round;
+        fill: transparent;
+
+        MoveTo { x: root.start-x; y: root.start-y; }
+        ArcTo {
+            x: root.val-x;
+            y: root.val-y;
+            radius-x: root.r;
+            radius-y: root.r;
+            large-arc: root.val-large;
+            sweep: true;
+        }
+    }
+
+    // Centered dB value readout
+    VerticalLayout {
+        alignment: center;
+        spacing: 1px;
+        padding-top: 6px;
+
+        Text {
+            text: root.muted ? "MUTE" :
+                ((root.value > 0.05 ? "+" : "") + (Math.round(root.value * 10.0) / 10.0) + " dB");
+            font-size: 14px;
+            font-weight: 700;
+            color: root.muted ? Theme.error : #FFFFFF;
+            horizontal-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: ns-resize;
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down && ev.button != PointerEventButton.right && ev.button != PointerEventButton.middle {
+                root.drag-start-val = root.value;
+                root.drag-start-y = ta.mouse-y;
+            }
+        }
+        moved => {
+            if ta.pressed {
+                root.changed(Math.clamp(
+                    root.drag-start-val + ((root.drag-start-y - ta.mouse-y) / 1px) * 0.35,
+                    root.minimum,
+                    root.maximum
+                ));
+            }
+        }
+        double-clicked => { root.reset(); }
+    }
+}
+
+// Dual-column stereo segmented VU meter matching the right side of each channel card
+export component DualPeakMeter inherits Rectangle {
+    in property <float> peak-db: -120.0;
+    in property <float> rms-db: -120.0;
+    in property <float> peak-hold-db: -120.0;
+    in property <int> segments: 20;
+
+    width: 22px;
+    height: 118px;
+    background: transparent;
+
+    property <float> left-norm: Theme.db-to-norm(root.peak-db);
+    property <float> right-norm: Theme.db-to-norm(Math.max(root.rms-db, root.peak-db - 3.0));
+    property <float> hold-norm: Theme.db-to-norm(root.peak-hold-db);
+    property <length> seg-pitch: root.height / root.segments;
+
+    // Left column (Peak)
+    Rectangle {
+        x: 1px;
+        y: 0px;
+        width: 8px;
+        height: root.height;
+        border-radius: 3px;
+        background: #0A1015;
+
+        for i in root.segments : Rectangle {
+            property <int> from-bot: root.segments - 1 - i;
+            property <float> frac: (from-bot + 0.5) / root.segments;
+            property <bool> lit: root.left-norm >= frac;
+            property <color> seg-color: frac > 0.86 ? #F06245 :
+                frac > 0.66 ? #F5B832 :
+                frac > 0.45 ? #8EE04C : #1FE09E;
+
+            x: 1px;
+            y: 2px + i * ((root.height - 4px) / root.segments);
+            width: 6px;
+            height: Math.max(2px, ((root.height - 4px) / root.segments) - 1.5px);
+            border-radius: 1px;
+            background: lit ? seg-color : seg-color.with-alpha(0.11);
+        }
+
+        if root.peak-hold-db > -59.0 : Rectangle {
+            x: 1px;
+            y: 2px + (1.0 - root.hold-norm) * (root.height - 6px);
+            width: 6px;
+            height: 2px;
+            background: #FFFFFF;
+        }
+    }
+
+    // Right column (RMS / stereo balance)
+    Rectangle {
+        x: 13px;
+        y: 0px;
+        width: 8px;
+        height: root.height;
+        border-radius: 3px;
+        background: #0A1015;
+
+        for i in root.segments : Rectangle {
+            property <int> from-bot: root.segments - 1 - i;
+            property <float> frac: (from-bot + 0.5) / root.segments;
+            property <bool> lit: root.right-norm >= frac;
+            property <color> seg-color: frac > 0.86 ? #F06245 :
+                frac > 0.66 ? #F5B832 :
+                frac > 0.45 ? #8EE04C : #1FE09E;
+
+            x: 1px;
+            y: 2px + i * ((root.height - 4px) / root.segments);
+            width: 6px;
+            height: Math.max(2px, ((root.height - 4px) / root.segments) - 1.5px);
+            border-radius: 1px;
+            background: lit ? seg-color : seg-color.with-alpha(0.11);
+        }
+    }
+}
+
+// Compact mini EQ frequency-response plot inside each channel card
+export component MiniEqPlot inherits Rectangle {
+    in property <string> curve-commands;
+    in property <string> fill-commands;
+    in property <[MiniEqNode]> nodes;
+    in property <color> accent: Theme.accent;
+    callback clicked();
+
+    min-height: 92px;
+    border-radius: 8px;
+    background: #0B1116;
+    border-width: 1px;
+    border-color: ta.has-hover ? root.accent.with-alpha(0.45) : #19252E;
+    clip: true;
+
+    animate border-color { duration: 140ms; }
+
+    property <length> pad-l: 24px;
+    property <length> pad-r: 10px;
+    property <length> pad-t: 10px;
+    property <length> pad-b: 20px;
+    property <length> plot-w: Math.max(10px, root.width - pad-l - pad-r);
+    property <length> plot-h: Math.max(10px, root.height - pad-t - pad-b);
+
+    // Horizontal grid lines (+12, 0, -12)
+    for row[idx] in ["+12", "0", "-12"] : Rectangle {
+        x: root.pad-l;
+        y: root.pad-t + idx * (root.plot-h / 2.0);
+        width: root.plot-w;
+        height: 1px;
+        background: idx == 1 ? #243440 : #162129;
+
+        Text {
+            x: -22px;
+            y: -6px;
+            width: 19px;
+            text: row;
+            font-size: 8.5px;
+            color: Theme.text-muted;
+            horizontal-alignment: right;
+        }
+    }
+
+    // Vertical log-frequency ticks (20, 100, 1k, 10k, 20k)
+    for tick[idx] in [
+        { label: "20", pos: 0.0 },
+        { label: "100", pos: 0.233 },
+        { label: "1k", pos: 0.566 },
+        { label: "10k", pos: 0.87 },
+        { label: "20k", pos: 1.0 },
+    ] : Rectangle {
+        x: root.pad-l + tick.pos * root.plot-w;
+        y: root.pad-t;
+        width: 1px;
+        height: root.plot-h;
+        background: #152028;
+
+        Text {
+            x: idx == 0 ? 0px : idx == 4 ? -14px : idx == 3 ? -12px : -9px;
+            y: root.plot-h + 4px;
+            text: tick.label;
+            font-size: 8.5px;
+            color: Theme.text-muted;
+        }
+    }
+
+    // Subtle translucent area under the curve
+    if root.fill-commands != "" : Path {
+        x: root.pad-l;
+        y: root.pad-t;
+        width: root.plot-w;
+        height: root.plot-h;
+        viewbox-width: 1000;
+        viewbox-height: 1000;
+        fit: fill;
+        commands: root.fill-commands;
+        fill: @linear-gradient(180deg, root.accent.with-alpha(0.24) 0%, root.accent.with-alpha(0.02) 100%);
+        stroke: transparent;
+    }
+
+    // Main EQ curve stroke
+    if root.curve-commands != "" : Path {
+        x: root.pad-l;
+        y: root.pad-t;
+        width: root.plot-w;
+        height: root.plot-h;
+        viewbox-width: 1000;
+        viewbox-height: 1000;
+        fit: fill;
+        commands: root.curve-commands;
+        stroke: root.accent;
+        stroke-width: 1.8px;
+        fill: transparent;
+    }
+
+    // Glowing EQ band dots
+    for n in root.nodes : Rectangle {
+        x: root.pad-l + n.x * root.plot-w - 3.5px;
+        y: root.pad-t + n.y * root.plot-h - 3.5px;
+        width: 7px;
+        height: 7px;
+        border-radius: 4px;
+        background: n.enabled ? root.accent : Theme.text-muted;
+        border-width: 1.5px;
+        border-color: #FFFFFFAA;
+        drop-shadow-blur: n.enabled ? 6px : 0px;
+        drop-shadow-color: root.accent;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Metallic Dark Rotary Knob (Master Gain in Global Controls)
+export component RotaryKnob inherits Rectangle {
+    in property <float> value: 0.0;
+    in property <float> minimum: -24.0;
+    in property <float> maximum: 12.0;
+    in property <color> accent: Theme.accent;
+    callback changed(float);
+    callback reset();
+
+    width: 54px;
+    height: 54px;
+    background: transparent;
+
+    property <float> norm: Math.clamp((root.value - root.minimum) / Math.max(0.0001, root.maximum - root.minimum), 0.0, 1.0);
+    property <angle> ptr-angle: 135deg + root.norm * 270deg;
+    property <float> drag-start-val: 0.0;
+    property <length> drag-start-y: 0px;
+
+    // Outer subtle track arc
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        stroke: #1D2933;
+        stroke-width: 4.5px;
+        stroke-line-cap: round;
+        fill: transparent;
+
+        MoveTo { x: 50.0 + 44.0 * Math.cos(135deg); y: 50.0 + 44.0 * Math.sin(135deg); }
+        ArcTo {
+            x: 50.0 + 44.0 * Math.cos(45deg);
+            y: 50.0 + 44.0 * Math.sin(45deg);
+            radius-x: 44.0;
+            radius-y: 44.0;
+            large-arc: true;
+            sweep: true;
+        }
+    }
+
+    // Active progress arc
+    if root.norm > 0.01 : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        stroke: root.accent;
+        stroke-width: 4.5px;
+        stroke-line-cap: round;
+        fill: transparent;
+
+        MoveTo { x: 50.0 + 44.0 * Math.cos(135deg); y: 50.0 + 44.0 * Math.sin(135deg); }
+        ArcTo {
+            x: 50.0 + 44.0 * Math.cos(root.ptr-angle);
+            y: 50.0 + 44.0 * Math.sin(root.ptr-angle);
+            radius-x: 44.0;
+            radius-y: 44.0;
+            large-arc: (root.norm * 270.0) > 180.0;
+            sweep: true;
+        }
+    }
+
+    // Machined metallic dial body
+    Rectangle {
+        x: 9px;
+        y: 9px;
+        width: 36px;
+        height: 36px;
+        border-radius: 18px;
+        background: @linear-gradient(145deg, #24313C 0%, #0F161C 100%);
+        border-width: 1px;
+        border-color: ta.has-hover || ta.pressed ? root.accent.with-alpha(0.75) : #2D3E4A;
+        drop-shadow-blur: 8px;
+        drop-shadow-color: #00000088;
+
+        // Pointer tick
+        Path {
+            width: 100%;
+            height: 100%;
+            viewbox-width: 100;
+            viewbox-height: 100;
+            stroke: #E8F4FA;
+            stroke-width: 6px;
+            stroke-line-cap: round;
+            fill: transparent;
+
+            MoveTo { x: 50.0 + 14.0 * Math.cos(root.ptr-angle); y: 50.0 + 14.0 * Math.sin(root.ptr-angle); }
+            LineTo { x: 50.0 + 36.0 * Math.cos(root.ptr-angle); y: 50.0 + 36.0 * Math.sin(root.ptr-angle); }
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: ns-resize;
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down && ev.button != PointerEventButton.right && ev.button != PointerEventButton.middle {
+                root.drag-start-val = root.value;
+                root.drag-start-y = ta.mouse-y;
+            }
+        }
+        moved => {
+            if ta.pressed {
+                root.changed(Math.clamp(
+                    root.drag-start-val + ((root.drag-start-y - ta.mouse-y) / 1px) * 0.25,
+                    root.minimum,
+                    root.maximum
+                ));
+            }
+        }
+        double-clicked => { root.reset(); }
+    }
+}
+
+// Glowing Horizontal Slider (used for Master Volume in top bar, EQ sliders, Crossover, Delay)
 export component HorizontalSlider inherits Rectangle {
     in property <float> value: 0.0;
     in property <float> minimum: 0.0;
@@ -335,11 +969,12 @@ export component HorizontalSlider inherits Rectangle {
     in property <float> default-value: 0.0;
     in property <bool> log-scale: false;
     in property <bool> enabled: true;
+    in property <color> accent: Theme.accent;
     callback changed(float);
     callback reset();
 
-    min-width: 80px;
-    height: 22px;
+    min-width: 72px;
+    height: 28px;
     background: transparent;
     opacity: root.enabled ? 1.0 : 0.4;
 
@@ -361,7 +996,7 @@ export component HorizontalSlider inherits Rectangle {
         return root.minimum + Math.clamp(t, 0.0, 1.0) * (root.maximum - root.minimum);
     }
 
-    property <length> thumb-w: 12px;
+    property <length> thumb-w: 16px;
     property <length> travel: Math.max(1px, root.width - root.thumb-w);
     property <float> norm: root.pos-for(root.value);
     property <length> thumb-x: root.norm * root.travel;
@@ -372,42 +1007,43 @@ export component HorizontalSlider inherits Rectangle {
         x: root.thumb-w / 2;
         y: (parent.height - self.height) / 2;
         width: parent.width - root.thumb-w;
-        height: 6px;
+        height: 5px;
         border-radius: 3px;
-        background: Theme.bg-inset;
-        border-width: 1px;
-        border-color: Theme.border-subtle;
+        background: #1A242D;
 
         Rectangle {
-            x: 1px;
-            y: 1px;
-            width: Math.max(0px, root.norm * (parent.width - 2px));
-            height: parent.height - 2px;
-            border-radius: 2px;
-            background: root.enabled ? Theme.accent : Theme.text-muted;
+            x: 0px;
+            y: 0px;
+            width: Math.max(0px, root.norm * parent.width);
+            height: parent.height;
+            border-radius: 3px;
+            background: root.enabled ?
+                @linear-gradient(90deg, root.accent.with-alpha(0.75) 0%, root.accent 100%) : Theme.text-muted;
+            drop-shadow-blur: root.enabled ? 6px : 0px;
+            drop-shadow-color: root.accent.with-alpha(0.5);
         }
     }
 
-    // Thumb
+    // Crisp white glowing circular thumb
     Rectangle {
         x: root.thumb-x;
         y: (parent.height - self.height) / 2;
         width: root.thumb-w;
-        height: 14px;
-        border-radius: 3px;
-        background: ta.pressed || ta.has-hover ? #2C3D4E : #202D3B;
-        border-width: 1px;
-        border-color: !root.enabled ? Theme.border-subtle :
-            ta.pressed ? Theme.accent :
-            ta.has-hover ? Theme.accent.with-alpha(0.8) : Theme.border;
+        height: 16px;
+        border-radius: 8px;
+        background: #FFFFFF;
+        border-width: ta.pressed || ta.has-hover ? 2px : 1px;
+        border-color: root.enabled ? root.accent : Theme.border;
+        drop-shadow-blur: 6px;
+        drop-shadow-color: root.accent.with-alpha(0.45);
     }
 
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? ew-resize : default;
         pointer-event(event) => {
-            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                if ta.mouse-x >= root.thumb-x && ta.mouse-x <= root.thumb-x + root.thumb-w {
+            if event.kind == PointerEventKind.down && event.button != PointerEventButton.right && event.button != PointerEventButton.middle {
+                if ta.mouse-x >= root.thumb-x - 6px && ta.mouse-x <= root.thumb-x + root.thumb-w + 6px {
                     root.drag-offset = ta.mouse-x - (root.thumb-x + root.thumb-w / 2);
                 } else {
                     root.drag-offset = 0px;
@@ -430,64 +1066,15 @@ export component HorizontalSlider inherits Rectangle {
     }
 }
 
-export component PeakMeter inherits Rectangle {
-    in property <float> peak-db: -120.0;
-    in property <float> rms-db: -120.0;
-    in property <float> peak-hold-db: -120.0;
-    in property <length> meter-width: 16px;
-    in property <int> segments: 24;
-
-    width: root.meter-width;
-    height: 124px;
-    border-radius: Theme.radius-sm;
-    background: #080B0F;
-    border-width: 1px;
-    border-color: Theme.border-subtle;
-
-    property <float> rms-norm: Theme.db-to-norm(root.rms-db);
-    property <float> peak-norm: Theme.db-to-norm(root.peak-db);
-    property <float> hold-norm: Theme.db-to-norm(root.peak-hold-db);
-    property <length> inner-h: root.height - 6px;
-
-    // Segmented meter column
-    for i in root.segments : Rectangle {
-        property <int> seg-from-bottom: root.segments - 1 - i;
-        property <float> seg-frac: (seg-from-bottom + 0.5) / root.segments;
-        property <float> seg-db: -60.0 + seg-frac * 60.0;
-        property <bool> lit-rms: root.rms-norm >= seg-frac;
-        property <bool> lit-peak: root.peak-norm >= seg-frac;
-        property <color> zone-color: seg-db >= -1.0 ? Theme.error :
-            seg-db >= -12.0 ? Theme.warn : Theme.ok;
-
-        x: 3px;
-        y: 3px + i * (root.inner-h / root.segments);
-        width: root.width - 6px;
-        height: Math.max(1px, (root.inner-h / root.segments) - 1.5px);
-        border-radius: 1px;
-        background: lit-rms ? zone-color :
-            lit-peak ? zone-color.with-alpha(0.45) :
-            zone-color.with-alpha(0.10);
-    }
-
-    // White 2 px peak-hold indicator line
-    if root.peak-hold-db > -59.5 : Rectangle {
-        x: 2px;
-        y: 3px + (1.0 - root.hold-norm) * (root.inner-h - 2px);
-        width: root.width - 4px;
-        height: 2px;
-        background: #FFFFFF;
-    }
-}
-
 export component RingBar inherits VerticalLayout {
     in property <float> fill-pct: 50.0;
     in property <int> underruns: 0;
     spacing: 4px;
 
     Rectangle {
-        height: 8px;
-        border-radius: 4px;
-        background: Theme.bg-inset;
+        height: 6px;
+        border-radius: 3px;
+        background: #0A1015;
         border-width: 1px;
         border-color: Theme.border-subtle;
 
@@ -496,15 +1083,15 @@ export component RingBar inherits VerticalLayout {
             y: 1px;
             width: Math.max(0px, Math.clamp(root.fill-pct / 100.0, 0.0, 1.0) * (parent.width - 2px));
             height: parent.height - 2px;
-            border-radius: 3px;
+            border-radius: 2px;
             background: root.underruns > 0 ? Theme.warn : Theme.accent;
         }
     }
 
     Text {
-        text: "Ring " + Math.round(root.fill-pct) + "% (underruns: " + root.underruns + ")";
+        text: "Ring " + Math.round(root.fill-pct) + "% · " + root.underruns + " underruns";
         font-family: Theme.font-mono;
-        font-size: 11px;
+        font-size: 10.5px;
         color: root.underruns > 0 ? Theme.warn : Theme.text-dim;
     }
 }
