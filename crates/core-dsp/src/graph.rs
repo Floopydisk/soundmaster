@@ -27,6 +27,11 @@ pub const MAX_EQ_BANDS: usize = 10;
 /// Maximum delay supported per output bus in milliseconds (2000 ms per spec).
 pub const MAX_DELAY_MS: f32 = 2000.0;
 
+/// Minimum signed delay offset supported per output bus in milliseconds (-2000 ms).
+/// Negative values advance a bus relative to all other active buses by shifting the
+/// shared baseline delay upward automatically.
+pub const MIN_DELAY_MS: f32 = -2000.0;
+
 /// Immutable snapshot of a single output bus's DSP parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputBusConfig {
@@ -46,6 +51,8 @@ pub struct OutputBusConfig {
     pub auto_sync: bool,
     #[serde(default)]
     pub calibrated_os_latency_ms: f32,
+    #[serde(default)]
+    pub exclusive_mode: bool,
 }
 
 impl Default for OutputBusConfig {
@@ -65,6 +72,7 @@ impl Default for OutputBusConfig {
             active: true,
             auto_sync: false,
             calibrated_os_latency_ms: 0.0,
+            exclusive_mode: false,
         }
     }
 }
@@ -184,6 +192,7 @@ impl OutputBus {
     pub fn apply_config(
         &mut self,
         cfg: &OutputBusConfig,
+        global_delay_offset_ms: f32,
         master_gain_linear: f32,
         limiter_enabled: bool,
         sample_rate: f32,
@@ -203,7 +212,9 @@ impl OutputBus {
         self.crossover
             .reconfigure(cfg.crossover_order, cfg.crossover_freq_hz, sample_rate);
 
-        self.base_delay_ms = cfg.delay_ms.clamp(0.0, MAX_DELAY_MS);
+        let shifted_delay =
+            cfg.delay_ms.clamp(MIN_DELAY_MS, MAX_DELAY_MS) + global_delay_offset_ms.max(0.0);
+        self.base_delay_ms = shifted_delay.clamp(0.0, MAX_DELAY_MS);
         if !cfg.auto_sync {
             self.auto_align_delay_ms = 0.0;
         }
@@ -557,10 +568,20 @@ impl DspGraph {
             .set_mix_coefficients(config.mix_coefficients);
         let master_lin = db_to_linear(config.master_gain_db.clamp(-60.0, 24.0));
         let count = config.buses.len().min(self.output_buses.len());
+        let min_active_delay = config
+            .buses
+            .iter()
+            .take(count)
+            .filter(|b| b.active)
+            .map(|b| b.delay_ms.clamp(MIN_DELAY_MS, MAX_DELAY_MS))
+            .fold(0.0_f32, f32::min);
+        let global_delay_offset_ms = (-min_active_delay).max(0.0);
+
         for (idx, bus_cfg) in config.buses.iter().take(count).enumerate() {
             self.routing_matrix.set_routes_slice(idx, &bus_cfg.routes);
             self.output_buses[idx].apply_config(
                 bus_cfg,
+                global_delay_offset_ms,
                 master_lin,
                 config.limiter_enabled,
                 self.sample_rate,
@@ -1576,5 +1597,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn negative_delay_advances_bus_by_shifting_other_buses() {
+        let sr = 48_000.0;
+        let mut graph = DspGraph::new(sr, 256, 3);
+        let mut cfg = DspGraphConfig::stereo_passthrough();
+        cfg.generation = 2;
+        cfg.buses[0].delay_ms = 0.0;
+        cfg.buses[1].delay_ms = -650.0;
+        graph.apply_config(&cfg);
+
+        // Bus 1 (-650 ms) runs at 0 ms physical delay while Bus 0 shifts to +650 ms.
+        assert!((graph.bus_total_delay_ms(0) - 650.0).abs() < 0.01);
+        assert!((graph.bus_total_delay_ms(1) - 0.0).abs() < 0.01);
+
+        // Up to 2000 ms shift supported without clipping at 500 ms.
+        cfg.generation = 3;
+        cfg.buses[0].delay_ms = 0.0;
+        cfg.buses[1].delay_ms = -1500.0;
+        graph.apply_config(&cfg);
+        assert!((graph.bus_total_delay_ms(0) - 1500.0).abs() < 0.01);
+        assert!((graph.bus_total_delay_ms(1) - 0.0).abs() < 0.01);
     }
 }
