@@ -18,6 +18,7 @@ tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 backend-windows.workspace = true
+windows.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 backend-linux.workspace = true
