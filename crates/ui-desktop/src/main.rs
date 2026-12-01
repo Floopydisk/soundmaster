@@ -13,6 +13,7 @@ use core_dsp::crossover::{CrossoverMode, CrossoverOrder};
 use core_dsp::matrix::{InputChannel, RouteConfig};
 use engine_core::ipc::IpcClient;
 use engine_core::profile::{EngineProfile, OutputBusProfile};
+use engine_core::single_instance::SingleInstanceGuard;
 use engine_core::traits::{
     BusTelemetry, DeviceInfo, DeviceType, EngineStatus, IpcCommand, IpcResponse, VisualizerData,
 };
@@ -1055,7 +1056,11 @@ fn extract_telemetry(
             ),
             None => (SharedString::from("Unassigned"), 6, 2),
         };
-        let delay_samples = ((bus.delay_ms * 0.001) * st.sample_rate as f32).round() as i32;
+        let delay_samples = if st.connected {
+            tel.delay_samples as i32
+        } else {
+            ((bus.delay_ms * 0.001) * st.sample_rate as f32).round() as i32
+        };
 
         let route_l = bus.routes.iter().any(|r| r.source == InputChannel::Left);
         let route_r = bus.routes.iter().any(|r| r.source == InputChannel::Right);
@@ -1108,6 +1113,7 @@ fn extract_telemetry(
             auto_align_delay_ms: tel.auto_align_delay_ms,
             sync_locked: tel.sync_locked,
             dropped_frames: tel.dropped_frames.min(i32::MAX as u64) as i32,
+            exclusive_mode: bus.exclusive_mode,
         });
     }
     (strips, st.bus_model.clone())
@@ -1529,6 +1535,7 @@ fn wire_callbacks(ui: &MainWindow, allow_quit: &Arc<AtomicBool>) {
                     delay_ms: 0.0,
                     calibrated_os_latency_ms: 0.0,
                     auto_sync: false,
+                    exclusive_mode: false,
                     gain_db: 0.0,
                     mute: false,
                     solo: false,
@@ -1823,7 +1830,7 @@ fn wire_output_dsp_callbacks(ui: &MainWindow) {
             let Ok(bus_u) = usize::try_from(bus_idx) else {
                 return;
             };
-            let clamped = delay_ms.clamp(0.0, 2000.0);
+            let clamped = delay_ms.clamp(-2000.0, 2000.0);
             if let Some(bus) = st.profile.buses.get_mut(bus_u) {
                 bus.delay_ms = clamped;
                 st.send_cmd(IpcCommand::SetDelay {
@@ -1846,6 +1853,38 @@ fn wire_output_dsp_callbacks(ui: &MainWindow) {
             if let Some(bus) = st.profile.buses.get_mut(bus_u) {
                 bus.auto_sync = enabled;
                 st.send_cmd(IpcCommand::SetAutoSync {
+                    bus_index: bus_u,
+                    enabled,
+                });
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_exclusive_mode(move |bus_idx, enabled| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            let target_dev = st
+                .profile
+                .buses
+                .get(bus_u)
+                .map(|b| b.device_id.clone())
+                .unwrap_or_default();
+            if let Some(bus) = st.profile.buses.get_mut(bus_u) {
+                bus.exclusive_mode = enabled;
+                if !target_dev.is_empty() {
+                    for sibling in &mut st.profile.buses {
+                        if sibling.device_id == target_dev {
+                            sibling.exclusive_mode = enabled;
+                        }
+                    }
+                }
+                st.send_cmd(IpcCommand::SetExclusiveMode {
                     bus_index: bus_u,
                     enabled,
                 });
@@ -1975,6 +2014,11 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+
+    let Some(_instance_guard) = SingleInstanceGuard::acquire(r"Local\SoundMasterUi_v1")? else {
+        tracing::info!("Another instance of SoundMaster UI is already running; exiting cleanly.");
+        return Ok(());
+    };
 
     let window_visible = Arc::new(AtomicBool::new(true));
     let vis_notify = Arc::new(Notify::new());
