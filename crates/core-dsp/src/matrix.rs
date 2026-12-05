@@ -403,9 +403,10 @@ impl RoutingMatrix {
     #[must_use]
     pub fn has_bus_routes(&self) -> bool {
         self.buses.iter().any(|bus| {
-            bus.routes[..bus.len].iter().flatten().any(|r| {
-                matches!(r.source, InputChannel::Bus(_)) && r.effective_gain() != 0.0
-            })
+            bus.routes[..bus.len]
+                .iter()
+                .flatten()
+                .any(|r| matches!(r.source, InputChannel::Bus(_)) && r.effective_gain() != 0.0)
         })
     }
 
@@ -516,7 +517,10 @@ impl RoutingMatrix {
         };
 
         let c = self.mix_coeffs;
-        let is_51_plus = matches!(layout, ChannelLayout::Surround51 | ChannelLayout::Surround71);
+        let is_51_plus = matches!(
+            layout,
+            ChannelLayout::Surround51 | ChannelLayout::Surround71
+        );
         let is_71 = layout == ChannelLayout::Surround71;
 
         for route in bus.routes[..bus.len].iter().flatten() {
@@ -721,12 +725,25 @@ mod tests {
         let lfe = [0.6_f32; 16];
         let sl = [0.2_f32; 16];
         let rl = [0.4_f32; 16];
-        let inputs: [&[f32]; MAX_INPUT_CHANNELS] = [&zeros, &zeros, &zeros, &lfe, &rl, &zeros, &sl, &zeros];
+        let inputs: [&[f32]; MAX_INPUT_CHANNELS] =
+            [&zeros, &zeros, &zeros, &lfe, &rl, &zeros, &sl, &zeros];
 
         let mut mono_out = [0.0_f32; 16];
         let mut sub_out = [0.0_f32; 16];
-        matrix.process_single_bus_multichannel(0, &inputs, ChannelLayout::Surround71, &|_| None, &mut mono_out);
-        matrix.process_single_bus_multichannel(1, &inputs, ChannelLayout::Surround71, &|_| None, &mut sub_out);
+        matrix.process_single_bus_multichannel(
+            0,
+            &inputs,
+            ChannelLayout::Surround71,
+            &|_| None,
+            &mut mono_out,
+        );
+        matrix.process_single_bus_multichannel(
+            1,
+            &inputs,
+            ChannelLayout::Surround71,
+            &|_| None,
+            &mut sub_out,
+        );
 
         let c = matrix.mix_coefficients();
         let expected_mono = 0.5 * c.surround_downmix * 0.2 + 0.5 * c.rear_downmix * 0.4;
@@ -767,8 +784,20 @@ mod tests {
 
         let mut dl = [0.0_f32; 10];
         let mut dr = [0.0_f32; 10];
-        matrix.process_single_bus_multichannel(0, &inputs, ChannelLayout::Surround71, &|_| None, &mut dl);
-        matrix.process_single_bus_multichannel(1, &inputs, ChannelLayout::Surround71, &|_| None, &mut dr);
+        matrix.process_single_bus_multichannel(
+            0,
+            &inputs,
+            ChannelLayout::Surround71,
+            &|_| None,
+            &mut dl,
+        );
+        matrix.process_single_bus_multichannel(
+            1,
+            &inputs,
+            ChannelLayout::Surround71,
+            &|_| None,
+            &mut dr,
+        );
 
         let expected_left = 0.5 + 0.5 * 0.4 + 0.4 * 0.3 + 0.2 * 0.5 + 0.3 * 0.2;
         let expected_right = 0.25 + 0.5 * 0.4 + 0.4 * 0.6 + 0.2 * 0.5 + 0.3 * 0.1;
@@ -792,19 +821,49 @@ mod tests {
         let inputs: [&[f32]; MAX_INPUT_CHANNELS] = [&l, &r, &[], &[], &[], &[], &[], &[]];
         let mut out = [0.0_f32; 9];
 
-        matrix.process_single_bus_multichannel(0, &inputs, ChannelLayout::Stereo, &|_| None, &mut out);
+        matrix.process_single_bus_multichannel(
+            0,
+            &inputs,
+            ChannelLayout::Stereo,
+            &|_| None,
+            &mut out,
+        );
         assert!((out[0] - 0.5).abs() < 1e-6); // 0.5 * (0.8 + 0.2)
 
-        matrix.process_single_bus_multichannel(1, &inputs, ChannelLayout::Stereo, &|_| None, &mut out);
+        matrix.process_single_bus_multichannel(
+            1,
+            &inputs,
+            ChannelLayout::Stereo,
+            &|_| None,
+            &mut out,
+        );
         assert!((out[0] - 0.3).abs() < 1e-6); // 0.5 * (0.8 - 0.2)
 
-        matrix.process_single_bus_multichannel(2, &inputs, ChannelLayout::Stereo, &|_| None, &mut out);
+        matrix.process_single_bus_multichannel(
+            2,
+            &inputs,
+            ChannelLayout::Stereo,
+            &|_| None,
+            &mut out,
+        );
         assert!((out[0] + 0.3).abs() < 1e-6); // 0.5 * (0.2 - 0.8)
 
-        matrix.process_single_bus_multichannel(3, &inputs, ChannelLayout::Stereo, &|_| None, &mut out);
+        matrix.process_single_bus_multichannel(
+            3,
+            &inputs,
+            ChannelLayout::Stereo,
+            &|_| None,
+            &mut out,
+        );
         assert!((out[0] - 0.3).abs() < 1e-6);
 
-        matrix.process_single_bus_multichannel(4, &inputs, ChannelLayout::Stereo, &|_| None, &mut out);
+        matrix.process_single_bus_multichannel(
+            4,
+            &inputs,
+            ChannelLayout::Stereo,
+            &|_| None,
+            &mut out,
+        );
         assert_eq!(out, [0.0_f32; 9]);
     }
 
