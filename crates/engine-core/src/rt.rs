@@ -81,6 +81,35 @@ pub fn pop_frames(consumer: &mut rtrb::Consumer<f32>, dst: &mut [f32], channels:
     copied
 }
 
+/// Discard oldest frame-aligned samples from `consumer` whenever its queued backlog
+/// exceeds `max_backlog_samples`, trimming down to `target_samples` so scheduling
+/// stalls cannot leave hundreds of milliseconds of stale input latency in the capture ring.
+///
+/// Returns the number of samples discarded. Strictly zero heap allocations.
+#[inline]
+pub fn trim_capture_backlog(
+    consumer: &mut rtrb::Consumer<f32>,
+    target_samples: usize,
+    max_backlog_samples: usize,
+    channels: usize,
+) -> usize {
+    let slots = consumer.slots();
+    if channels == 0 || slots <= max_backlog_samples {
+        return 0;
+    }
+    let keep = frame_floor(target_samples.min(max_backlog_samples), channels);
+    let to_drop = frame_floor(slots.saturating_sub(keep), channels);
+    if to_drop == 0 {
+        return 0;
+    }
+    if let Ok(chunk) = consumer.read_chunk(to_drop) {
+        chunk.commit_all();
+        to_drop
+    } else {
+        0
+    }
+}
+
 /// Lock-free single-waiter wakeup primitive used by the capture thread to wake the
 /// downstream DSP thread immediately when new audio frames arrive.
 #[derive(Debug, Default)]
