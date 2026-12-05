@@ -87,7 +87,7 @@ impl AudioOutputStream for SimulatedClockStream {
             os_padding_frames: self.os_padding_frames.load(Ordering::Acquire) as u32,
             os_buffer_frames: 960,
             stream_latency_ms: f32::from_bits(
-                self.stream_latency_ms_bits.load(Ordering::Acquire) as u32,
+                self.stream_latency_ms_bits.load(Ordering::Acquire) as u32
             ),
             zero_padded_frames: self.zero_padded_frames(),
             valid: true,
@@ -160,7 +160,10 @@ fn long_running_wired_clock_drift_converges_without_underrun_or_overrun() {
 
         assert_eq!(underruns, 0, "true_ppm={true_ppm}: underruns={underruns}");
         assert_eq!(overruns, 0, "true_ppm={true_ppm}: overruns={overruns}");
-        assert!(ctrl.is_stable(), "true_ppm={true_ppm}: controller did not lock");
+        assert!(
+            ctrl.is_stable(),
+            "true_ppm={true_ppm}: controller did not lock"
+        );
         assert!(
             (ctrl.current_drift_ppm() - true_ppm).abs() < 5.0,
             "true_ppm={true_ppm}: converged to {:.2} ppm",
@@ -344,7 +347,10 @@ fn heterogeneous_wired_and_bluetooth_sinks_stay_locked_and_aligned() {
     assert_eq!(sinks[1].overrun_dropped_frames, 0);
 
     let tel = state.collect_telemetry();
-    assert!(tel[0].sync_locked, "wired sink failed to achieve sync_locked");
+    assert!(
+        tel[0].sync_locked,
+        "wired sink failed to achieve sync_locked"
+    );
     assert!(tel[1].sync_locked, "bt sink failed to achieve sync_locked");
     assert!(
         (55.0..=75.0).contains(&tel[0].auto_align_delay_ms),
@@ -445,7 +451,12 @@ fn capture_to_render_latency_budget_caps_backlog_within_20ms() {
     assert_eq!(pushed, quantum_samples * 20);
 
     // Trimming drops oldest excess frames down to 1 block (10 ms), preserving frame alignment.
-    let dropped = trim_capture_backlog(&mut cap_cons, quantum_samples, max_backlog_samples, channels);
+    let dropped = trim_capture_backlog(
+        &mut cap_cons,
+        quantum_samples,
+        max_backlog_samples,
+        channels,
+    );
     assert_eq!(dropped, quantum_samples * 19);
     assert_eq!(cap_cons.slots(), quantum_samples);
     assert_eq!(cap_cons.slots() % channels, 0);
