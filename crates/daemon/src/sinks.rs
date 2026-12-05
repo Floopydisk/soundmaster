@@ -1945,4 +1945,71 @@ mod tests {
             assert!(opened[1].1.exclusive_mode);
         }
     }
+
+    #[test]
+    fn hotplug_disconnect_reconnect_and_format_change_reconciles_pipewire_sinks() {
+        let virtual_sink = make_dev("pw:soundmaster_virtual", 2, true, DeviceType::Virtual);
+        let usb_dac_2ch = make_dev(
+            "pw:alsa_output.usb-DAC-00.analog-stereo",
+            2,
+            false,
+            DeviceType::UsbDac,
+        );
+        let backend = MockBackend::new(vec![virtual_sink.clone(), usb_dac_2ch.clone()]);
+        let backend_devices = Arc::clone(&backend.devices);
+        let opened_configs = Arc::clone(&backend.opened_configs);
+
+        let mut profile = EngineProfile::default_profile();
+        profile.buses[0].device_id = usb_dac_2ch.id.clone();
+        profile.buses[1].device_id = usb_dac_2ch.id.clone();
+        let state = SharedEngineState::new(profile, 8);
+        let devices_cache = Arc::new(Mutex::new(Vec::new()));
+        let (cmd_tx, mut cmd_rx) = rtrb::RingBuffer::new(16);
+        let (_garbage_tx, garbage_rx) = rtrb::RingBuffer::new(16);
+        let (_ev_tx, ev_rx) = mpsc::channel();
+
+        let mut manager = SinkManager::new(
+            backend,
+            Arc::clone(&state),
+            Arc::clone(&devices_cache),
+            SinkManagerConfig {
+                sample_rate: 48_000,
+                block_size: 256,
+                captured_device_id: Some(virtual_sink.id.clone()),
+            },
+            cmd_tx,
+            garbage_rx,
+            ev_rx,
+        );
+
+        // 1. Initial attach: virtual sink is skipped, physical USB DAC attaches at 2ch.
+        manager.reconcile();
+        assert!(
+            matches!(cmd_rx.pop(), Ok(SinkCommand::Add(ref s)) if s.device_id == usb_dac_2ch.id && s.channels == 2)
+        );
+        assert!(cmd_rx.pop().is_err());
+
+        // 2. Unplug USB DAC: SinkManager queues removal without restarting daemon.
+        *backend_devices.lock().expect("lock") = vec![virtual_sink.clone()];
+        manager.reconcile();
+        assert!(matches!(cmd_rx.pop(), Ok(SinkCommand::Remove(ref id)) if id == &usb_dac_2ch.id));
+
+        // 3. Re-plug USB DAC with the same stable PipeWire ID: stream reattaches automatically.
+        *backend_devices.lock().expect("lock") = vec![virtual_sink.clone(), usb_dac_2ch.clone()];
+        manager.reconcile();
+        assert!(
+            matches!(cmd_rx.pop(), Ok(SinkCommand::Add(ref s)) if s.device_id == usb_dac_2ch.id && s.channels == 2)
+        );
+
+        // 4. PipeWire format-change (2ch -> 6ch): old stream removed and reopened at 6ch.
+        let mut usb_dac_6ch = usb_dac_2ch.clone();
+        usb_dac_6ch.channels = 6;
+        *backend_devices.lock().expect("lock") = vec![virtual_sink, usb_dac_6ch];
+        manager.reconcile();
+        assert!(matches!(cmd_rx.pop(), Ok(SinkCommand::Remove(ref id)) if id == &usb_dac_2ch.id));
+        assert!(
+            matches!(cmd_rx.pop(), Ok(SinkCommand::Add(ref s)) if s.device_id == usb_dac_2ch.id && s.channels == 6)
+        );
+        assert_eq!(opened_configs.lock().expect("lock").len(), 3);
+    }
 }

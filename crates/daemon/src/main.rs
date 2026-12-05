@@ -167,6 +167,7 @@ struct EngineRuntime {
     capture_device_id: String,
     capture_device_name: String,
     capture_mode: String,
+    permission_warning: Mutex<Option<String>>,
     capture_stream: Mutex<Option<Box<dyn AudioInputStream>>>,
     #[cfg(windows)]
     default_guard: Mutex<Option<backend_windows::policy_config::DefaultEndpointGuard>>,
@@ -292,6 +293,39 @@ impl EngineRuntime {
                     .load(Ordering::Relaxed),
             );
 
+        let virtual_sink_status = match self.capture_mode.as_str() {
+            "virtual-intercept" => {
+                if intercepting_default {
+                    if self.backend_name == "linux-pipewire" {
+                        "Active (soundmaster_virtual · default sink)".to_string()
+                    } else {
+                        "Active (virtual endpoint · default output)".to_string()
+                    }
+                } else if self.backend_name == "linux-pipewire" {
+                    "Standby (soundmaster_virtual ready; manual route)".to_string()
+                } else {
+                    "Standby (virtual endpoint ready)".to_string()
+                }
+            }
+            "alsa-input" => "ALSA fallback (no virtual sink)".to_string(),
+            "loopback-fallback" => "Loopback fallback".to_string(),
+            _ => "Unavailable".to_string(),
+        };
+        let mut permission_warning = self.permission_warning.lock().ok().and_then(|g| g.clone());
+        if permission_warning.is_none() {
+            if let Some(ref err) = last_error {
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("permission")
+                    || lower.contains("eacces")
+                    || lower.contains("eperm")
+                    || lower.contains("not authorized")
+                    || lower.contains("metadata")
+                {
+                    permission_warning = Some(err.clone());
+                }
+            }
+        }
+
         EngineStatus {
             capture_device_id: self.capture_device_id.clone(),
             capture_device_name: self.capture_device_name.clone(),
@@ -324,6 +358,8 @@ impl EngineRuntime {
             render_underruns,
             worst_callback_us,
             device_generation: self.device_generation.load(Ordering::Acquire),
+            virtual_sink_status,
+            permission_warning,
         }
     }
 
@@ -562,8 +598,13 @@ impl IpcHandler for DaemonIpcHandler {
                 }
                 IpcCommand::SetBusConfig { bus_index, config } => {
                     self.state.update_profile(|p| {
+                        let prev_dev = p.buses.get(bus_index).map(|b| b.device_id.clone());
+                        let next_dev = config.device_id.clone();
                         if let Some(bus) = p.buses.get_mut(bus_index) {
                             *bus = config;
+                        }
+                        if prev_dev.as_deref() != Some(next_dev.as_str()) && !next_dev.is_empty() {
+                            let _ = calibration::reapply_persisted_calibration(p);
                         }
                     });
                     self.session.send_sink_event(ManagerEvent::RoutingChanged);
@@ -749,6 +790,7 @@ impl IpcHandler for DaemonIpcHandler {
                     match calibration::start_acoustic_calibration(
                         self.backend.clone(),
                         Arc::clone(&self.state),
+                        Some(Arc::clone(&self.profiles)),
                         sink_events,
                         Arc::clone(&self.cal_shared),
                         sr,
@@ -1085,7 +1127,8 @@ fn spawn_dsp_thread(
 }
 
 fn load_initial_profile(profiles: &ProfileManager) -> EngineProfile {
-    if let Ok(p) = profiles.load("default") {
+    if let Ok(mut p) = profiles.load("default") {
+        let _ = calibration::reapply_persisted_calibration(&mut p);
         tracing::info!(dir = %profiles.profiles_dir().display(), "loaded default profile");
         p
     } else {
@@ -1101,6 +1144,7 @@ struct CaptureInitResult {
     captured_device_id: Option<String>,
     captured_device_name: String,
     capture_mode: String,
+    permission_warning: Option<String>,
     preferred_physical_id: Option<String>,
     #[cfg(windows)]
     default_guard: Option<backend_windows::policy_config::DefaultEndpointGuard>,
@@ -1161,6 +1205,7 @@ fn start_capture_and_interception(
                     captured_device_id: None,
                     captured_device_name: "None".to_string(),
                     capture_mode: "unavailable".to_string(),
+                    permission_warning: None,
                     preferred_physical_id,
                     default_guard: None,
                 }
@@ -1176,6 +1221,7 @@ fn start_capture_and_interception(
                     captured_device_id: Some(captured_id),
                     captured_device_name: captured_name,
                     capture_mode: mode.as_str().to_string(),
+                    permission_warning: None,
                     preferred_physical_id,
                     default_guard,
                 }
@@ -1188,6 +1234,7 @@ fn start_capture_and_interception(
                 captured_device_id: None,
                 captured_device_name: "None".to_string(),
                 capture_mode: "unavailable".to_string(),
+                permission_warning: None,
                 preferred_physical_id: None,
                 default_guard: None,
             }
@@ -1223,11 +1270,14 @@ fn start_capture_and_interception(
             Some(Arc::clone(dsp_wakeup)),
         ) {
             Ok(Some((virtual_dev, mut capture, mut guard))) => {
+                let mut permission_warning = None;
                 if auto_intercept_default {
                     if let Err(err) = guard.engage() {
-                        tracing::warn!(
-                            "could not switch PipeWire default sink automatically: {err:#}"
+                        let msg = format!(
+                            "Could not switch PipeWire default sink automatically ({err:#}); route audio to soundmaster_virtual manually or check PipeWire metadata permissions."
                         );
+                        tracing::warn!("{msg}");
+                        permission_warning = Some(msg);
                     }
                 }
                 match capture.start() {
@@ -1242,20 +1292,25 @@ fn start_capture_and_interception(
                             captured_device_id: Some(virtual_dev.id),
                             captured_device_name: virtual_dev.name,
                             capture_mode: "virtual-intercept".to_string(),
+                            permission_warning,
                             preferred_physical_id,
                             default_guard: Some(guard),
                         };
                     }
                     Err(err) => {
-                        tracing::error!(
-                            "failed to start PipeWire virtual monitor capture: {err:#}"
+                        let diag = backend_linux::diagnose_device_access_error(
+                            "starting PipeWire virtual monitor capture",
+                            &virtual_dev.name,
+                            &format!("{err:#}"),
                         );
+                        tracing::error!("{diag}");
                         let _ = guard.restore();
                         return CaptureInitResult {
                             stream: None,
                             captured_device_id: None,
                             captured_device_name: "None".to_string(),
                             capture_mode: "unavailable".to_string(),
+                            permission_warning: Some(diag),
                             preferred_physical_id,
                             default_guard: None,
                         };
@@ -1264,12 +1319,18 @@ fn start_capture_and_interception(
             }
             Ok(None) => unreachable!("is_pipewire() checked above"),
             Err(err) => {
-                tracing::error!("failed to initialize PipeWire virtual sink capture: {err:#}");
+                let diag = backend_linux::diagnose_device_access_error(
+                    "creating PipeWire virtual sink",
+                    "soundmaster_virtual",
+                    &format!("{err:#}"),
+                );
+                tracing::error!("{diag}");
                 return CaptureInitResult {
                     stream: None,
                     captured_device_id: None,
                     captured_device_name: "None".to_string(),
                     capture_mode: "unavailable".to_string(),
+                    permission_warning: Some(diag),
                     preferred_physical_id,
                     default_guard: None,
                 };
@@ -1305,6 +1366,7 @@ fn start_capture_and_interception(
             captured_device_id: None,
             captured_device_name: "None".to_string(),
             capture_mode: "unavailable".to_string(),
+            permission_warning: None,
             preferred_physical_id,
             default_guard: None,
         };
@@ -1321,28 +1383,41 @@ fn start_capture_and_interception(
                 captured_device_id: Some(device.id.clone()),
                 captured_device_name: device.name.clone(),
                 capture_mode: "alsa-input".to_string(),
+                permission_warning: None,
                 preferred_physical_id,
                 default_guard: None,
             },
             Err(err) => {
-                tracing::warn!(device = %device.name, "failed to start Linux capture stream: {err:#}");
+                let diag = backend_linux::diagnose_device_access_error(
+                    "starting Linux capture stream",
+                    &device.name,
+                    &format!("{err:#}"),
+                );
+                tracing::warn!("{diag}");
                 CaptureInitResult {
                     stream: None,
                     captured_device_id: None,
                     captured_device_name: "None".to_string(),
                     capture_mode: "unavailable".to_string(),
+                    permission_warning: Some(diag),
                     preferred_physical_id,
                     default_guard: None,
                 }
             }
         },
         Err(err) => {
-            tracing::warn!(device = %device.name, "failed to create Linux capture stream: {err:#}");
+            let diag = backend_linux::diagnose_device_access_error(
+                "creating Linux capture stream",
+                &device.name,
+                &format!("{err:#}"),
+            );
+            tracing::warn!("{diag}");
             CaptureInitResult {
                 stream: None,
                 captured_device_id: None,
                 captured_device_name: "None".to_string(),
                 capture_mode: "unavailable".to_string(),
+                permission_warning: Some(diag),
                 preferred_physical_id,
                 default_guard: None,
             }
@@ -1451,6 +1526,59 @@ async fn run_startup_connectivity_check(runtime: Arc<EngineRuntime>, play_tone: 
     passed
 }
 
+/// Run a timed latency/XRUN soak test against the live audio pipeline and print a
+/// structured JSON telemetry report to stdout for repeatable hardware validation.
+async fn run_soak_test(runtime: Arc<EngineRuntime>, duration_secs: u64, play_tone: bool) -> bool {
+    tracing::info!(
+        duration_secs,
+        play_tone,
+        "starting SoundMaster latency/XRUN soak test"
+    );
+    if play_tone {
+        runtime.trigger_connectivity_test();
+    }
+    let start = Instant::now();
+    let target = Duration::from_secs(duration_secs.max(1));
+    let mut samples_collected = 0u64;
+    while start.elapsed() < target {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        samples_collected += 1;
+        if play_tone && samples_collected % 10 == 0 {
+            runtime.trigger_connectivity_test();
+        }
+    }
+    let st = runtime.snapshot_status();
+    let passed = st.last_error.is_none() && st.xruns == 0 && st.callback_overruns == 0;
+    let report = serde_json::json!({
+        "duration_secs": duration_secs,
+        "passed": passed,
+        "backend": st.backend_name,
+        "capture_mode": st.capture_mode,
+        "virtual_sink_status": st.virtual_sink_status,
+        "negotiated_sample_rate": st.negotiated_sample_rate,
+        "negotiated_quantum": st.negotiated_quantum,
+        "negotiated_latency_ms": st.negotiated_latency_us as f64 / 1000.0,
+        "realtime_active": st.realtime_active,
+        "realtime_policy": st.realtime_policy,
+        "scheduling_warning": st.scheduling_warning,
+        "permission_warning": st.permission_warning,
+        "active_sinks": st.active_sinks,
+        "capture_frames": st.capture_frames,
+        "render_frames": st.render_frames,
+        "xruns": st.xruns,
+        "callback_overruns": st.callback_overruns,
+        "capture_ring_drops": st.capture_ring_drops,
+        "render_underruns": st.render_underruns,
+        "worst_callback_us": st.worst_callback_us,
+        "last_error": st.last_error,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string())
+    );
+    passed
+}
+
 struct AudioPipelineSession {
     sample_rate: u32,
     block_size: usize,
@@ -1550,6 +1678,7 @@ impl AudioPipelineSession {
             capture_device_id: cap_init.captured_device_id.unwrap_or_default(),
             capture_device_name: cap_init.captured_device_name,
             capture_mode: cap_init.capture_mode,
+            permission_warning: Mutex::new(cap_init.permission_warning),
             capture_stream: Mutex::new(cap_init.stream),
             #[cfg(any(windows, target_os = "linux"))]
             default_guard: Mutex::new(cap_init.default_guard),
@@ -1761,7 +1890,10 @@ async fn run_daemon_async(
 
     let shutdown_notify = external_shutdown.unwrap_or_else(|| Arc::new(tokio::sync::Notify::new()));
 
-    let self_test_passed = if self_test_mode {
+    let self_test_passed = if let Some(soak_secs) = opts.soak_test_secs {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        run_soak_test(Arc::clone(&session.runtime), soak_secs, startup_test_tone).await
+    } else if self_test_mode {
         // Wait briefly for SinkManager to attach outputs before playing the L -> R chime.
         tokio::time::sleep(Duration::from_millis(250)).await;
         run_startup_connectivity_check(Arc::clone(&session.runtime), true).await

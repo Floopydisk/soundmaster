@@ -6,11 +6,16 @@ license.workspace = true
 rust-version.workspace = true
 description = "Headless background audio engine daemon with IPC server"
 
+[features]
+default = ["pipewire"]
+pipewire = ["backend-linux/pipewire"]
+
 [dependencies]
 core-dsp.workspace = true
 engine-core.workspace = true
 rtrb.workspace = true
 arc-swap.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
@@ -21,7 +26,7 @@ backend-windows.workspace = true
 windows.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-backend-linux.workspace = true
+backend-linux = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

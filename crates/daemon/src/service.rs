@@ -1,15 +1,17 @@
 //! Windows Service Control Manager (SCM), per-user Registry autostart,
 //! and CLI mode parsing for `soundmaster-daemon`.
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use anyhow::Context;
 use anyhow::{bail, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
 /// Registered Windows Service name (`SoundMasterAudio`).
 pub const SERVICE_NAME: &str = "SoundMasterAudio";
+/// Registered Linux `systemd --user` service unit name.
+pub const SYSTEMD_UNIT_NAME: &str = "soundmaster-daemon.service";
 /// Friendly Windows Service display name shown in `services.msc`.
 pub const SERVICE_DISPLAY_NAME: &str = "SoundMaster Audio Engine";
 /// Windows Service description text.
@@ -39,6 +41,7 @@ pub struct DaemonCliOptions {
     pub no_intercept: bool,
     pub self_test: bool,
     pub test_tone: bool,
+    pub soak_test_secs: Option<u64>,
 }
 
 impl DaemonCliOptions {
@@ -53,6 +56,7 @@ impl DaemonCliOptions {
         let mut no_intercept = false;
         let mut self_test = false;
         let mut test_tone = false;
+        let mut soak_test_secs: Option<u64> = None;
 
         let mut set_action = |next: DaemonAction| -> Result<()> {
             if action_set && action != next {
@@ -64,7 +68,18 @@ impl DaemonCliOptions {
         };
 
         for arg in args.into_iter().skip(1) {
-            match arg.as_ref() {
+            let s = arg.as_ref();
+            if let Some(val) = s.strip_prefix("--soak-test=") {
+                let secs: u64 = val
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --soak-test duration '{val}'"))?;
+                if secs == 0 {
+                    bail!("--soak-test duration must be at least 1 second");
+                }
+                soak_test_secs = Some(secs);
+                continue;
+            }
+            match s {
                 "--service" => set_action(DaemonAction::RunService)?,
                 "--install-service" => set_action(DaemonAction::InstallService)?,
                 "--uninstall-service" => set_action(DaemonAction::UninstallService)?,
@@ -76,6 +91,9 @@ impl DaemonCliOptions {
                     self_test = true;
                     test_tone = true;
                 }
+                "--soak-test" => {
+                    soak_test_secs = Some(30);
+                }
                 "--test-tone" => test_tone = true,
                 unknown => bail!("unknown flag '{unknown}' (run with --help for usage)"),
             }
@@ -86,6 +104,7 @@ impl DaemonCliOptions {
             no_intercept,
             self_test,
             test_tone,
+            soak_test_secs,
         })
     }
 
@@ -101,16 +120,17 @@ USAGE:
 MODES:
     (default)               Run interactively in console/background
     --service               Run under Windows Service Control Manager (SCM)
-    --install-service       Register SoundMasterAudio Windows Service (requires Admin)
-    --uninstall-service     Remove SoundMasterAudio Windows Service (requires Admin)
-    --install-autostart     Register per-user HKCU Run autostart entry
-    --uninstall-autostart   Remove per-user HKCU Run autostart entry
+    --install-service       Register daemon service (Windows SCM or Linux systemd --user)
+    --uninstall-service     Remove daemon service (Windows SCM or Linux systemd --user)
+    --install-autostart     Register per-user autostart (HKCU Run or systemd --user)
+    --uninstall-autostart   Remove per-user autostart entry
     -h, --help              Show this help text
 
 RUNTIME OPTIONS:
-    --no-intercept          Do not switch Windows default playback device automatically
+    --no-intercept          Do not switch system default playback device automatically
     --test-tone             Play startup L -> R -> Both connectivity chime
-    --self-test             Run startup connectivity self-test and exit"
+    --self-test             Run startup connectivity self-test and exit
+    --soak-test[=SECONDS]   Run timed latency/XRUN soak test (default 30s) and emit telemetry JSON"
     }
 }
 
@@ -180,7 +200,55 @@ pub fn build_autostart_delete_args() -> Vec<String> {
     ]
 }
 
-#[cfg(windows)]
+/// Render a `systemd --user` unit file for `soundmaster-daemon` with PipeWire
+/// ordering, restart recovery, and real-time scheduling limits.
+#[must_use]
+pub fn render_systemd_user_unit(exe_path: &Path) -> String {
+    let escaped_exe = exe_path.display().to_string().replace('"', "\\\"");
+    format!(
+        "\
+[Unit]
+Description={SERVICE_DISPLAY_NAME}
+Documentation=https://github.com/soundmaster/soundmaster
+After=pipewire.service pipewire-pulse.service wireplumber.service sound.target
+Wants=pipewire.service wireplumber.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=\"{escaped_exe}\"
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=info
+LimitMEMLOCK=infinity
+LimitRTPRIO=95
+LimitNICE=-19
+
+[Install]
+WantedBy=default.target
+"
+    )
+}
+
+/// Resolve the user's `systemd --user` unit path (`~/.config/systemd/user/soundmaster-daemon.service`).
+pub fn systemd_user_unit_path() -> Result<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg)
+            .join("systemd")
+            .join("user")
+            .join(SYSTEMD_UNIT_NAME));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home)
+            .join(".config")
+            .join("systemd")
+            .join("user")
+            .join(SYSTEMD_UNIT_NAME));
+    }
+    bail!("could not resolve systemd user unit directory (HOME and XDG_CONFIG_HOME are unset)")
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 fn run_tool(program: &str, args: &[String]) -> Result<()> {
     let output = std::process::Command::new(program)
         .args(args)
@@ -239,24 +307,106 @@ pub fn uninstall_autostart() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+/// Install, reload, enable, and start the Linux `systemd --user` service unit.
+#[cfg(target_os = "linux")]
 pub fn install_service() -> Result<()> {
-    bail!("Windows service registration is only supported on Windows")
+    let exe = std::env::current_exe().context("failed to resolve daemon executable path")?;
+    let unit_path = systemd_user_unit_path()?;
+    if let Some(parent) = unit_path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create systemd user unit directory {}",
+                parent.display()
+            )
+        })?;
+    }
+    let unit_body = render_systemd_user_unit(&exe);
+    std::fs::write(&unit_path, unit_body)
+        .with_context(|| format!("failed to write {}", unit_path.display()))?;
+
+    run_tool(
+        "systemctl",
+        &["--user".to_string(), "daemon-reload".to_string()],
+    )
+    .context("systemctl --user daemon-reload failed")?;
+    run_tool(
+        "systemctl",
+        &[
+            "--user".to_string(),
+            "enable".to_string(),
+            "--now".to_string(),
+            SYSTEMD_UNIT_NAME.to_string(),
+        ],
+    )
+    .context("systemctl --user enable --now failed")?;
+
+    tracing::info!(
+        unit = SYSTEMD_UNIT_NAME,
+        path = %unit_path.display(),
+        exe = %exe.display(),
+        "installed and started systemd user service (inspect with `systemctl --user status {}`)",
+        SYSTEMD_UNIT_NAME
+    );
+    Ok(())
 }
 
-#[cfg(not(windows))]
+/// Stop, disable, and remove the Linux `systemd --user` service unit.
+#[cfg(target_os = "linux")]
 pub fn uninstall_service() -> Result<()> {
-    bail!("Windows service removal is only supported on Windows")
+    let _ = run_tool(
+        "systemctl",
+        &[
+            "--user".to_string(),
+            "disable".to_string(),
+            "--now".to_string(),
+            SYSTEMD_UNIT_NAME.to_string(),
+        ],
+    );
+    let unit_path = systemd_user_unit_path()?;
+    if unit_path.exists() {
+        std::fs::remove_file(&unit_path)
+            .with_context(|| format!("failed to remove {}", unit_path.display()))?;
+    }
+    let _ = run_tool(
+        "systemctl",
+        &["--user".to_string(), "daemon-reload".to_string()],
+    );
+    tracing::info!(
+        unit = SYSTEMD_UNIT_NAME,
+        path = %unit_path.display(),
+        "uninstalled systemd user service"
+    );
+    Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub fn install_autostart() -> Result<()> {
-    bail!("Windows registry autostart is only supported on Windows")
+    install_service()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub fn uninstall_autostart() -> Result<()> {
-    bail!("Windows registry autostart is only supported on Windows")
+    uninstall_service()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn install_service() -> Result<()> {
+    bail!("service registration is only supported on Windows and Linux")
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn uninstall_service() -> Result<()> {
+    bail!("service removal is only supported on Windows and Linux")
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn install_autostart() -> Result<()> {
+    bail!("autostart registration is only supported on Windows and Linux")
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn uninstall_autostart() -> Result<()> {
+    bail!("autostart removal is only supported on Windows and Linux")
 }
 
 #[cfg(windows)]
@@ -486,8 +636,30 @@ mod tests {
         let help = DaemonCliOptions::parse(["exe", "--help"]).expect("help");
         assert_eq!(help.action, DaemonAction::PrintHelp);
 
+        let soak_def = DaemonCliOptions::parse(["exe", "--soak-test"]).expect("soak default");
+        assert_eq!(soak_def.soak_test_secs, Some(30));
+
+        let soak_custom = DaemonCliOptions::parse(["exe", "--soak-test=120", "--no-intercept"])
+            .expect("soak 120");
+        assert_eq!(soak_custom.soak_test_secs, Some(120));
+        assert!(soak_custom.no_intercept);
+
+        assert!(DaemonCliOptions::parse(["exe", "--soak-test=0"]).is_err());
         assert!(DaemonCliOptions::parse(["exe", "--service", "--install-service"]).is_err());
         assert!(DaemonCliOptions::parse(["exe", "--bogus-flag"]).is_err());
+    }
+
+    #[test]
+    fn systemd_user_unit_includes_pipewire_ordering_restart_and_rt_limits() {
+        let exe = PathBuf::from("/usr/local/bin/soundmaster-daemon");
+        let unit = render_systemd_user_unit(&exe);
+        assert!(unit.contains("After=pipewire.service pipewire-pulse.service wireplumber.service"));
+        assert!(unit.contains("Wants=pipewire.service wireplumber.service"));
+        assert!(unit.contains("ExecStart=\"/usr/local/bin/soundmaster-daemon\""));
+        assert!(unit.contains("Restart=on-failure"));
+        assert!(unit.contains("Environment=RUST_LOG=info"));
+        assert!(unit.contains("LimitRTPRIO=95"));
+        assert!(unit.contains("WantedBy=default.target"));
     }
 
     #[test]
