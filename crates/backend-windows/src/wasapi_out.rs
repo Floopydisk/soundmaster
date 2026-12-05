@@ -18,11 +18,11 @@ use std::time::Duration;
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    IAudioClient, IAudioClient3, IAudioRenderClient, IMMDevice,
-    AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_EXCLUSIVE,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, WAVE_FORMAT_PCM,
+    IAudioClient, IAudioClient3, IAudioRenderClient, IMMDevice, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    WAVEFORMATEXTENSIBLE_0, WAVE_FORMAT_PCM,
 };
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
@@ -329,12 +329,7 @@ unsafe fn parse_output_mix_format(
 }
 
 #[inline]
-unsafe fn write_output_sample(
-    raw_ptr: *mut u8,
-    idx: usize,
-    sample: f32,
-    fmt: OutputSampleFormat,
-) {
+unsafe fn write_output_sample(raw_ptr: *mut u8, idx: usize, sample: f32, fmt: OutputSampleFormat) {
     let clamped = sample.clamp(-1.0, 1.0);
     match fmt {
         OutputSampleFormat::F32 => unsafe {
@@ -391,8 +386,7 @@ fn select_shared_engine_period(
 }
 
 fn attach_event_handle(client: &IAudioClient) -> Result<EventGuard> {
-    let event =
-        unsafe { CreateEventW(None, false, false, None) }.context("CreateEventW failed")?;
+    let event = unsafe { CreateEventW(None, false, false, None) }.context("CreateEventW failed")?;
     let guard = EventGuard(event);
     unsafe { client.SetEventHandle(event) }.context("IAudioClient::SetEventHandle failed")?;
     Ok(guard)
@@ -421,7 +415,8 @@ fn try_initialize_exclusive(
 
     let mut chosen: Option<(WaveFormatBuffer, OutputSampleFormat)> = None;
     for candidate_fmt in candidates {
-        let buf = build_exclusive_candidate_format(config.sample_rate, config.channels, candidate_fmt);
+        let buf =
+            build_exclusive_candidate_format(config.sample_rate, config.channels, candidate_fmt);
         let hr = unsafe {
             client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, buf.as_waveformat_ptr(), None)
         };
@@ -588,8 +583,8 @@ fn initialize_render_client(
         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
         | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 
-    let client1: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
-        .context("IAudioClient activation failed")?;
+    let client1: IAudioClient =
+        unsafe { device.Activate(CLSCTX_ALL, None) }.context("IAudioClient activation failed")?;
     let mut def_period = 0i64;
     let mut _min_period = 0i64;
     let _ = unsafe { client1.GetDevicePeriod(Some(&mut def_period), Some(&mut _min_period)) };
@@ -732,7 +727,9 @@ fn run_render_session(
     let render_client: IAudioRenderClient =
         unsafe { client.GetService() }.context("GetService::<IAudioRenderClient> failed")?;
 
-    timing.os_buffer_frames.store(buffer_frames, Ordering::Relaxed);
+    timing
+        .os_buffer_frames
+        .store(buffer_frames, Ordering::Relaxed);
     timing
         .stream_latency_ms_bits
         .store(stream_latency_ms.to_bits(), Ordering::Relaxed);
@@ -822,9 +819,8 @@ fn run_render_session(
         if is_fast_path {
             let samples_needed = avail_frames as usize * src_channels;
             // SAFETY: WASAPI guarantees `raw_ptr` points to `avail_frames * src_channels` `f32` samples.
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(raw_ptr.cast::<f32>(), samples_needed)
-            };
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(raw_ptr.cast::<f32>(), samples_needed) };
 
             let read = pop_frames(consumer, dst, src_channels);
             if read < samples_needed {
@@ -1125,15 +1121,30 @@ mod tests {
     fn write_output_sample_encodes_all_pcm_and_float_formats() {
         let mut f32_buf = [0.0_f32; 2];
         unsafe {
-            write_output_sample(f32_buf.as_mut_ptr().cast(), 0, 0.25, OutputSampleFormat::F32);
-            write_output_sample(f32_buf.as_mut_ptr().cast(), 1, -0.5, OutputSampleFormat::F32);
+            write_output_sample(
+                f32_buf.as_mut_ptr().cast(),
+                0,
+                0.25,
+                OutputSampleFormat::F32,
+            );
+            write_output_sample(
+                f32_buf.as_mut_ptr().cast(),
+                1,
+                -0.5,
+                OutputSampleFormat::F32,
+            );
         }
         assert_eq!(f32_buf, [0.25, -0.5]);
 
         let mut i16_buf = [0_i16; 3];
         unsafe {
             write_output_sample(i16_buf.as_mut_ptr().cast(), 0, 1.5, OutputSampleFormat::I16);
-            write_output_sample(i16_buf.as_mut_ptr().cast(), 1, -1.5, OutputSampleFormat::I16);
+            write_output_sample(
+                i16_buf.as_mut_ptr().cast(),
+                1,
+                -1.5,
+                OutputSampleFormat::I16,
+            );
             write_output_sample(i16_buf.as_mut_ptr().cast(), 2, 0.5, OutputSampleFormat::I16);
         }
         assert_eq!(i16_buf[0], i16::MAX);
@@ -1171,7 +1182,12 @@ mod tests {
         let mut i32_buf = [0_i32; 2];
         unsafe {
             write_output_sample(i32_buf.as_mut_ptr().cast(), 0, 1.0, OutputSampleFormat::I32);
-            write_output_sample(i32_buf.as_mut_ptr().cast(), 1, -1.0, OutputSampleFormat::I32);
+            write_output_sample(
+                i32_buf.as_mut_ptr().cast(),
+                1,
+                -1.0,
+                OutputSampleFormat::I32,
+            );
         }
         assert_eq!(i32_buf[0], i32::MAX);
         assert_eq!(i32_buf[1], -i32::MAX);
