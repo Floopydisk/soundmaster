@@ -108,9 +108,16 @@ jobs:
       - name: Run unit & integration tests
         run: cargo test --workspace
 
-      - name: Verify ALSA-only fallback build (Linux)
+      - name: Verify PipeWire & ALSA feature paths and Linux packaging scripts
         if: runner.os == 'Linux'
-        run: cargo test -p backend-linux --no-default-features
+        run: |
+          cargo check -p backend-linux --features pipewire --all-targets
+          cargo clippy -p backend-linux --no-default-features --all-targets -- -D clippy::all -W clippy::pedantic
+          cargo test -p backend-linux --no-default-features
+          cargo check -p soundmaster-daemon --no-default-features
+          bash -n packaging/linux/install_soundmaster.sh packaging/linux/uninstall_soundmaster.sh scripts/linux-soak-test.sh
+          test -f packaging/linux/soundmaster-daemon.service
+          test -f packaging/linux/soundmaster.desktop
 
   build-release:
     name: Release Build & Installer Check (${{ matrix.os }})

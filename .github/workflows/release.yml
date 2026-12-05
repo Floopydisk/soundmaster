@@ -181,7 +181,9 @@ jobs:
             libegl1-mesa-dev \
             libgtk-3-dev \
             libayatana-appindicator3-dev \
-            libasound2-dev
+            libasound2-dev \
+            libpipewire-0.3-dev \
+            libclang-dev
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -195,6 +197,14 @@ jobs:
           STAGE="dist/SoundMaster-${VER}-linux-x64"
           mkdir -p "$STAGE" release-assets
           cp target/release/soundmaster-daemon target/release/soundmaster-ui "$STAGE/"
+          cp packaging/linux/soundmaster-daemon.service "$STAGE/"
+          cp packaging/linux/soundmaster.desktop "$STAGE/"
+          cp packaging/linux/install_soundmaster.sh "$STAGE/"
+          cp packaging/linux/uninstall_soundmaster.sh "$STAGE/"
+          cp packaging/linux/README.md "$STAGE/README-LINUX.md"
+          cp crates/assets/icon.png "$STAGE/icon.png"
+          cp docs/LINUX_LATENCY_GUIDE.md "$STAGE/LINUX_LATENCY_GUIDE.md"
+          chmod +x "$STAGE/install_soundmaster.sh" "$STAGE/uninstall_soundmaster.sh"
           tar -C dist -czf "release-assets/SoundMaster-${VER}-linux-x64.tar.gz" "SoundMaster-${VER}-linux-x64"
           (cd release-assets && sha256sum "SoundMaster-${VER}-linux-x64.tar.gz" > SHA256SUMS-linux-x64.txt)
 
