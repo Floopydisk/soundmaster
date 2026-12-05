@@ -8,9 +8,9 @@
 //!      (`ROOT\VirtualAudioDriver`, shipped in `drivers/mit-signed-vad`).
 //!    - Priority 3: A standard signed stereo virtual cable (e.g., `"CABLE Input (VB-Audio Virtual Cable)"`),
 //!      explicitly preferring 2-channel endpoints over `16ch` variants and ignoring GPU virtual stubs.
-//!    System apps play into the virtual sink (automatically promoted to Windows Default via
-//!    [`crate::policy_config::DefaultEndpointGuard`]), and SoundMaster captures and routes the
-//!    processed audio to physical speakers/DACs/headsets.
+//!      System apps play into the virtual sink (automatically promoted to Windows Default via
+//!      [`crate::policy_config::DefaultEndpointGuard`]), and SoundMaster captures and routes the
+//!      processed audio to physical speakers/DACs/headsets.
 //! 2. **Fallback Mode (`LoopbackFallback`):**
 //!    If no virtual driver is installed yet, falls back to WASAPI loopback capture on the current
 //!    default playback endpoint.
