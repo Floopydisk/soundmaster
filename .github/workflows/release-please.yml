@@ -28,18 +28,16 @@ jobs:
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
-          # Using PAT secret RELEASE_PLEASE_TOKEN ensures Release PRs trigger CI
-          # and created v* tags automatically trigger release.yml via `on: push: tags`.
+          # Using PAT secret RELEASE_PLEASE_TOKEN ensures Release PRs trigger CI.
+          # Downstream installer builds are invoked directly via workflow_call below
+          # so release assets are always built and attached reliably.
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
 
-      - name: Report release trigger status
-        if: steps.release.outputs.release_created == 'true'
-        env:
-          HAS_PAT: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
-          TAG_NAME: ${{ steps.release.outputs.tag_name }}
-        run: |
-          if [ "$HAS_PAT" = "true" ]; then
-            echo "Release $TAG_NAME created with RELEASE_PLEASE_TOKEN; release.yml will trigger automatically from the tag push."
-          else
-            echo "::warning::Release $TAG_NAME was created with GITHUB_TOKEN (RELEASE_PLEASE_TOKEN secret is empty), so release.yml will not auto-trigger. Dispatch release.yml manually or set RELEASE_PLEASE_TOKEN."
-          fi
+  build-and-publish:
+    name: Build & Attach Release Installers
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
+    secrets: inherit

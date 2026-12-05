@@ -1,13 +1,21 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_call:
+    inputs:
+      tag:
+        description: "Git tag created by release-please (e.g. v0.1.1)"
+        required: true
+        type: string
+      draft:
+        description: "Publish as draft GitHub Release"
+        required: false
+        default: false
+        type: boolean
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (SemVer without leading 'v', e.g. 0.2.0 or 0.2.0-rc.1). Defaults to Cargo.toml version."
+        description: "Release version (SemVer without leading 'v', e.g. 0.1.1 or 0.2.0-rc.1). Defaults to Cargo.toml version."
         required: false
         type: string
       draft:
@@ -20,7 +28,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || inputs.version || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -36,6 +44,8 @@ jobs:
       prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Resolve & validate SemVer version
         id: version
@@ -47,8 +57,8 @@ jobs:
           }
           $cargoVersion = $Matches[1]
 
-          if ("${{ github.event_name }}" -eq "push") {
-            $tagName = "${{ github.ref_name }}"
+          if ("${{ github.event_name }}" -eq "workflow_call") {
+            $tagName = "${{ inputs.tag }}".Trim()
             $resolved = $tagName.TrimStart('v')
             if ($resolved -ne $cargoVersion) {
               throw "Tag version '$resolved' does not match Cargo.toml workspace version '$cargoVersion'. Bump version first (scripts/bump-version.ps1)."
@@ -90,6 +100,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -169,6 +181,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Install Linux desktop & audio dependencies
         run: |
@@ -227,6 +241,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -243,12 +259,12 @@ jobs:
               > final-assets/SHA256SUMS.txt
           ls -la final-assets/
 
-      - name: Create / update GitHub Release
+      - name: Attach installers & checksums to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.verify.outputs.tag }}
           name: SoundMaster ${{ needs.verify.outputs.tag }}
-          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == true }}
+          draft: ${{ inputs.draft == true }}
           prerelease: ${{ needs.verify.outputs.prerelease == 'true' }}
-          generate_release_notes: true
+          generate_release_notes: ${{ github.event_name == 'workflow_dispatch' }}
           files: final-assets/*
