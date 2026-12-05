@@ -16,8 +16,8 @@ use engine_core::rt::{
 };
 use engine_core::single_instance::SingleInstanceGuard;
 use engine_core::traits::{
-    AudioBackend, AudioInputStream, DeviceChangeListener, DeviceEnumerator, DeviceInfo,
-    DeviceType, EngineStatus, IpcCommand, IpcResponse, StreamConfig,
+    AudioBackend, AudioInputStream, DeviceChangeListener, DeviceEnumerator, DeviceInfo, DeviceType,
+    EngineStatus, IpcCommand, IpcResponse, StreamConfig,
 };
 use engine_core::SharedEngineState;
 use sinks::{
@@ -127,8 +127,8 @@ impl ConnectivityTestTone {
             };
 
             let env_in = (local_pos as f32 / fade as f32).min(1.0);
-            let env_out = ((seg.saturating_sub(1).saturating_sub(local_pos)) as f32 / fade as f32)
-                .min(1.0);
+            let env_out =
+                ((seg.saturating_sub(1).saturating_sub(local_pos)) as f32 / fade as f32).min(1.0);
             let env = env_in.min(env_out);
 
             self.phase = (self.phase + TAU * freq / self.sample_rate) % TAU;
@@ -224,7 +224,7 @@ impl EngineRuntime {
             .map_err(|_| anyhow::anyhow!("default endpoint guard lock poisoned"))?;
         let Some(policy) = guard.as_mut() else {
             anyhow::bail!(
-                "no dedicated virtual audio endpoint is active; install SoundMaster Virtual Audio or VB-Cable first"
+                "no dedicated virtual audio endpoint is active; install the bundled signed Virtual Audio Driver (drivers/mit-signed-vad) first"
             );
         };
         if enabled {
@@ -549,9 +549,7 @@ impl IpcHandler for DaemonIpcHandler {
                         ));
                     }
                     if !matches!(block_size, 128 | 256 | 480 | 512 | 1024 | 2048) {
-                        return IpcResponse::Error(format!(
-                            "unsupported block size {block_size}"
-                        ));
+                        return IpcResponse::Error(format!("unsupported block size {block_size}"));
                     }
                     self.state.update_profile(|p| {
                         p.sample_rate = sample_rate;
@@ -760,7 +758,9 @@ fn spawn_dsp_thread(
                 //    before any early `continue` on capture availability.
                 garbage.flush();
                 drain_sink_commands(&mut cmd_rx, &mut sinks, &current_cfg, &mut garbage);
-                sink_health.active_sinks.store(sinks.len(), Ordering::Relaxed);
+                sink_health
+                    .active_sinks
+                    .store(sinks.len(), Ordering::Relaxed);
 
                 if capture_consumer.slots() < quantum_samples {
                     wakeup.wait(Duration::from_millis(20));
@@ -895,8 +895,7 @@ fn start_capture_and_interception(
         Ok((mut cap, mode)) => {
             let captured_id = cap.device_info().id.clone();
             let captured_name = cap.device_info().name.clone();
-            let physical_default =
-                resolve_physical_default(devices, current_default, &captured_id);
+            let physical_default = resolve_physical_default(devices, current_default, &captured_id);
             let preferred_physical_id = physical_default.as_ref().map(|d| d.id.clone());
 
             let mut default_guard = if mode == CaptureSourceMode::VirtualEndpoint {
@@ -1108,8 +1107,10 @@ impl AudioPipelineSession {
             backend_windows::virtual_dev::VirtualEndpointManager::new(virtual_pattern)
                 .resolve_capture_endpoint()
                 .map_or(2, |(dev, _)| {
-                    usize::from(backend_windows::virtual_dev::capture_channels_for_device(&dev))
-                        .clamp(2, core_dsp::matrix::MAX_INPUT_CHANNELS)
+                    usize::from(backend_windows::virtual_dev::capture_channels_for_device(
+                        &dev,
+                    ))
+                    .clamp(2, core_dsp::matrix::MAX_INPUT_CHANNELS)
                 });
         #[cfg(not(windows))]
         let capture_channels: usize = 2;
@@ -1587,7 +1588,9 @@ mod tests {
                 }
             }
             assert!(gen.process_interleaved(1, &mut buf, ch));
-            let l_peak = (0..frames).map(|f| buf[f * ch].abs()).fold(0.0_f32, f32::max);
+            let l_peak = (0..frames)
+                .map(|f| buf[f * ch].abs())
+                .fold(0.0_f32, f32::max);
             assert!(l_peak > 0.05, "expected chime on ch 0 for {ch}ch");
             for f in 0..frames {
                 for c in 2..ch {
