@@ -11,6 +11,7 @@ engine-core.workspace = true
 core-dsp.workspace = true
 slint.workspace = true
 tray-icon.workspace = true
+raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -18,6 +19,9 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true
