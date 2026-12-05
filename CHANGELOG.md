@@ -5,6 +5,13 @@ All notable changes to **SoundMaster** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2](https://github.com/Floopydisk/soundmaster/compare/v0.1.1...v0.1.2) (2026-12-05)
+
+
+### Code Refactoring
+
+* **workflows:** enhance release process with workflow_call and input parameters ([cda3914](https://github.com/Floopydisk/soundmaster/commit/cda3914268d1455641272fe9bd8d87994c110c53))
+
 ## [0.1.1](https://github.com/Floopydisk/soundmaster/compare/v0.1.0...v0.1.1) (2026-12-05)
 
 
