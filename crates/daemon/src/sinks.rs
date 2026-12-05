@@ -128,8 +128,9 @@ pub struct ActiveOutputSink {
     pub channels: usize,
     /// Mapping from device channel index (`0..channels`) to DSP output bus index.
     pub channel_map: [Option<usize>; MAX_DEVICE_CHANNELS],
-    /// True when at least one mapped bus has `auto_sync` enabled (otherwise resampler is bypassed).
-    pub auto_sync_active: bool,
+    /// Per-channel drift-lock resampling enable flags (`true` = resample this channel,
+    /// `false` = bypass `FractionalResampler` 1:1 even if another channel on this sink is synced).
+    pub channel_auto_sync: [bool; MAX_DEVICE_CHANNELS],
     /// Per-channel cubic Hermite fractional resamplers (zero allocation in audio loop).
     pub resamplers: [FractionalResampler; MAX_DEVICE_CHANNELS],
     /// SPSC producer feeding this device's dedicated render thread.
@@ -146,8 +147,18 @@ pub struct ActiveOutputSink {
     pub overrun_dropped_frames: u64,
     /// Previous `overrun_dropped_frames` reading for delta tracking.
     pub prev_overrun_dropped_frames: u64,
-    /// Latest measured sink pipeline latency (SPSC + OS buffer + stream latency) in ms.
+    /// Latest measured raw render pipeline latency (SPSC + OS buffer, excluding manual/align delay) in ms.
     pub measured_latency_ms: f32,
+}
+
+impl ActiveOutputSink {
+    /// Returns `true` if at least one active channel on this sink has clock drift-lock enabled.
+    #[inline]
+    #[must_use]
+    pub fn any_auto_sync(&self) -> bool {
+        let ch_limit = self.channels.clamp(1, MAX_DEVICE_CHANNELS);
+        self.channel_auto_sync[..ch_limit].iter().any(|&v| v)
+    }
 }
 
 /// Commands sent from [`SinkManager`] to the real-time DSP thread.
@@ -208,36 +219,51 @@ pub fn compute_channel_map(
     }
 }
 
-/// Recompute `sink.channel_map` and reset only those channel resamplers whose assigned bus
-/// changed, phase-locking newly mapped channels to any remaining unchanged active channel.
-/// Also tracks whether `auto_sync` is active on any mapped bus and resets drift state cleanly
-/// on bypass <-> drift-lock transitions.
+/// Recompute `sink.channel_map` and per-channel `channel_auto_sync` flags, resetting only
+/// those channel resamplers whose assigned bus or drift-lock state changed, and phase-locking
+/// newly synced channels to any remaining unchanged synced channel.
 pub fn update_sink_channel_map(sink: &mut ActiveOutputSink, cfg: &DspGraphConfig) {
     let prev = sink.channel_map;
+    let prev_ch_sync = sink.channel_auto_sync;
+    let prev_any_sync = sink.any_auto_sync();
+
     compute_channel_map(cfg, &sink.device_id, sink.channels, &mut sink.channel_map);
     let ch_limit = sink.channels.clamp(1, MAX_DEVICE_CHANNELS);
-    let next_auto_sync = sink.channel_map[..ch_limit]
-        .iter()
-        .flatten()
-        .any(|&bus_idx| cfg.buses.get(bus_idx).is_some_and(|b| b.auto_sync));
-    let auto_sync_toggled = next_auto_sync != sink.auto_sync_active;
-    if auto_sync_toggled {
-        sink.auto_sync_active = next_auto_sync;
+    sink.channel_auto_sync = [false; MAX_DEVICE_CHANNELS];
+    for ch in 0..ch_limit {
+        if let Some(bus_idx) = sink.channel_map[ch] {
+            sink.channel_auto_sync[ch] = cfg.buses.get(bus_idx).is_some_and(|b| b.auto_sync);
+        }
+    }
+
+    let next_any_sync = sink.any_auto_sync();
+    let drift_toggled = next_any_sync != prev_any_sync;
+    if drift_toggled {
         sink.drift_ctrl.reset();
     }
 
-    let ref_phase = if auto_sync_toggled {
+    let ref_phase = if drift_toggled {
         None
     } else {
-        (0..MAX_DEVICE_CHANNELS)
-            .find(|&ch| sink.channel_map[ch].is_some() && sink.channel_map[ch] == prev[ch])
+        (0..ch_limit)
+            .find(|&ch| {
+                sink.channel_auto_sync[ch]
+                    && prev_ch_sync[ch]
+                    && sink.channel_map[ch].is_some()
+                    && sink.channel_map[ch] == prev[ch]
+            })
             .map(|ch| sink.resamplers[ch].phase())
     };
+
     for ch in 0..MAX_DEVICE_CHANNELS {
-        if auto_sync_toggled || sink.channel_map[ch] != prev[ch] {
+        let sync_changed = sink.channel_auto_sync[ch] != prev_ch_sync[ch];
+        let bus_changed = sink.channel_map[ch] != prev[ch];
+        if drift_toggled || sync_changed || bus_changed {
             sink.resamplers[ch].reset();
-            if let (Some(_), Some(phase)) = (sink.channel_map[ch], ref_phase) {
-                sink.resamplers[ch].set_phase(phase);
+            if sink.channel_auto_sync[ch] {
+                if let (Some(_), Some(phase)) = (sink.channel_map[ch], ref_phase) {
+                    sink.resamplers[ch].set_phase(phase);
+                }
             }
         }
     }
@@ -295,7 +321,8 @@ fn instant_pipeline_latency_ms(
     let sr = sample_rate.max(8000.0);
     let spsc_ms = ((spsc_fill_samples as f32 / channels.max(1) as f32) / sr) * 1000.0;
     if timing.valid {
-        let os_ms = (timing.os_padding_frames as f32 / sr) * 1000.0 + timing.stream_latency_ms.max(0.0);
+        let padding_ms = (timing.os_padding_frames as f32 / sr) * 1000.0;
+        let os_ms = padding_ms.max(timing.stream_latency_ms.max(0.0));
         spsc_ms + os_ms
     } else {
         spsc_ms
@@ -321,19 +348,19 @@ pub fn fan_out_sinks(
         inj.poll(cal_shared);
     }
 
-    // Step 1: Cross-output auto-alignment across all `auto_sync`-enabled sinks based strictly on
-    // hardware/OS pipeline latency (never user `delay_ms`, so manual positive/negative offsets
-    // and calibrated acoustic offsets are preserved rather than cancelled out).
+    // Step 1: Cross-output latency auto-alignment across buses that explicitly opt into
+    // `auto_align` (strictly decoupled from `auto_sync` clock drift-lock resampling, and
+    // never cancelling out user manual `delay_ms` or calibrated acoustic offsets).
     let mut max_uncal_ms = 0.0_f32;
     let mut max_cal_delta_ms = f32::NEG_INFINITY;
     for sink in sinks.iter() {
-        if !sink.auto_sync_active || sink.measured_latency_ms <= 0.0 {
+        if sink.measured_latency_ms <= 0.0 {
             continue;
         }
         let ch_limit = sink.channels.clamp(1, MAX_DEVICE_CHANNELS);
         for &bus_idx in sink.channel_map[..ch_limit].iter().flatten() {
             if let Some(bcfg) = current_cfg.buses.get(bus_idx) {
-                if !bcfg.auto_sync {
+                if !bcfg.auto_align {
                     continue;
                 }
                 if bcfg.calibrated_os_latency_ms > 0.0 {
@@ -350,7 +377,7 @@ pub fn fan_out_sinks(
         let ch_limit = sink.channels.clamp(1, MAX_DEVICE_CHANNELS);
         for &bus_idx in sink.channel_map[..ch_limit].iter().flatten() {
             if let Some(bcfg) = current_cfg.buses.get(bus_idx) {
-                if sink.auto_sync_active && bcfg.auto_sync && sink.measured_latency_ms > 0.0 {
+                if bcfg.auto_align && sink.measured_latency_ms > 0.0 {
                     let target_trim = if bcfg.calibrated_os_latency_ms > 0.0 {
                         if max_cal_delta_ms.is_finite() {
                             let delta = sink.measured_latency_ms - bcfg.calibrated_os_latency_ms;
@@ -396,9 +423,9 @@ pub fn fan_out_sinks(
             .saturating_sub(sink.prev_overrun_dropped_frames);
         sink.prev_overrun_dropped_frames = sink.overrun_dropped_frames;
 
-        let ratio: f64;
-        let frames_out_opt: Option<usize> = if sink.auto_sync_active {
-            ratio = sink.drift_ctrl.update_pipeline(
+        let any_synced = sink.any_auto_sync();
+        let frames_out_opt: Option<usize> = if any_synced {
+            let ratio = sink.drift_ctrl.update_pipeline(
                 fill_samples,
                 channels,
                 &timing,
@@ -410,13 +437,15 @@ pub fn fan_out_sinks(
             let mut min_frames: Option<usize> = None;
             for ch in 0..channels {
                 if let Some(bus_idx) = sink.channel_map[ch] {
-                    let buf = graph.get_output_buffer(bus_idx);
-                    let produced =
-                        sink.resamplers[ch].process_block(buf, &mut resampled_chs[ch], ratio);
-                    min_frames = Some(match min_frames {
-                        Some(prev_min) => prev_min.min(produced),
-                        None => produced,
-                    });
+                    if sink.channel_auto_sync[ch] {
+                        let buf = graph.get_output_buffer(bus_idx);
+                        let produced =
+                            sink.resamplers[ch].process_block(buf, &mut resampled_chs[ch], ratio);
+                        min_frames = Some(match min_frames {
+                            Some(prev_min) => prev_min.min(produced),
+                            None => produced,
+                        });
+                    }
                 }
             }
             min_frames
@@ -452,10 +481,15 @@ pub fn fan_out_sinks(
                 {
                     for (ch, out_sample) in out_frame.iter_mut().enumerate() {
                         *out_sample = if let Some(bus_idx) = sink.channel_map[ch] {
-                            if sink.auto_sync_active {
+                            if sink.channel_auto_sync[ch] {
                                 resampled_chs[ch][frame]
                             } else {
-                                graph.get_output_buffer(bus_idx)[frame]
+                                let buf = graph.get_output_buffer(bus_idx);
+                                if buf.is_empty() {
+                                    0.0
+                                } else {
+                                    buf[frame.min(buf.len() - 1)]
+                                }
                             }
                         } else {
                             0.0
@@ -485,12 +519,12 @@ pub fn fan_out_sinks(
         } else {
             0.0
         };
-        let drift_ppm = if sink.auto_sync_active {
+        let sink_drift_ppm = if any_synced {
             sink.drift_ctrl.current_drift_ppm()
         } else {
             0.0
         };
-        let sync_locked = sink.auto_sync_active && sink.drift_ctrl.is_stable();
+        let sink_sync_locked = any_synced && sink.drift_ctrl.is_stable();
         let underruns = sink.stream.underrun_count();
         let total_dropped = zero_padded.saturating_add(sink.overrun_dropped_frames);
 
@@ -500,26 +534,30 @@ pub fn fan_out_sinks(
                 graph.bus_meter(bus_idx),
                 current_cfg.buses.get(bus_idx),
             ) {
+                let bus_synced = sink.channel_map[..channels]
+                    .iter()
+                    .enumerate()
+                    .any(|(ch, &b)| b == Some(bus_idx) && sink.channel_auto_sync[ch]);
                 let total_delay_ms = graph.bus_total_delay_ms(bus_idx);
                 let delay_samples = ((total_delay_ms * 0.001) * sample_rate).round() as u32;
-                let auto_align_ms = if bcfg.auto_sync && sink.auto_sync_active {
+                let auto_align_ms = if bcfg.auto_align {
                     graph.bus_auto_align_delay_ms(bus_idx)
                 } else {
                     0.0
                 };
-                let bus_total_lat_ms = sink.measured_latency_ms + total_delay_ms;
 
+                // Report raw render pipeline latency separately from intentional manual/alignment delay.
                 slot.store(
                     meter.read_peak_db(),
                     meter.read_rms_db(),
-                    drift_ppm,
+                    if bus_synced { sink_drift_ppm } else { 0.0 },
                     fill_pct,
                     delay_samples,
                     underruns,
-                    bus_total_lat_ms,
+                    sink.measured_latency_ms,
                     auto_align_ms,
                     total_dropped,
-                    sync_locked,
+                    bus_synced && sink_sync_locked,
                 );
             }
         }
@@ -733,7 +771,7 @@ where
             device_id: dev.id.clone(),
             channels,
             channel_map: [None; MAX_DEVICE_CHANNELS],
-            auto_sync_active: false,
+            channel_auto_sync: [false; MAX_DEVICE_CHANNELS],
             resamplers: std::array::from_fn(|_| FractionalResampler::new(self.cfg.block_size)),
             producer: prod,
             ring_capacity: ring_cap,
@@ -982,7 +1020,7 @@ mod tests {
             device_id: device_id.to_string(),
             channels,
             channel_map: [None; MAX_DEVICE_CHANNELS],
-            auto_sync_active: false,
+            channel_auto_sync: [false; MAX_DEVICE_CHANNELS],
             resamplers: std::array::from_fn(|_| FractionalResampler::new(64)),
             producer: prod,
             ring_capacity: ring_cap,
@@ -1329,7 +1367,7 @@ mod tests {
             device_id: device_id.to_string(),
             channels: 2,
             channel_map: [None; MAX_DEVICE_CHANNELS],
-            auto_sync_active: true,
+            channel_auto_sync: [false; MAX_DEVICE_CHANNELS],
             resamplers: std::array::from_fn(|_| FractionalResampler::new(block_size)),
             producer: prod,
             ring_capacity: ring_cap,
@@ -1498,7 +1536,7 @@ mod tests {
         // Force a non-1.0 drift ratio to prove the resampler is truly bypassed when auto_sync = false.
         sink.drift_ctrl.set_gains(1.0, 0.0);
         update_sink_channel_map(&mut sink, &cfg);
-        assert!(!sink.auto_sync_active);
+        assert!(!sink.any_auto_sync());
         let mut sinks = vec![sink];
 
         let mut resampled_chs: [Vec<f32>; MAX_DEVICE_CHANNELS] =
@@ -1541,12 +1579,14 @@ mod tests {
         profile.buses[0].device_id = "wired-dac".to_string();
         profile.buses[0].device_channel = 0;
         profile.buses[0].auto_sync = true;
+        profile.buses[0].auto_align = true;
         profile.buses[0].calibrated_os_latency_ms = 0.0;
         profile.buses[0].routes = vec![RouteConfig::new(InputChannel::Left)];
 
         profile.buses[1].device_id = "bt-speaker".to_string();
         profile.buses[1].device_channel = 0;
         profile.buses[1].auto_sync = true;
+        profile.buses[1].auto_align = true;
         profile.buses[1].calibrated_os_latency_ms = 0.0;
         profile.buses[1].routes = vec![RouteConfig::new(InputChannel::Right)];
 
@@ -1610,9 +1650,9 @@ mod tests {
         assert_eq!(tel1[1].auto_align_delay_ms, 0.0);
         assert_eq!(graph.bus_auto_align_delay_ms(1), 0.0);
 
-        // Disabling auto_sync on bus 0 must immediately clear its alignment trim to 0 ms.
+        // Disabling auto_align on bus 0 must immediately clear its alignment trim to 0 ms.
         state.update_profile(|p| {
-            p.buses[0].auto_sync = false;
+            p.buses[0].auto_align = false;
         });
         let cfg2 = state.dsp_config.load_full();
         graph.apply_config(&cfg2);
@@ -1648,6 +1688,7 @@ mod tests {
         profile.buses[0].device_id = "wired-dac".to_string();
         profile.buses[0].device_channel = 0;
         profile.buses[0].auto_sync = true;
+        profile.buses[0].auto_align = true;
         profile.buses[0].calibrated_os_latency_ms = 25.0;
         profile.buses[0].delay_ms = 155.0;
         profile.buses[0].routes = vec![RouteConfig::new(InputChannel::Left)];
@@ -1656,6 +1697,7 @@ mod tests {
         profile.buses[1].device_id = "bt-speaker".to_string();
         profile.buses[1].device_channel = 0;
         profile.buses[1].auto_sync = true;
+        profile.buses[1].auto_align = true;
         profile.buses[1].calibrated_os_latency_ms = 55.0;
         profile.buses[1].delay_ms = 0.0;
         profile.buses[1].routes = vec![RouteConfig::new(InputChannel::Right)];
@@ -1664,6 +1706,7 @@ mod tests {
         profile.buses[2].device_id = "remote-spk".to_string();
         profile.buses[2].device_channel = 0;
         profile.buses[2].auto_sync = true;
+        profile.buses[2].auto_align = true;
         profile.buses[2].calibrated_os_latency_ms = 0.0;
         profile.buses[2].delay_ms = 400.0;
         profile.buses[2].routes = vec![RouteConfig::new(InputChannel::MonoSum)];
@@ -1720,9 +1763,96 @@ mod tests {
             tel[0].auto_align_delay_ms
         );
         assert_eq!(tel[1].auto_align_delay_ms, 0.0);
-        // Remote speaker's +400 ms manual offset is preserved without fighting other channels.
+        // Remote speaker's +400 ms manual offset is preserved without fighting other channels,
+        // and raw measured_latency_ms excludes the +400 ms manual delay.
         assert_eq!(tel[2].auto_align_delay_ms, 0.0);
         assert!((graph.bus_total_delay_ms(2) - 400.0).abs() < 0.1);
+        assert!(
+            tel[2].measured_latency_ms < 50.0,
+            "raw measured_latency_ms should not include +400 ms manual delay, got {}",
+            tel[2].measured_latency_ms
+        );
+    }
+
+    #[test]
+    fn mixed_auto_sync_channels_on_single_sink_bypasses_unsynced_channel() {
+        let block_size = 64usize;
+        let sample_rate = 48_000.0_f32;
+        let mut profile = EngineProfile::default_profile();
+        profile.block_size = block_size as u32;
+
+        // Stereo physical sink with Left (Bus 0) auto_sync=false and Right (Bus 1) auto_sync=true.
+        profile.buses[0].device_id = "stereo-dac".to_string();
+        profile.buses[0].device_channel = 0;
+        profile.buses[0].auto_sync = false;
+        profile.buses[0].auto_align = false;
+        profile.buses[0].routes = vec![RouteConfig::new(InputChannel::Left)];
+
+        profile.buses[1].device_id = "stereo-dac".to_string();
+        profile.buses[1].device_channel = 1;
+        profile.buses[1].auto_sync = true;
+        profile.buses[1].auto_align = false;
+        profile.buses[1].routes = vec![RouteConfig::new(InputChannel::Right)];
+
+        let state = SharedEngineState::new(profile, 8);
+        let cfg = state.dsp_config.load_full();
+        let mut graph = DspGraph::new(sample_rate, block_size, 8);
+        graph.apply_config(&cfg);
+
+        let left_ramp: Vec<f32> = (0..block_size).map(|i| (i as f32 + 1.0) * 0.01).collect();
+        let right_sine: Vec<f32> = (0..block_size)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sample_rate).sin())
+            .collect();
+        graph.process_planar(&left_ramp, &right_sine);
+
+        let (mut sink, mut cons) = make_drift_test_sink("stereo-dac", block_size, sample_rate, 4096);
+        update_sink_channel_map(&mut sink, &cfg);
+        assert!(!sink.channel_auto_sync[0], "Left channel must stay bypassed");
+        assert!(sink.channel_auto_sync[1], "Right channel must be drift-locked");
+        let mut sinks = vec![sink];
+
+        let mut resampled_chs: [Vec<f32>; MAX_DEVICE_CHANNELS] =
+            std::array::from_fn(|_| vec![0.0_f32; block_size + 32]);
+        let mut out_interleaved = vec![0.0_f32; (block_size + 32) * MAX_DEVICE_CHANNELS];
+        let health = SinkHealthCounters::default();
+
+        fan_out_sinks(
+            &mut sinks,
+            &mut graph,
+            &cfg,
+            &state,
+            &health,
+            sample_rate,
+            &mut resampled_chs,
+            &mut out_interleaved,
+            None,
+        );
+
+        let avail = cons.slots();
+        assert!(avail > 0);
+        let mut popped = vec![0.0_f32; avail];
+        let _ = engine_core::rt::pop_frames(&mut cons, &mut popped, 2);
+
+        // Left channel (ch 0) was NOT resampled: its output samples must match `left_ramp` 1:1.
+        for (i, frame) in popped.chunks_exact(2).enumerate() {
+            let expected_l = left_ramp[i.min(left_ramp.len() - 1)];
+            assert_eq!(
+                frame[0], expected_l,
+                "unsynced Left channel should bypass resampler at frame {i}"
+            );
+        }
+
+        // Telemetry reflects per-bus sync state independently: L is 0 ppm / unlocked, R has active drift.
+        let tel = state.collect_telemetry();
+        assert_eq!(tel[0].drift_ppm, 0.0);
+        assert!(!tel[0].sync_locked);
+        assert!(
+            tel[1].drift_ppm.abs() > 0.0,
+            "expected active drift_ppm on synced Right bus"
+        );
+        // Neither bus opted into auto_align, so auto_align_delay_ms stays 0.
+        assert_eq!(tel[0].auto_align_delay_ms, 0.0);
+        assert_eq!(tel[1].auto_align_delay_ms, 0.0);
     }
 
     #[test]
