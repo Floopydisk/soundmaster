@@ -139,7 +139,7 @@ fn make_stub_sink(
         device_id: device_id.to_string(),
         channels,
         channel_map: [None; MAX_DEVICE_CHANNELS],
-        auto_sync_active: false,
+        channel_auto_sync: [false; MAX_DEVICE_CHANNELS],
         resamplers: std::array::from_fn(|_| FractionalResampler::new(block_size)),
         producer: prod,
         ring_capacity: ring_cap,
