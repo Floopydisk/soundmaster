@@ -940,7 +940,7 @@ impl AudioOutputStream for WasapiOutputStream {
         running.store(true, Ordering::Release);
 
         let handle = thread::Builder::new()
-            .name(format!("wasapi-out-{}", &device_name.chars().take(16).collect::<String>()))
+            .name(format!("wasapi-out-{}", device_name.chars().take(16).collect::<String>()))
             .spawn(move || {
                 let _com = match ComGuard::init_mta() {
                     Ok(c) => c,
