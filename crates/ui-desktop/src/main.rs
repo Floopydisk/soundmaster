@@ -52,6 +52,7 @@ enum WorkerEvent {
     Connected { backend: String, sample_rate: u32 },
     Disconnected(String),
     Devices(Vec<DeviceInfo>),
+    InputDevices(Vec<DeviceInfo>),
     Profile(EngineProfile),
     Telemetry(Vec<BusTelemetry>),
     Visualizer(VisualizerData),
@@ -104,6 +105,11 @@ fn spawn_ipc_worker(
                             {
                                 let _ = evt_tx.send(WorkerEvent::Devices(devs));
                             }
+                            if let Ok(IpcResponse::Devices(inputs)) =
+                                c.send_command(IpcCommand::GetInputDevices).await
+                            {
+                                let _ = evt_tx.send(WorkerEvent::InputDevices(inputs));
+                            }
                             if let Ok(IpcResponse::Profile(prof)) =
                                 c.send_command(IpcCommand::GetProfile).await
                             {
@@ -142,9 +148,14 @@ fn spawn_ipc_worker(
                         }
                         WorkerRequest::Command(cmd) => {
                             if let Some(c) = client.as_mut() {
+                                let is_input_query = matches!(cmd, IpcCommand::GetInputDevices);
                                 match c.send_command(cmd).await {
                                     Ok(IpcResponse::Devices(devs)) => {
-                                        let _ = evt_tx.send(WorkerEvent::Devices(devs));
+                                        if is_input_query {
+                                            let _ = evt_tx.send(WorkerEvent::InputDevices(devs));
+                                        } else {
+                                            let _ = evt_tx.send(WorkerEvent::Devices(devs));
+                                        }
                                     }
                                     Ok(IpcResponse::Profile(prof)) => {
                                         let _ = evt_tx.send(WorkerEvent::Profile(prof));
@@ -250,6 +261,12 @@ fn spawn_ipc_worker(
                                             {
                                                 let _ = evt_tx.send(WorkerEvent::Devices(devs));
                                             }
+                                            if let Ok(IpcResponse::Devices(inputs)) =
+                                                c.send_command(IpcCommand::GetInputDevices).await
+                                            {
+                                                let _ =
+                                                    evt_tx.send(WorkerEvent::InputDevices(inputs));
+                                            }
                                         }
                                         if gen_now != 0 {
                                             last_device_gen = gen_now;
@@ -309,6 +326,81 @@ impl TrayState {
             refresh_id,
             quit_id,
         })
+    }
+}
+
+struct TrayInitOutcome {
+    state: Option<TrayState>,
+    available: bool,
+    status_note: String,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_has_status_notifier_host() -> Option<bool> {
+    // Query D-Bus for an active StatusNotifierHost (KDE Plasma, AppIndicator GNOME extension, Waybar, etc.).
+    let output = std::process::Command::new("busctl")
+        .args([
+            "--user",
+            "get-property",
+            "org.kde.StatusNotifierWatcher",
+            "/StatusNotifierWatcher",
+            "org.kde.StatusNotifierWatcher",
+            "IsStatusNotifierHostRegistered",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return Some(false);
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Some(stdout.contains("true"))
+}
+
+fn initialize_tray(disable_tray: bool) -> TrayInitOutcome {
+    if disable_tray {
+        return TrayInitOutcome {
+            state: None,
+            available: false,
+            status_note: "System tray disabled (--no-tray / SOUNDMASTER_NO_TRAY). Closing the window exits the UI while soundmaster-daemon keeps running in the background.".to_string(),
+        };
+    }
+
+    #[cfg(target_os = "linux")]
+    if linux_has_status_notifier_host() == Some(false) {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        let hint = if desktop.to_ascii_lowercase().contains("gnome") {
+            " On GNOME, install the AppIndicator extension for tray support."
+        } else {
+            ""
+        };
+        tracing::info!(
+            desktop = %desktop,
+            "No StatusNotifier/AppIndicator tray host registered; enabling close-exits-UI fallback"
+        );
+        return TrayInitOutcome {
+            state: None,
+            available: false,
+            status_note: format!(
+                "No system tray (StatusNotifier/AppIndicator) detected in this Linux session. Closing this window exits the UI while soundmaster-daemon continues routing audio in the background.{hint}"
+            ),
+        };
+    }
+
+    if let Some(state) = TrayState::try_new() {
+        TrayInitOutcome {
+            state: Some(state),
+            available: true,
+            status_note: "Closing the window minimizes SoundMaster to the system tray (~0% CPU) while audio routing continues uninterrupted.".to_string(),
+        }
+    } else {
+        tracing::warn!(
+            "System tray unavailable; closing window will exit UI while daemon keeps running"
+        );
+        TrayInitOutcome {
+            state: None,
+            available: false,
+            status_note: "System tray integration is unavailable in this desktop environment. Closing this window exits the UI while soundmaster-daemon continues routing audio in the background.".to_string(),
+        }
     }
 }
 
@@ -416,6 +508,8 @@ struct UiState {
     sample_rate: u32,
     status_line: String,
     devices: Vec<DeviceInfo>,
+    input_devices: Vec<DeviceInfo>,
+    selected_calibration_input: usize,
     profile: EngineProfile,
     telemetry: Vec<BusTelemetry>,
     engine_status: EngineStatus,
@@ -443,6 +537,7 @@ struct UiState {
     label_model: Rc<VecModel<SharedString>>,
     device_model: Rc<VecModel<DeviceEntry>>,
     device_name_model: Rc<VecModel<SharedString>>,
+    input_name_model: Rc<VecModel<SharedString>>,
     saved_profile_model: Rc<VecModel<SharedString>>,
     spectrum_model: Rc<VecModel<f32>>,
 }
@@ -455,6 +550,9 @@ impl UiState {
         let label_model = Rc::new(VecModel::default());
         let device_model = Rc::new(VecModel::default());
         let device_name_model = Rc::new(VecModel::default());
+        let input_name_model = Rc::new(VecModel::from(vec![SharedString::from(
+            "Default Mic / Input",
+        )]));
         let saved_profile_model = Rc::new(VecModel::default());
         let spectrum_model = Rc::new(VecModel::from(vec![0.12_f32; SPECTRUM_BARS]));
 
@@ -464,6 +562,7 @@ impl UiState {
         ui.set_bus_labels(ModelRc::from(label_model.clone()));
         ui.set_devices(ModelRc::from(device_model.clone()));
         ui.set_device_names(ModelRc::from(device_name_model.clone()));
+        ui.set_input_device_names(ModelRc::from(input_name_model.clone()));
         ui.set_saved_profiles(ModelRc::from(saved_profile_model.clone()));
         ui.set_spectrum_bars(ModelRc::from(spectrum_model.clone()));
 
@@ -501,6 +600,8 @@ impl UiState {
             sample_rate: 48_000,
             status_line: "Connecting to soundmaster-daemon...".to_string(),
             devices: Vec::new(),
+            input_devices: Vec::new(),
+            selected_calibration_input: 0,
             profile: EngineProfile::default_profile(),
             telemetry: Vec::new(),
             engine_status: EngineStatus::default(),
@@ -527,6 +628,7 @@ impl UiState {
             label_model,
             device_model,
             device_name_model,
+            input_name_model,
             saved_profile_model,
             spectrum_model,
         }
@@ -580,6 +682,13 @@ impl UiState {
             }
             WorkerEvent::Devices(devs) => {
                 self.devices = devs;
+                self.chrome_dirty = true;
+            }
+            WorkerEvent::InputDevices(inputs) => {
+                self.input_devices = inputs;
+                if self.selected_calibration_input > self.input_devices.len() {
+                    self.selected_calibration_input = 0;
+                }
                 self.chrome_dirty = true;
             }
             WorkerEvent::Profile(prof) => {
@@ -885,10 +994,13 @@ struct ChromeSnapshot {
     bus_labels: Vec<SharedString>,
     devices: Vec<DeviceEntry>,
     device_names: Vec<SharedString>,
+    input_device_names: Vec<SharedString>,
+    selected_calibration_input: i32,
     saved_profiles: Vec<SharedString>,
     label_model: Rc<VecModel<SharedString>>,
     device_model: Rc<VecModel<DeviceEntry>>,
     device_name_model: Rc<VecModel<SharedString>>,
+    input_name_model: Rc<VecModel<SharedString>>,
     saved_profile_model: Rc<VecModel<SharedString>>,
 }
 
@@ -907,6 +1019,8 @@ struct StatusSnapshot {
     render_frames: i32,
     last_error: SharedString,
     negotiated_latency_text: SharedString,
+    virtual_sink_status: SharedString,
+    permission_warning: SharedString,
     realtime_active: bool,
     realtime_policy: SharedString,
     scheduling_warning: SharedString,
@@ -984,6 +1098,12 @@ fn extract_chrome(st: &mut UiState) -> Option<ChromeSnapshot> {
         device_names.push(SharedString::from(d.name.as_str()));
     }
 
+    let mut input_device_names = Vec::with_capacity(st.input_devices.len() + 1);
+    input_device_names.push(SharedString::from("Default Mic / Input"));
+    for d in &st.input_devices {
+        input_device_names.push(SharedString::from(d.name.as_str()));
+    }
+
     let saved_profiles: Vec<SharedString> = st
         .saved_profiles
         .iter()
@@ -1015,10 +1135,13 @@ fn extract_chrome(st: &mut UiState) -> Option<ChromeSnapshot> {
         bus_labels,
         devices,
         device_names,
+        input_device_names,
+        selected_calibration_input: to_i32(st.selected_calibration_input),
         saved_profiles,
         label_model: st.label_model.clone(),
         device_model: st.device_model.clone(),
         device_name_model: st.device_name_model.clone(),
+        input_name_model: st.input_name_model.clone(),
         saved_profile_model: st.saved_profile_model.clone(),
     })
 }
@@ -1065,6 +1188,11 @@ fn extract_status(st: &mut UiState) -> Option<StatusSnapshot> {
     } else {
         es.realtime_policy.as_str()
     };
+    let virtual_sink_status = if es.virtual_sink_status.is_empty() {
+        format!("{} ({})", es.capture_device_name, es.capture_mode)
+    } else {
+        es.virtual_sink_status.clone()
+    };
     Some(StatusSnapshot {
         signal_path,
         test_tone_active: es.test_tone_active,
@@ -1082,6 +1210,8 @@ fn extract_status(st: &mut UiState) -> Option<StatusSnapshot> {
         render_frames: es.render_frames.min(i32::MAX as u64) as i32,
         last_error: SharedString::from(es.last_error.as_deref().unwrap_or("")),
         negotiated_latency_text,
+        virtual_sink_status: SharedString::from(virtual_sink_status),
+        permission_warning: SharedString::from(es.permission_warning.as_deref().unwrap_or("")),
         realtime_active: es.realtime_active,
         realtime_policy: SharedString::from(realtime_policy),
         scheduling_warning: SharedString::from(es.scheduling_warning.as_deref().unwrap_or("")),
@@ -1322,9 +1452,11 @@ fn push_all(ui: &MainWindow) {
         ui.set_profile_name(c.profile_name);
         ui.set_active_profile_index(c.active_profile_index);
         ui.set_bus_count(c.bus_count);
+        ui.set_selected_calibration_input(c.selected_calibration_input);
         sync_vec_model(&c.label_model, c.bus_labels);
         sync_vec_model(&c.device_model, c.devices);
         sync_vec_model(&c.device_name_model, c.device_names);
+        sync_vec_model(&c.input_name_model, c.input_device_names);
         sync_vec_model(&c.saved_profile_model, c.saved_profiles);
     }
 
@@ -1343,6 +1475,8 @@ fn push_all(ui: &MainWindow) {
         ui.set_render_frames(es.render_frames);
         ui.set_last_error(es.last_error);
         ui.set_negotiated_latency_text(es.negotiated_latency_text);
+        ui.set_virtual_sink_status(es.virtual_sink_status);
+        ui.set_permission_warning(es.permission_warning);
         ui.set_realtime_active(es.realtime_active);
         ui.set_realtime_policy(es.realtime_policy);
         ui.set_scheduling_warning(es.scheduling_warning);
@@ -1437,20 +1571,29 @@ fn configure_frameless_window_styles(window: &slint::Window) {
 #[cfg(not(windows))]
 fn configure_frameless_window_styles(_window: &slint::Window) {}
 
-/// Minimize the window to the OS taskbar reliably across frameless Windows and Linux.
+/// Minimize the window to the OS taskbar reliably across frameless Windows, X11, and Wayland.
 fn minimize_window(window: &slint::Window) {
-    // Reset cached minimized flag first in case the OS restored the window without
-    // toggling Slint's internal property back to `false`.
-    window.set_minimized(false);
-    window.set_minimized(true);
-
     #[cfg(windows)]
-    if let Some(hwnd) = win32_hwnd(window) {
-        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
-        // SAFETY: `hwnd` is a valid top-level window handle on the UI thread.
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+    {
+        // Reset cached minimized flag first in case Windows restored the window without
+        // toggling Slint's internal property back to `false`.
+        window.set_minimized(false);
+        window.set_minimized(true);
+
+        if let Some(hwnd) = win32_hwnd(window) {
+            use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
+            // SAFETY: `hwnd` is a valid top-level window handle on the UI thread.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
         }
+    }
+
+    #[cfg(not(windows))]
+    {
+        // On Wayland compositors (Mutter/KWin) and X11 WMs, avoid rapid false->true
+        // toggling which some Wayland shells ignore.
+        window.set_minimized(true);
     }
 }
 
@@ -1545,7 +1688,10 @@ fn wire_callbacks(ui: &MainWindow, allow_quit: &Arc<AtomicBool>) {
 
     let weak = ui.as_weak();
     ui.on_refresh_devices(move || {
-        with_state(|st| st.send_cmd(IpcCommand::GetDevices));
+        with_state(|st| {
+            st.send_cmd(IpcCommand::GetDevices);
+            st.send_cmd(IpcCommand::GetInputDevices);
+        });
         if let Some(win) = weak.upgrade() {
             push_all(&win);
         }
@@ -1626,14 +1772,29 @@ fn wire_callbacks(ui: &MainWindow, allow_quit: &Arc<AtomicBool>) {
         with_state(|st| st.send_cmd(IpcCommand::RunConnectivityTest));
     });
 
+    let weak = ui.as_weak();
+    ui.on_select_calibration_input(move |idx| {
+        with_state(|st| {
+            let idx_u = usize::try_from(idx).unwrap_or(0);
+            st.selected_calibration_input = idx_u.min(st.input_devices.len());
+            st.chrome_dirty = true;
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
     ui.on_run_acoustic_calibration(|| {
         with_state(|st| {
             if st.engine_status.calibration_active {
                 st.send_cmd(IpcCommand::CancelAcousticCalibration);
             } else {
-                st.send_cmd(IpcCommand::StartAcousticCalibration {
-                    input_device_id: None,
-                });
+                let input_device_id = st
+                    .selected_calibration_input
+                    .checked_sub(1)
+                    .and_then(|i| st.input_devices.get(i))
+                    .map(|d| d.id.clone());
+                st.send_cmd(IpcCommand::StartAcousticCalibration { input_device_id });
             }
         });
     });
@@ -2261,9 +2422,17 @@ fn main() -> Result<()> {
     let vis_notify = Arc::new(Notify::new());
     let allow_quit = Arc::new(AtomicBool::new(false));
 
+    let disable_tray = std::env::args().any(|a| a == "--no-tray")
+        || std::env::var("SOUNDMASTER_NO_TRAY")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+
     let ui = MainWindow::new()?;
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
-    let tray = Rc::new(RefCell::new(TrayState::try_new()));
+    let tray_outcome = initialize_tray(disable_tray);
+    let tray_available = tray_outcome.available;
+    ui.set_tray_available(tray_available);
+    ui.set_tray_status_note(SharedString::from(tray_outcome.status_note));
+    let tray = Rc::new(RefCell::new(tray_outcome.state));
     let (ipc_tx, evt_rx) = spawn_ipc_worker(Arc::clone(&window_visible), Arc::clone(&vis_notify));
 
     STATE.with(|cell| {
@@ -2284,7 +2453,7 @@ fn main() -> Result<()> {
     let vis_close = Arc::clone(&window_visible);
     let quit_close = Arc::clone(&allow_quit);
     ui.window().on_close_requested(move || {
-        if quit_close.load(Ordering::Relaxed) {
+        if !tray_available || quit_close.load(Ordering::Relaxed) {
             let _ = slint::quit_event_loop();
         } else {
             vis_close.store(false, Ordering::Relaxed);

@@ -356,6 +356,12 @@ pub struct EngineStatus {
     /// Monotonic counter incremented whenever audio device topology changes (hot-plug).
     #[serde(default)]
     pub device_generation: u64,
+    /// Human-readable status of the virtual sink (`soundmaster_virtual` / Windows VAD).
+    #[serde(default)]
+    pub virtual_sink_status: String,
+    /// Dedicated PipeWire / audio-device permission advisory (e.g., Flatpak portal, EACCES, metadata denial).
+    #[serde(default)]
+    pub permission_warning: Option<String>,
 }
 
 impl Default for EngineStatus {
@@ -387,6 +393,8 @@ impl Default for EngineStatus {
             render_underruns: 0,
             worst_callback_us: 0,
             device_generation: 0,
+            virtual_sink_status: "Unavailable".to_string(),
+            permission_warning: None,
         }
     }
 }

@@ -7,6 +7,7 @@ use core_dsp::crossover::{CrossoverMode, CrossoverOrder};
 use core_dsp::graph::{DspGraphConfig, OutputBusConfig};
 use core_dsp::matrix::{InputChannel, MixCoefficients, RouteConfig};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Complete persisted configuration for an audio output bus.
@@ -135,6 +136,10 @@ pub struct EngineProfile {
     pub limiter_enabled: bool,
     #[serde(default)]
     pub mix_coefficients: MixCoefficients,
+    /// Per-device acoustically measured baseline latencies (ms), keyed by stable device ID
+    /// (e.g., PipeWire `pw:<node.name>`), persisted across reconnects and restarts.
+    #[serde(default)]
+    pub calibrated_latencies: BTreeMap<String, f32>,
     pub buses: Vec<OutputBusProfile>,
 }
 
@@ -164,6 +169,7 @@ impl EngineProfile {
             master_gain_db: 0.0,
             limiter_enabled: true,
             mix_coefficients: MixCoefficients::default(),
+            calibrated_latencies: BTreeMap::new(),
             buses: vec![
                 OutputBusProfile {
                     bus_index: 0,
@@ -292,6 +298,20 @@ impl EngineProfile {
             mix_coefficients: self.mix_coefficients,
             buses,
         }
+    }
+
+    /// Record a per-device measured acoustic latency (in ms) keyed by stable device ID.
+    pub fn record_calibrated_latency(&mut self, device_id: impl Into<String>, latency_ms: f32) {
+        let id = device_id.into();
+        if !id.is_empty() && latency_ms.is_finite() && latency_ms >= 0.0 {
+            self.calibrated_latencies.insert(id, latency_ms);
+        }
+    }
+
+    /// Look up a persisted measured acoustic latency (in ms) for `device_id`.
+    #[must_use]
+    pub fn calibrated_latency_for(&self, device_id: &str) -> Option<f32> {
+        self.calibrated_latencies.get(device_id).copied()
     }
 
     /// Serialize to pretty TOML.
@@ -634,5 +654,23 @@ mod tests {
         let parsed = EngineProfile::from_toml_str(&toml).expect("deserialize");
         assert_eq!(parsed.latency_preset, Some(LatencyPreset::ProAudio));
         assert_eq!(parsed.block_size, 128);
+    }
+
+    #[test]
+    fn calibrated_latencies_persist_by_stable_pipewire_id() {
+        let mut p = EngineProfile::default_profile();
+        p.record_calibrated_latency("pw:alsa_output.usb-DAC-00.analog-stereo", 18.4);
+        p.record_calibrated_latency("pw:bluez_output.AA_BB_CC.1", 164.2);
+
+        let toml = p.to_toml_string().expect("serialize");
+        let parsed = EngineProfile::from_toml_str(&toml).expect("deserialize");
+        assert_eq!(
+            parsed.calibrated_latency_for("pw:alsa_output.usb-DAC-00.analog-stereo"),
+            Some(18.4)
+        );
+        assert_eq!(
+            parsed.calibrated_latency_for("pw:bluez_output.AA_BB_CC.1"),
+            Some(164.2)
+        );
     }
 }
