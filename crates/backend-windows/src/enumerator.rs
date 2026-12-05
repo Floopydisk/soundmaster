@@ -77,6 +77,9 @@ unsafe fn pwstr_to_string_and_free(ptr: PWSTR) -> String {
 /// or VR/spatial headsets) return `false` so they remain normal selectable outputs.
 fn is_loopback_virtual_driver(lower_name: &str) -> bool {
     if lower_name.contains("soundmaster")
+        || lower_name.contains("virtual audio driver by mtt")
+        || lower_name.contains("virtual mic driver by mtt")
+        || lower_name.contains("mtt virtual audio")
         || lower_name.contains("vb-audio virtual cable")
         || lower_name.contains("virtual audio cable")
         || lower_name.contains("hi-fi cable")
@@ -466,6 +469,14 @@ mod tests {
         );
         assert_eq!(
             classify_device("SoundMaster Virtual Audio", Some(1)),
+            DeviceType::Virtual
+        );
+        assert_eq!(
+            classify_device("Speakers (Virtual Audio Driver by MTT)", Some(1)),
+            DeviceType::Virtual
+        );
+        assert_eq!(
+            classify_device("Microphone Array (Virtual Mic Driver by MTT)", None),
             DeviceType::Virtual
         );
     }
