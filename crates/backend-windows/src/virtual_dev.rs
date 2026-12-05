@@ -4,7 +4,9 @@
 //! 1. **Production Virtual Endpoint Mode (`VirtualEndpoint`):**
 //!    Locates a virtual playback device in strict priority order:
 //!    - Priority 1: First-party `"SoundMaster Virtual"` driver endpoint (`ROOT\SoundMasterVAD`).
-//!    - Priority 2: A standard signed stereo virtual cable (e.g., `"CABLE Input (VB-Audio Virtual Cable)"`),
+//!    - Priority 2: Bundled signed kernel audio driver `"Virtual Audio Driver by MTT"`
+//!      (`ROOT\VirtualAudioDriver`, shipped in `drivers/mit-signed-vad`).
+//!    - Priority 3: A standard signed stereo virtual cable (e.g., `"CABLE Input (VB-Audio Virtual Cable)"`),
 //!      explicitly preferring 2-channel endpoints over `16ch` variants and ignoring GPU virtual stubs.
 //!    System apps play into the virtual sink (automatically promoted to Windows Default via
 //!    [`crate::policy_config::DefaultEndpointGuard`]), and SoundMaster captures and routes the
@@ -50,8 +52,12 @@ fn rank_virtual_candidate(dev: &DeviceInfo, needle: &str) -> Option<u32> {
 
     let mut score = 0u32;
     let matches_pattern = !needle.is_empty() && lower.contains(needle);
+    let is_bundled_signed_vad =
+        lower.contains("virtual audio driver by mtt") || lower.contains("mtt virtual audio");
     if matches_pattern {
         score += 1000;
+    } else if is_bundled_signed_vad {
+        score += 850;
     } else if dev.device_type == DeviceType::Virtual {
         score += 500;
     } else {
@@ -232,7 +238,7 @@ impl VirtualEndpointManager {
                 device = %default_dev.name,
                 pattern = %self.name_pattern,
                 "virtual audio endpoint not found; falling back to WASAPI loopback on default device \
-                 (run drivers/windows-vad/scripts/install_driver.ps1 or install VB-Cable for full interception)"
+                 (run drivers/windows-vad/scripts/install_driver.ps1 to install the bundled signed driver in drivers/mit-signed-vad)"
             );
             return Ok((default_dev, CaptureSourceMode::LoopbackFallback));
         }
@@ -298,9 +304,27 @@ mod tests {
     #[test]
     fn prefers_soundmaster_virtual_then_stereo_vb_cable_over_16ch() {
         let devices = vec![
-            dev("realtek", "Speaker / Headphone (Realtek(R) Audio)", 2, true, DeviceType::Speakers),
-            dev("vb16", "CABLE In 16ch (VB-Audio Virtual Cable)", 16, false, DeviceType::Virtual),
-            dev("vb2", "CABLE Input (VB-Audio Virtual Cable)", 2, false, DeviceType::Virtual),
+            dev(
+                "realtek",
+                "Speaker / Headphone (Realtek(R) Audio)",
+                2,
+                true,
+                DeviceType::Speakers,
+            ),
+            dev(
+                "vb16",
+                "CABLE In 16ch (VB-Audio Virtual Cable)",
+                16,
+                false,
+                DeviceType::Virtual,
+            ),
+            dev(
+                "vb2",
+                "CABLE Input (VB-Audio Virtual Cable)",
+                2,
+                false,
+                DeviceType::Virtual,
+            ),
         ];
 
         // Without SoundMaster Virtual, picks stereo CABLE Input over CABLE In 16ch.
@@ -355,8 +379,20 @@ mod tests {
             DeviceType::Virtual,
         );
         let captures = vec![
-            dev("mic", "Microphone Array (Realtek(R) Audio)", 2, true, DeviceType::Unknown),
-            dev("vb-out", "CABLE Output (VB-Audio Virtual Cable)", 2, false, DeviceType::Virtual),
+            dev(
+                "mic",
+                "Microphone Array (Realtek(R) Audio)",
+                2,
+                true,
+                DeviceType::Unknown,
+            ),
+            dev(
+                "vb-out",
+                "CABLE Output (VB-Audio Virtual Cable)",
+                2,
+                false,
+                DeviceType::Virtual,
+            ),
         ];
 
         let paired = find_paired_capture_endpoint(&cable_in, &captures)
@@ -400,5 +436,46 @@ mod tests {
             capture_channels_for_device(&dev("mono", "Mono", 1, false, DeviceType::Virtual)),
             2
         );
+    }
+
+    #[test]
+    fn prefers_bundled_mit_signed_vad_over_vb_cable_and_uses_loopback() {
+        let mtt_speaker = dev(
+            "mtt-spk",
+            "Speakers (Virtual Audio Driver by MTT)",
+            2,
+            false,
+            DeviceType::Virtual,
+        );
+        let vb2 = dev(
+            "vb2",
+            "CABLE Input (VB-Audio Virtual Cable)",
+            2,
+            false,
+            DeviceType::Virtual,
+        );
+        let realtek = dev(
+            "realtek",
+            "Speakers (Realtek(R) Audio)",
+            2,
+            true,
+            DeviceType::Speakers,
+        );
+
+        let devices = vec![realtek, vb2, mtt_speaker.clone()];
+        let picked = select_best_virtual_endpoint(&devices, "SoundMaster Virtual")
+            .expect("should select bundled signed Virtual Audio Driver by MTT");
+        assert_eq!(picked.id, "mtt-spk");
+
+        // MTT Virtual Audio Driver is SysVAD-based; its mic array is not a duplex cable output,
+        // so SoundMaster captures via native WASAPI RenderLoopback.
+        let captures = vec![dev(
+            "mtt-mic",
+            "Microphone Array (Virtual Mic Driver by MTT)",
+            2,
+            false,
+            DeviceType::Virtual,
+        )];
+        assert!(find_paired_capture_endpoint(&mtt_speaker, &captures).is_none());
     }
 }
