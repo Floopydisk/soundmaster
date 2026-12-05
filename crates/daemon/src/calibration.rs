@@ -331,7 +331,9 @@ fn run_calibration_worker<B: DeviceEnumerator>(
             Ok((recorded, captured_mic_name)) => {
                 mic_label = captured_mic_name;
                 let trig_frame = shared.trigger_rec_frame.load(Ordering::Acquire) as usize;
-                let slice = recorded.get(trig_frame.min(recorded.len())..).unwrap_or(&[]);
+                let slice = recorded
+                    .get(trig_frame.min(recorded.len())..)
+                    .unwrap_or(&[]);
                 if let Some(m) = estimate_acoustic_delay(&reference, slice, sr_f32, 2.0, 2000.0) {
                     tracing::info!(
                         device = %dev_name,
@@ -409,5 +411,8 @@ fn run_calibration_worker<B: DeviceEnumerator>(
         .zip(aligned.iter())
         .map(|((_, name, lat), (_, align))| format!("{name}: {lat:.1}ms (+{align:.1}ms)"))
         .collect();
-    shared.set_status(format!("Calibrated via {mic_label}: {}", summary.join(" · ")));
+    shared.set_status(format!(
+        "Calibrated via {mic_label}: {}",
+        summary.join(" · ")
+    ));
 }
