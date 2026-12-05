@@ -102,8 +102,9 @@ pub fn set_default_endpoint(device_id: &str) -> Result<()> {
     for role in [eConsole, eMultimedia, eCommunications] {
         // SAFETY: `ptr` points to a valid null-terminated UTF-16 string alive across the call.
         let hr = unsafe { set_default_endpoint_raw(&policy, ptr, role) };
-        hr.ok()
-            .with_context(|| format!("IPolicyConfig::SetDefaultEndpoint failed for role {role:?}"))?;
+        hr.ok().with_context(|| {
+            format!("IPolicyConfig::SetDefaultEndpoint failed for role {role:?}")
+        })?;
     }
 
     Ok(())
