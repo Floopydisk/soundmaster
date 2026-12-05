@@ -17,15 +17,15 @@ use libspa::param::ParamType;
 use libspa::pod::serialize::PodSerializer;
 use libspa::pod::{Pod, Value};
 use libspa::utils::Direction;
-use pipewire::context::Context as PwContext;
+use pipewire::context::ContextRc;
 use pipewire::keys;
-use pipewire::main_loop::MainLoop;
+use pipewire::main_loop::MainLoopRc;
 use pipewire::metadata::{Metadata, MetadataListener};
 use pipewire::node::{Node, NodeListener};
 use pipewire::properties::properties;
 use pipewire::registry::GlobalObject;
 use pipewire::spa;
-use pipewire::stream::{Stream, StreamFlags, StreamState};
+use pipewire::stream::{StreamBox as Stream, StreamFlags, StreamState};
 use pipewire::types::ObjectType;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -499,28 +499,28 @@ fn run_control_loop(
     cmd_rx: pipewire::channel::Receiver<ControlCommand>,
     ready_tx: mpsc::SyncSender<Result<()>>,
 ) {
-    let mainloop = match MainLoop::new(None) {
+    let mainloop = match MainLoopRc::new(None) {
         Ok(ml) => ml,
         Err(err) => {
             let _ = ready_tx.send(Err(anyhow!("creating PipeWire main loop: {err}")));
             return;
         }
     };
-    let context = match PwContext::new(&mainloop) {
+    let context = match ContextRc::new(&mainloop, None) {
         Ok(ctx) => ctx,
         Err(err) => {
             let _ = ready_tx.send(Err(anyhow!("creating PipeWire context: {err}")));
             return;
         }
     };
-    let core = match context.connect(None) {
+    let core = match context.connect_rc(None) {
         Ok(core) => core,
         Err(err) => {
             let _ = ready_tx.send(Err(anyhow!("connecting to PipeWire daemon: {err}")));
             return;
         }
     };
-    let registry = match core.get_registry() {
+    let registry = match core.get_registry_rc() {
         Ok(reg) => reg,
         Err(err) => {
             let _ = ready_tx.send(Err(anyhow!("getting PipeWire registry: {err}")));
@@ -574,10 +574,10 @@ fn run_control_loop(
         .register();
 
     let ml_weak = mainloop.downgrade();
-    let core_rc = Rc::new(core);
+    let core_rc = core.clone();
     let _cmd_attached = cmd_rx.attach(mainloop.loop_(), {
         let state = Rc::clone(&state);
-        let core = Rc::clone(&core_rc);
+        let core = core_rc.clone();
         move |cmd| match cmd {
             ControlCommand::CreateVirtualSink {
                 sample_rate,
@@ -1191,7 +1191,7 @@ impl AudioOutputStream for PipeWireOutputStream {
                 let _ = apply_realtime_scheduling(65);
                 let _denormal = enable_denormal_ftz_daz();
 
-                let mainloop = match MainLoop::new(None) {
+                let mainloop = match MainLoopRc::new(None) {
                     Ok(ml) => ml,
                     Err(err) => {
                         let _ = ready_tx.send(Err(anyhow!("PipeWire render MainLoop: {err}")));
@@ -1199,7 +1199,7 @@ impl AudioOutputStream for PipeWireOutputStream {
                         return consumer;
                     }
                 };
-                let context = match PwContext::new(&mainloop) {
+                let context = match ContextRc::new(&mainloop, None) {
                     Ok(ctx) => ctx,
                     Err(err) => {
                         let _ = ready_tx.send(Err(anyhow!("PipeWire render Context: {err}")));
@@ -1650,7 +1650,7 @@ impl AudioInputStream for PipeWireInputStream {
                 let _ = apply_realtime_scheduling(65);
                 let _denormal = enable_denormal_ftz_daz();
 
-                let mainloop = match MainLoop::new(None) {
+                let mainloop = match MainLoopRc::new(None) {
                     Ok(ml) => ml,
                     Err(err) => {
                         let _ = ready_tx.send(Err(anyhow!("PipeWire capture MainLoop: {err}")));
@@ -1658,7 +1658,7 @@ impl AudioInputStream for PipeWireInputStream {
                         return;
                     }
                 };
-                let context = match PwContext::new(&mainloop) {
+                let context = match ContextRc::new(&mainloop, None) {
                     Ok(ctx) => ctx,
                     Err(err) => {
                         let _ = ready_tx.send(Err(anyhow!("PipeWire capture Context: {err}")));
