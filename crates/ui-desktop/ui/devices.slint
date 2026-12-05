@@ -367,7 +367,7 @@ export component DevicesView inherits ScrollView {
                         width: 125px;
                         text: (bus.measured-latency-ms > 0.05 ?
                             ((Math.round(bus.measured-latency-ms * 10.0) / 10.0) + " ms") : "-- ms") +
-                            (bus.auto-sync && bus.auto-align-delay-ms > 0.1 ?
+                            (bus.auto-align && bus.auto-align-delay-ms > 0.1 ?
                                 (" (+" + (Math.round(bus.auto-align-delay-ms * 10.0) / 10.0) + ")") : "");
                         font-family: Theme.font-mono;
                         font-size: 11px;
