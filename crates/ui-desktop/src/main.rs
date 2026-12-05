@@ -37,7 +37,7 @@ use tokio::sync::{
     Notify,
 };
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 slint::include_modules!();
 
@@ -167,8 +167,8 @@ fn spawn_ipc_worker(
                                     Ok(_) => {}
                                     Err(err) => {
                                         *client = None;
-                                        let _ = evt_tx
-                                            .send(WorkerEvent::Disconnected(err.to_string()));
+                                        let _ =
+                                            evt_tx.send(WorkerEvent::Disconnected(err.to_string()));
                                     }
                                 }
                             }
@@ -464,9 +464,7 @@ impl UiState {
                 + 0.26 * (t * 9.5).sin().abs()
                 + 0.16 * (t * 23.0 + 0.7).cos().abs()
                 + 0.10 * (t * 47.0).sin().abs();
-            let l = 0.16
-                + 0.20 * (t * 7.2 + 1.4).sin().abs()
-                + 0.14 * (t * 19.0).cos().abs();
+            let l = 0.16 + 0.20 * (t * 7.2 + 1.4).sin().abs() + 0.14 * (t * 19.0).cos().abs();
             wave_upper.push_back(u.clamp(0.06, 0.92));
             wave_lower.push_back(l.clamp(0.05, 0.80));
         }
@@ -693,7 +691,8 @@ fn eq_curve_paths(
             total_db += c.magnitude_db(f, sample_rate);
         }
         let x = t * 1000.0;
-        let y = 500.0 - (f64::from(total_db.clamp(-db_range, db_range)) / f64::from(db_range)) * 500.0;
+        let y =
+            500.0 - (f64::from(total_db.clamp(-db_range, db_range)) / f64::from(db_range)) * 500.0;
         if i == 0 {
             let _ = write!(path, "M {x:.1} {y:.1}");
         } else {
@@ -711,8 +710,8 @@ fn mini_eq_nodes(bands: &[EqBandParams], db_range: f32) -> ModelRc<MiniEqNode> {
     let nodes: Vec<MiniEqNode> = bands
         .iter()
         .map(|b| {
-            let x = ((b.freq_hz.clamp(20.0, 20_000.0).log10() - log_min) / log_span)
-                .clamp(0.0, 1.0);
+            let x =
+                ((b.freq_hz.clamp(20.0, 20_000.0).log10() - log_min) / log_span).clamp(0.0, 1.0);
             let y = ((db_range - b.gain_db.clamp(-db_range, db_range)) / (2.0 * db_range))
                 .clamp(0.0, 1.0);
             MiniEqNode {
@@ -840,7 +839,14 @@ fn render_waveform_image(upper: &VecDeque<f32>, lower: &VecDeque<f32>) -> Image 
         // Bright gold crest highlight
         blend_pixel(pixels, ridge_l * w + x, 255, 208, 86, 0.92 * edge_fade);
         if ridge_l + 1 < h {
-            blend_pixel(pixels, (ridge_l + 1) * w + x, 245, 174, 48, 0.65 * edge_fade);
+            blend_pixel(
+                pixels,
+                (ridge_l + 1) * w + x,
+                245,
+                174,
+                48,
+                0.65 * edge_fade,
+            );
         }
     }
 
@@ -1190,8 +1196,8 @@ fn extract_eq(st: &mut UiState) -> Option<EqSnapshot> {
         .iter()
         .enumerate()
         .map(|(i, b)| {
-            let x = ((b.freq_hz.clamp(20.0, 20_000.0).log10() - log_min) / log_span)
-                .clamp(0.0, 1.0);
+            let x =
+                ((b.freq_hz.clamp(20.0, 20_000.0).log10() - log_min) / log_span).clamp(0.0, 1.0);
             let y = ((24.0 - b.gain_db.clamp(-24.0, 24.0)) / 48.0).clamp(0.0, 1.0);
             EqBandData {
                 index: to_i32(i),
@@ -1309,6 +1315,94 @@ fn spawn_event_forwarder(evt_rx: Receiver<WorkerEvent>, weak: Weak<MainWindow>) 
         .expect("spawn UI event forwarder thread");
 }
 
+#[cfg(windows)]
+fn win32_hwnd(window: &slint::Window) -> Option<windows::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let window_handle = window.window_handle();
+    let handle = window_handle.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(windows::Win32::Foundation::HWND(
+            win32.hwnd.get() as *mut core::ffi::c_void
+        )),
+        _ => None,
+    }
+}
+
+/// Ensure frameless (`no-frame: true`) Windows windows retain `WS_MINIMIZEBOX` and
+/// `WS_SYSMENU` so clicking the custom minimize button, clicking the taskbar icon,
+/// or pressing `Win+Down` minimizes and restores the window natively.
+#[cfg(windows)]
+fn configure_frameless_window_styles(window: &slint::Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_MINIMIZEBOX, WS_SYSMENU,
+    };
+
+    let Some(hwnd) = win32_hwnd(window) else {
+        return;
+    };
+
+    // SAFETY: `hwnd` is a live top-level Win32 window owned by Slint on the UI thread.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let desired = style | (WS_MINIMIZEBOX.0 as isize) | (WS_SYSMENU.0 as isize);
+        if desired != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, desired);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn configure_frameless_window_styles(_window: &slint::Window) {}
+
+/// Minimize the window to the OS taskbar reliably across frameless Windows and Linux.
+fn minimize_window(window: &slint::Window) {
+    // Reset cached minimized flag first in case the OS restored the window without
+    // toggling Slint's internal property back to `false`.
+    window.set_minimized(false);
+    window.set_minimized(true);
+
+    #[cfg(windows)]
+    if let Some(hwnd) = win32_hwnd(window) {
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
+        // SAFETY: `hwnd` is a valid top-level window handle on the UI thread.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+    }
+}
+
+/// Restore the window from either hidden-to-tray or minimized-to-taskbar state.
+fn restore_and_focus_window(win: &MainWindow) {
+    win.window().set_minimized(false);
+    let _ = win.show();
+
+    #[cfg(windows)]
+    if let Some(hwnd) = win32_hwnd(win.window()) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        };
+        // SAFETY: `hwnd` is a valid top-level window handle on the UI thread.
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
 fn install_tray_timer(
     ui: &MainWindow,
     tray: Rc<RefCell<Option<TrayState>>>,
@@ -1334,7 +1428,7 @@ fn install_tray_timer(
                 window_visible.store(true, Ordering::Relaxed);
                 vis_notify.notify_one();
                 if let Some(win) = weak.upgrade() {
-                    let _ = win.show();
+                    restore_and_focus_window(&win);
                 }
             } else if event.id == refresh_id {
                 with_state(|st| st.send_cmd(IpcCommand::GetDevices));
@@ -1343,11 +1437,39 @@ fn install_tray_timer(
                 let _ = slint::quit_event_loop();
             }
         }
+
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            let should_restore = matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            );
+            if should_restore {
+                window_visible.store(true, Ordering::Relaxed);
+                vis_notify.notify_one();
+                if let Some(win) = weak.upgrade() {
+                    restore_and_focus_window(&win);
+                }
+            }
+        }
     });
     timer
 }
 
 fn wire_callbacks(ui: &MainWindow, allow_quit: &Arc<AtomicBool>) {
+    let weak = ui.as_weak();
+    ui.on_minimize_window(move || {
+        if let Some(win) = weak.upgrade() {
+            minimize_window(win.window());
+        }
+    });
+
     let weak = ui.as_weak();
     ui.on_refresh_devices(move || {
         with_state(|st| st.send_cmd(IpcCommand::GetDevices));
@@ -2046,9 +2168,9 @@ fn main() -> Result<()> {
     let allow_quit = Arc::new(AtomicBool::new(false));
 
     let ui = MainWindow::new()?;
+    ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     let tray = Rc::new(RefCell::new(TrayState::try_new()));
-    let (ipc_tx, evt_rx) =
-        spawn_ipc_worker(Arc::clone(&window_visible), Arc::clone(&vis_notify));
+    let (ipc_tx, evt_rx) = spawn_ipc_worker(Arc::clone(&window_visible), Arc::clone(&vis_notify));
 
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(UiState::new(ipc_tx, &ui));
@@ -2077,6 +2199,7 @@ fn main() -> Result<()> {
     });
 
     ui.show()?;
+    configure_frameless_window_styles(ui.window());
     slint::run_event_loop_until_quit()?;
     Ok(())
 }
