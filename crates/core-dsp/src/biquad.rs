@@ -930,7 +930,11 @@ mod tests {
     #[test]
     fn flat_gain_bands_map_to_unity() {
         let sr = 48_000.0;
-        for ft in [FilterType::PeakingEq, FilterType::LowShelf, FilterType::HighShelf] {
+        for ft in [
+            FilterType::PeakingEq,
+            FilterType::LowShelf,
+            FilterType::HighShelf,
+        ] {
             for gain in [0.0_f32, 0.0009, -0.0009] {
                 let p = EqBandParams {
                     filter_type: ft,
