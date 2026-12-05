@@ -11,7 +11,9 @@ use core_dsp::graph::{DspGraph, DspGraphConfig};
 use core_dsp::matrix::InputChannel;
 use engine_core::ipc::{IpcHandler, IpcServer};
 use engine_core::profile::{EngineProfile, ProfileManager};
-use engine_core::rt::{enable_denormal_ftz_daz, frame_floor, pop_frames, Wakeup};
+use engine_core::rt::{
+    enable_denormal_ftz_daz, frame_floor, pop_frames, trim_capture_backlog, Wakeup,
+};
 use engine_core::single_instance::SingleInstanceGuard;
 use engine_core::traits::{
     AudioBackend, AudioInputStream, DeviceChangeListener, DeviceEnumerator, DeviceInfo,
@@ -456,6 +458,15 @@ impl IpcHandler for DaemonIpcHandler {
                     self.session.send_sink_event(ManagerEvent::RoutingChanged);
                     IpcResponse::Ok
                 }
+                IpcCommand::SetAutoAlign { bus_index, enabled } => {
+                    self.state.update_profile(|p| {
+                        if let Some(bus) = p.buses.get_mut(bus_index) {
+                            bus.auto_align = enabled;
+                        }
+                    });
+                    self.session.send_sink_event(ManagerEvent::RoutingChanged);
+                    IpcResponse::Ok
+                }
                 IpcCommand::SetExclusiveMode { bus_index, enabled } => {
                     self.state.update_profile(|p| {
                         let target_dev = p
@@ -725,6 +736,12 @@ fn spawn_dsp_thread(
 
             // Pre-allocated real-time scratch buffers — NEVER reallocated in the loop.
             let quantum_samples = block_size * capture_channels;
+            // Cap capture-to-DSP backlog at ~20 ms (or 2 blocks) and trim to 1 block (~10 ms)
+            // so scheduling stalls never accumulate hundreds of milliseconds of stale input lag.
+            let max_capture_backlog = frame_floor(
+                ((sample_rate as usize * capture_channels * 20) / 1000).max(quantum_samples * 2),
+                capture_channels,
+            );
             let mut input_interleaved = vec![0.0_f32; quantum_samples];
             let max_resampled_frames = block_size + 32;
             let mut resampled_chs: [Vec<f32>; MAX_DEVICE_CHANNELS] =
@@ -749,6 +766,14 @@ fn spawn_dsp_thread(
                     wakeup.wait(Duration::from_millis(20));
                     continue;
                 }
+
+                // 0b. Keep capture queue latency bounded to ~10–20 ms across scheduling stalls.
+                let _ = trim_capture_backlog(
+                    &mut capture_consumer,
+                    quantum_samples,
+                    max_capture_backlog,
+                    capture_channels,
+                );
 
                 // 1. Drain one frame-aligned quantum of interleaved `f32` from capture.
                 let read = pop_frames(
@@ -1096,7 +1121,9 @@ impl AudioPipelineSession {
             exclusive_mode: false,
         };
         let channels = usize::from(stream_cfg.channels.max(1));
-        let raw_cap_ring = (sample_rate as usize * channels) / 4; // ~250 ms capture buffer
+        // Keep capture ring compact (~40 ms capacity, trimmed to ~10–20 ms in DSP loop)
+        // so input stalls can never build up hundreds of milliseconds of backlog.
+        let raw_cap_ring = (sample_rate as usize * channels * 40) / 1000;
         let cap_ring_capacity = frame_floor(raw_cap_ring.saturating_add(channels - 1), channels)
             .max(block_size * channels * 4);
         let (cap_producer, cap_consumer) = rtrb::RingBuffer::<f32>::new(cap_ring_capacity);
