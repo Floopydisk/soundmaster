@@ -12,7 +12,23 @@ Outputs:
 
 ---
 
-## 2. Build & Sign `soundmaster_vad.sys` (WDK 10/11 Required)
+## 2. Signed Kernel Virtual Audio Driver (`drivers\mit-signed-vad`)
+
+SoundMaster bundles a pre-signed, MIT-licensed kernel-level Virtual Audio Driver (`Virtual Audio Driver by MTT`, `ROOT\VirtualAudioDriver`) in `drivers\mit-signed-vad\`:
+
+- `VirtualAudioDriver.inf`
+- `VirtualAudioDriver.sys` (SignPath Foundation signed)
+- `virtualaudiodriver.cat` (SignPath Foundation signed)
+
+Install or uninstall standalone (Administrator PowerShell):
+```powershell
+.\drivers\windows-vad\scripts\install_driver.ps1
+.\drivers\windows-vad\scripts\uninstall_driver.ps1
+```
+
+Both `packaging\windows\install_soundmaster.ps1` and the Inno Setup installer (`packaging\windows\soundmaster.iss`) automatically bundle and install this signed driver without requiring WDK or Test Signing.
+
+### Optional: Building First-Party `soundmaster_vad.sys` (WDK 10/11 Required)
 
 Compiling the WaveRT kernel driver requires **Visual Studio 2022 (Desktop C++ + Spectre-mitigated libraries)** and **Windows Driver Kit (WDK 10/11)** matching your Windows SDK version.
 
