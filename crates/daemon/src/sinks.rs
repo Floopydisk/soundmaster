@@ -504,8 +504,11 @@ pub fn fan_out_sinks(
                         &sink.channel_map[..channels],
                     );
                 }
-                let written =
-                    push_frames(&mut sink.producer, &out_interleaved[..samples_out], channels);
+                let written = push_frames(
+                    &mut sink.producer,
+                    &out_interleaved[..samples_out],
+                    channels,
+                );
                 if written < samples_out {
                     let dropped = ((samples_out - written) / channels) as u64;
                     sink.overrun_dropped_frames =
@@ -1075,19 +1078,7 @@ mod tests {
 
         let mut map = [Some(99); MAX_DEVICE_CHANNELS];
         compute_channel_map(&cfg, "dev-a", 4, &mut map);
-        assert_eq!(
-            map,
-            [
-                Some(0),
-                Some(2),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ]
-        );
+        assert_eq!(map, [Some(0), Some(2), None, None, None, None, None, None,]);
 
         // Empty device_id or zero channels clears everything.
         compute_channel_map(&cfg, "", 4, &mut map);
@@ -1412,7 +1403,8 @@ mod tests {
         graph.apply_config(&cfg1);
 
         let ring_cap = block_size * 2 * 16;
-        let (mut sink, mut cons) = make_drift_test_sink("dev-2ch", block_size, sample_rate, ring_cap);
+        let (mut sink, mut cons) =
+            make_drift_test_sink("dev-2ch", block_size, sample_rate, ring_cap);
         update_sink_channel_map(&mut sink, &cfg1);
         let mut sinks = vec![sink];
 
@@ -1716,7 +1708,8 @@ mod tests {
         let mut graph = DspGraph::new(sample_rate, block_size, 8);
         graph.apply_config(&cfg);
 
-        let (mut wired_sink, _wc) = make_drift_test_sink("wired-dac", block_size, sample_rate, 8192);
+        let (mut wired_sink, _wc) =
+            make_drift_test_sink("wired-dac", block_size, sample_rate, 8192);
         wired_sink.measured_latency_ms = 25.0;
         let (mut bt_sink, _bc) = make_drift_test_sink("bt-speaker", block_size, sample_rate, 8192);
         bt_sink.drift_ctrl = DriftController::from_latency_ms(70.0, sample_rate, 2);
@@ -1805,10 +1798,17 @@ mod tests {
             .collect();
         graph.process_planar(&left_ramp, &right_sine);
 
-        let (mut sink, mut cons) = make_drift_test_sink("stereo-dac", block_size, sample_rate, 4096);
+        let (mut sink, mut cons) =
+            make_drift_test_sink("stereo-dac", block_size, sample_rate, 4096);
         update_sink_channel_map(&mut sink, &cfg);
-        assert!(!sink.channel_auto_sync[0], "Left channel must stay bypassed");
-        assert!(sink.channel_auto_sync[1], "Right channel must be drift-locked");
+        assert!(
+            !sink.channel_auto_sync[0],
+            "Left channel must stay bypassed"
+        );
+        assert!(
+            sink.channel_auto_sync[1],
+            "Right channel must be drift-locked"
+        );
         let mut sinks = vec![sink];
 
         let mut resampled_chs: [Vec<f32>; MAX_DEVICE_CHANNELS] =
