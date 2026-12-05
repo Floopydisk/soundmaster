@@ -1109,6 +1109,7 @@ fn extract_telemetry(
             mini_eq_fill,
             mini_eq_nodes: mini_nodes,
             auto_sync: bus.auto_sync,
+            auto_align: bus.auto_align,
             measured_latency_ms: tel.measured_latency_ms,
             auto_align_delay_ms: tel.auto_align_delay_ms,
             sync_locked: tel.sync_locked,
@@ -1535,6 +1536,7 @@ fn wire_callbacks(ui: &MainWindow, allow_quit: &Arc<AtomicBool>) {
                     delay_ms: 0.0,
                     calibrated_os_latency_ms: 0.0,
                     auto_sync: false,
+                    auto_align: false,
                     exclusive_mode: false,
                     gain_db: 0.0,
                     mute: false,
@@ -1853,6 +1855,25 @@ fn wire_output_dsp_callbacks(ui: &MainWindow) {
             if let Some(bus) = st.profile.buses.get_mut(bus_u) {
                 bus.auto_sync = enabled;
                 st.send_cmd(IpcCommand::SetAutoSync {
+                    bus_index: bus_u,
+                    enabled,
+                });
+            }
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_auto_align(move |bus_idx, enabled| {
+        with_state(|st| {
+            let Ok(bus_u) = usize::try_from(bus_idx) else {
+                return;
+            };
+            if let Some(bus) = st.profile.buses.get_mut(bus_u) {
+                bus.auto_align = enabled;
+                st.send_cmd(IpcCommand::SetAutoAlign {
                     bus_index: bus_u,
                     enabled,
                 });
