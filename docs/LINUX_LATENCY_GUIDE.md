@@ -131,3 +131,13 @@ Open **Device Manager** in `soundmaster-ui` to inspect live Linux health counter
   - `UND`: Render underruns across active physical follower outputs.
   - `MAX`: Worst observed callback/DSP execution duration in microseconds (`µs`).
 - **Audio device error** (red banner): Hardware disconnect, stream open failure, or backend I/O error — always displayed separately from scheduling advisories.
+
+---
+
+## 6. ALSA Fallback Limitations
+
+When running on the ALSA fallback path (`linux-alsa`, via `cpal`, used only when PipeWire is unavailable or `SOUNDMASTER_LINUX_BACKEND=alsa` is set):
+
+- **Total hardware buffer capacity (`os_buffer_frames`)**: `cpal` does not expose ALSA's total hardware buffer size, so `os_buffer_frames` remains `0` (unknown) while callback timestamps still report `os_padding_frames` and `stream_latency_ms`.
+- **Sample-rate mismatch**: If ALSA stream negotiation clamps to a hardware sample rate different from the engine's configured rate (e.g., a 44.1 kHz-only device when the engine runs at 48 kHz), the ALSA fallback does **not** perform rate conversion between the device and the engine. Use **native PipeWire** (`linux-pipewire`, the default) for automatic graph resampling across mixed-rate endpoints, or match the engine sample rate to your ALSA device.
+
