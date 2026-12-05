@@ -72,9 +72,8 @@ impl LoopbackKeepalive {
         if fmt_ptr.is_null() {
             return None;
         }
-        let init_res = unsafe {
-            client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 200_000, 0, fmt_ptr, None)
-        };
+        let init_res =
+            unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 200_000, 0, fmt_ptr, None) };
         unsafe { CoTaskMemFree(Some(fmt_ptr.cast())) };
         init_res.ok()?;
 
@@ -331,7 +330,9 @@ fn initialize_capture_client(
 
     let (base_flags, buf_hns) = match kind {
         CaptureStreamKind::NativeCapture => (AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0),
-        CaptureStreamKind::RenderLoopback => (AUDCLNT_STREAMFLAGS_LOOPBACK, hns_duration.max(200_000)),
+        CaptureStreamKind::RenderLoopback => {
+            (AUDCLNT_STREAMFLAGS_LOOPBACK, hns_duration.max(200_000))
+        }
     };
 
     let autoconvert_flags =
@@ -555,10 +556,8 @@ fn run_capture_session(
                         s1.fill(0.0);
                         s2.fill(0.0);
                         chunk.commit_all();
-                        captured_frames.fetch_add(
-                            (silence_writable / out_channels) as u64,
-                            Ordering::Relaxed,
-                        );
+                        captured_frames
+                            .fetch_add((silence_writable / out_channels) as u64, Ordering::Relaxed);
                         if let Some(w) = wakeup {
                             w.notify();
                         }
@@ -731,7 +730,8 @@ pub fn record_calibration_input(
     let capture_client: IAudioCaptureClient =
         unsafe { client.GetService() }.context("GetService::<IAudioCaptureClient> failed")?;
 
-    let target_frames = ((u64::from(duration_ms.max(100)) * u64::from(sample_rate)) / 1000) as usize;
+    let target_frames =
+        ((u64::from(duration_ms.max(100)) * u64::from(sample_rate)) / 1000) as usize;
     let mut recorded = Vec::with_capacity(target_frames + 1024);
 
     unsafe { client.Start() }.context("IAudioClient::Start failed for calibration input")?;
