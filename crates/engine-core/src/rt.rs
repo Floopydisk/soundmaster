@@ -390,12 +390,18 @@ mod tests {
             let b = std::hint::black_box(1e-12_f32);
             let prod = a * b;
             #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-            assert_eq!(prod, 0.0_f32, "expected FTZ to flush subnormal {prod:e} to 0.0");
+            assert_eq!(
+                prod, 0.0_f32,
+                "expected FTZ to flush subnormal {prod:e} to 0.0"
+            );
             let subnormal_in = std::hint::black_box(f32::from_bits(1));
             let one = std::hint::black_box(1.0_f32);
             let daz_prod = subnormal_in * one;
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            assert_eq!(daz_prod, 0.0_f32, "expected DAZ to treat subnormal input as 0.0");
+            assert_eq!(
+                daz_prod, 0.0_f32,
+                "expected DAZ to treat subnormal input as 0.0"
+            );
             guard
         };
         drop(restore_guard);
