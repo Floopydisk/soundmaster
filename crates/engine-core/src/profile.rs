@@ -198,11 +198,8 @@ impl EngineProfile {
     #[must_use]
     pub fn to_dsp_config(&self, generation: u64) -> DspGraphConfig {
         let any_solo = self.buses.iter().any(|b| b.solo);
-        let mut active_flags: Vec<bool> = self
-            .buses
-            .iter()
-            .map(|b| !b.device_id.is_empty())
-            .collect();
+        let mut active_flags: Vec<bool> =
+            self.buses.iter().map(|b| !b.device_id.is_empty()).collect();
         // Propagate activity backwards through Bus(src) routes so submix/group buses
         // feeding an active bus remain active even with an empty device_id.
         for _ in 0..self.buses.len() {
