@@ -183,7 +183,9 @@ impl DriftController {
         self.channels = ch;
 
         self.total_padded_frames = self.total_padded_frames.saturating_add(delta_padded_frames);
-        self.total_dropped_frames = self.total_dropped_frames.saturating_add(delta_dropped_frames);
+        self.total_dropped_frames = self
+            .total_dropped_frames
+            .saturating_add(delta_dropped_frames);
 
         // Only count & ratchet underruns after the startup grace window so empty initial
         // ticks never permanently inflate target_watermark.
@@ -286,9 +288,7 @@ impl DriftController {
             } else {
                 2.0
             };
-            let step = (self.base_target_watermark * 0.002)
-                .min(slew_cap)
-                .max(0.25);
+            let step = (self.base_target_watermark * 0.002).min(slew_cap).max(0.25);
             self.target_watermark = (self.target_watermark - step).max(self.base_target_watermark);
         }
 
