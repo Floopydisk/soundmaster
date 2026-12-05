@@ -74,18 +74,15 @@ pub fn estimate_acoustic_delay(
         return None;
     }
 
-    let ref_energy: f64 = reference
-        .iter()
-        .map(|&s| f64::from(s) * f64::from(s))
-        .sum();
+    let ref_energy: f64 = reference.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
     if ref_energy <= 1e-9 {
         return None;
     }
 
     let max_valid_lag = recorded.len() - reference.len();
     let min_lag = ((min_delay_ms.max(0.0) * 0.001) * sr).floor() as usize;
-    let max_lag = (((max_delay_ms.max(min_delay_ms) * 0.001) * sr).ceil() as usize)
-        .min(max_valid_lag);
+    let max_lag =
+        (((max_delay_ms.max(min_delay_ms) * 0.001) * sr).ceil() as usize).min(max_valid_lag);
     if min_lag > max_lag {
         return None;
     }
