@@ -1,10 +1,11 @@
 ﻿<#
 .SYNOPSIS
-    Installs SoundMaster (soundmaster-daemon.exe + soundmaster-ui.exe), optional signed
-    virtual audio driver, Start Menu shortcut, and Windows Service or per-user autostart.
+    Installs SoundMaster (soundmaster-daemon.exe + soundmaster-ui.exe), the bundled
+    signed kernel Virtual Audio Driver (`drivers\mit-signed-vad`), Start Menu shortcut,
+    and Windows Service or per-user autostart.
 
 .PARAMETER SourceDir
-    Directory containing built release executables (default: <repo>\target\release).
+    Directory containing built release executables (default: <repo>\target\release or $PSScriptRoot).
 
 .PARAMETER InstallDir
     Target installation directory. Defaults to "$env:ProgramFiles\SoundMaster" in Service
@@ -16,7 +17,11 @@
     Manual    -> copies binaries and Start Menu shortcut without auto-launch registration.
 
 .PARAMETER DriverDir
-    Optional directory containing signed soundmaster_vad.inf + soundmaster_vad.sys + .cat.
+    Optional directory containing VirtualAudioDriver.inf/.sys/.cat (or soundmaster_vad.inf/.sys/.cat).
+    Defaults to `<repo>\drivers\mit-signed-vad` (or `<script dir>\driver` in packaged archives).
+
+.PARAMETER SkipDriver
+    Skip staging and installing the virtual audio driver.
 #>
 [CmdletBinding()]
 param(
@@ -27,6 +32,7 @@ param(
     [string]$Mode = "Autostart",
 
     [string]$DriverDir = "",
+    [switch]$SkipDriver,
     [switch]$LaunchUi
 )
 
@@ -35,13 +41,26 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if ([string]::IsNullOrWhiteSpace($SourceDir)) {
-    $SourceDir = Join-Path $RepoRoot "target\release"
+    if (Test-Path (Join-Path $PSScriptRoot "soundmaster-daemon.exe")) {
+        $SourceDir = $PSScriptRoot
+    } else {
+        $SourceDir = Join-Path $RepoRoot "target\release"
+    }
 }
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $InstallDir = if ($Mode -eq "Service") {
         Join-Path $env:ProgramFiles "SoundMaster"
     } else {
         Join-Path $env:LOCALAPPDATA "Programs\SoundMaster"
+    }
+}
+if (-not $SkipDriver -and [string]::IsNullOrWhiteSpace($DriverDir)) {
+    $localDriver = Join-Path $PSScriptRoot "driver"
+    $repoMitDriver = Join-Path $RepoRoot "drivers\mit-signed-vad"
+    if (Test-Path (Join-Path $localDriver "VirtualAudioDriver.inf")) {
+        $DriverDir = $localDriver
+    } elseif (Test-Path (Join-Path $repoMitDriver "VirtualAudioDriver.inf")) {
+        $DriverDir = $repoMitDriver
     }
 }
 
@@ -69,23 +88,41 @@ $DaemonDst = Join-Path $InstallDir "soundmaster-daemon.exe"
 $UiDst     = Join-Path $InstallDir "soundmaster-ui.exe"
 Copy-Item $DaemonSrc $DaemonDst -Force
 Copy-Item $UiSrc     $UiDst     -Force
-Copy-Item (Join-Path $PSScriptRoot "uninstall_soundmaster.ps1") (Join-Path $InstallDir "uninstall_soundmaster.ps1") -Force
+if (Test-Path (Join-Path $PSScriptRoot "uninstall_soundmaster.ps1")) {
+    Copy-Item (Join-Path $PSScriptRoot "uninstall_soundmaster.ps1") (Join-Path $InstallDir "uninstall_soundmaster.ps1") -Force
+}
 
-if (-not [string]::IsNullOrWhiteSpace($DriverDir) -and (Test-Path (Join-Path $DriverDir "soundmaster_vad.inf"))) {
-    Write-Host "[3/5] Staging signed SoundMaster Virtual Audio Driver..." -ForegroundColor Cyan
+$hasMitDriver = (-not [string]::IsNullOrWhiteSpace($DriverDir)) -and (Test-Path (Join-Path $DriverDir "VirtualAudioDriver.inf"))
+$hasSmDriver  = (-not [string]::IsNullOrWhiteSpace($DriverDir)) -and (Test-Path (Join-Path $DriverDir "soundmaster_vad.inf"))
+
+if (-not $SkipDriver -and ($hasMitDriver -or $hasSmDriver)) {
+    Write-Host "[3/5] Staging signed Virtual Audio Driver into $InstallDir\driver..." -ForegroundColor Cyan
     $DriverDst = Join-Path $InstallDir "driver"
     New-Item -ItemType Directory -Force -Path $DriverDst | Out-Null
     Copy-Item (Join-Path $DriverDir "*") $DriverDst -Recurse -Force
+
+    $installScriptSrc = Join-Path $RepoRoot "drivers\windows-vad\scripts\install_driver.ps1"
+    $uninstallScriptSrc = Join-Path $RepoRoot "drivers\windows-vad\scripts\uninstall_driver.ps1"
+    if (Test-Path $installScriptSrc) {
+        Copy-Item $installScriptSrc (Join-Path $DriverDst "install_driver.ps1") -Force
+    }
+    if (Test-Path $uninstallScriptSrc) {
+        Copy-Item $uninstallScriptSrc (Join-Path $DriverDst "uninstall_driver.ps1") -Force
+    }
+
+    $driverInstallScript = Join-Path $DriverDst "install_driver.ps1"
     if ($isAdmin) {
-        & pnputil.exe /add-driver (Join-Path $DriverDst "soundmaster_vad.inf") /install
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "pnputil exited with code $LASTEXITCODE. Ensure driver is attestation/EV signed (or test signing is enabled)."
+        if (Test-Path $driverInstallScript) {
+            & $driverInstallScript -PackageDir $DriverDst
+        } else {
+            $infName = if ($hasMitDriver) { "VirtualAudioDriver.inf" } else { "soundmaster_vad.inf" }
+            & pnputil.exe /add-driver (Join-Path $DriverDst $infName) /install
         }
     } else {
-        Write-Warning "Skipping pnputil driver install because prompt is not Administrator."
+        Write-Warning "Skipping kernel driver installation because prompt is not Administrator. Re-run elevated or execute '$driverInstallScript -PackageDir `"$DriverDst`"' as Administrator."
     }
 } else {
-    Write-Host "[3/5] No custom driver directory specified; daemon will use installed virtual endpoint or loopback fallback." -ForegroundColor DarkGray
+    Write-Host "[3/5] Skipping virtual audio driver installation; daemon will use any installed virtual endpoint or loopback fallback." -ForegroundColor DarkGray
 }
 
 Write-Host "[4/5] Configuring startup mode ($Mode)..." -ForegroundColor Cyan
