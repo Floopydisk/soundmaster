@@ -361,14 +361,13 @@ fn run_calibration_worker<B: DeviceEnumerator>(
         thread::sleep(Duration::from_millis(120));
     }
 
-    // Snapshot each bus's current OS/ring pipeline latency (excluding DSP delay) so
-    // `calibrated_os_latency_ms` tracks runtime OS buffer drift on the same scale.
+    // Snapshot each bus's raw OS/ring pipeline latency (`measured_latency_ms` already excludes
+    // DSP delay) so `calibrated_os_latency_ms` tracks runtime OS buffer drift on the same scale.
     let tel_snap = state.collect_telemetry();
     let os_baseline_for_bus = |bus_idx: usize| -> f32 {
-        tel_snap.get(bus_idx).map_or(0.0, |t| {
-            let delay_ms = (t.delay_samples as f32 * 1000.0) / sr_f32.max(8000.0);
-            (t.measured_latency_ms - delay_ms).max(0.0)
-        })
+        tel_snap
+            .get(bus_idx)
+            .map_or(0.0, |t| t.measured_latency_ms.max(0.0))
     };
 
     if measured.len() == 1 {
