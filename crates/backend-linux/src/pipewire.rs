@@ -42,8 +42,11 @@ pub const VIRTUAL_SINK_NODE_NAME: &str = "soundmaster_virtual";
 /// Human-readable description for SoundMaster's user-space virtual sink.
 pub const VIRTUAL_SINK_DESCRIPTION: &str = "SoundMaster Virtual Output";
 
-/// Stable [`DeviceInfo::id`] prefix for PipeWire nodes.
+/// Stable [`DeviceInfo::id`] prefix for `PipeWire` nodes.
 pub const PW_ID_PREFIX: &str = "pw:";
+
+/// Stable [`DeviceInfo::id`] prefix for `PipeWire` sink monitor (loopback) calibration sources.
+pub const PW_MONITOR_PREFIX: &str = "pw:monitor:";
 
 static PW_INIT: Once = Once::new();
 
@@ -69,14 +72,25 @@ pub fn stable_node_id(node_name: Option<&str>, serial: Option<&str>, global_id: 
     format!("{PW_ID_PREFIX}id:{global_id}")
 }
 
-/// Extract the underlying PipeWire `node.name` from a `pw:<node_name>` device ID.
+/// Extract the underlying `PipeWire` `node.name` from a `pw:<node_name>` or
+/// `pw:monitor:<node_name>` device ID.
 #[must_use]
 pub fn node_name_from_id(device_id: &str) -> Option<&str> {
+    if let Some(mon) = device_id.strip_prefix(PW_MONITOR_PREFIX) {
+        return (!mon.is_empty()).then_some(mon);
+    }
     let stripped = device_id.strip_prefix(PW_ID_PREFIX)?;
     if stripped.starts_with("serial:") || stripped.starts_with("id:") || stripped.is_empty() {
         return None;
     }
     Some(stripped)
+}
+
+/// Returns `true` when `device_id` explicitly targets a `PipeWire` sink monitor loopback source.
+#[must_use]
+pub fn is_monitor_source_id(device_id: &str) -> bool {
+    device_id.starts_with(PW_MONITOR_PREFIX)
+        || node_name_from_id(device_id) == Some(VIRTUAL_SINK_NODE_NAME)
 }
 
 /// Parse a PipeWire `"default"` metadata JSON value (e.g. `{"name":"alsa_output..."}`)
@@ -258,12 +272,25 @@ impl RegistryState {
 
         let mut sinks = Vec::new();
         let mut sources = Vec::new();
+        let mut monitor_sources = Vec::new();
         for tracked in self.nodes.values_mut() {
             match tracked.kind {
                 NodeKind::Sink => {
                     tracked.info.is_default =
                         def_sink.as_deref() == Some(tracked.node_name.as_str());
                     sinks.push(tracked.info.clone());
+                    if tracked.info.device_type != DeviceType::Virtual
+                        && !tracked.node_name.is_empty()
+                    {
+                        monitor_sources.push(DeviceInfo {
+                            id: format!("{PW_MONITOR_PREFIX}{}", tracked.node_name),
+                            name: format!("{} (Monitor Loopback)", tracked.info.name),
+                            sample_rate: tracked.info.sample_rate,
+                            channels: tracked.info.channels,
+                            is_default: false,
+                            device_type: DeviceType::Virtual,
+                        });
+                    }
                 }
                 NodeKind::Source => {
                     tracked.info.is_default =
@@ -274,6 +301,8 @@ impl RegistryState {
         }
         sinks.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
         sources.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        monitor_sources.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        sources.extend(monitor_sources);
 
         if let Ok(mut guard) = self.snapshot.write() {
             guard.sinks = sinks;
@@ -987,8 +1016,8 @@ impl PipeWireBackend {
         producer: rtrb::Producer<f32>,
         wakeup: Option<Arc<Wakeup>>,
     ) -> Result<Box<dyn AudioInputStream>> {
-        let capture_sink_monitor = device.device_type == DeviceType::Virtual
-            || node_name_from_id(&device.id) == Some(VIRTUAL_SINK_NODE_NAME);
+        let capture_sink_monitor =
+            device.device_type == DeviceType::Virtual || is_monitor_source_id(&device.id);
         Ok(Box::new(PipeWireInputStream::new(
             device.clone(),
             config.clone(),
@@ -2037,5 +2066,103 @@ mod tests {
         assert_eq!(parsed.format(), AudioFormat::F32LE);
         assert_eq!(parsed.rate(), 48_000);
         assert_eq!(parsed.channels(), 2);
+    }
+
+    #[test]
+    fn monitor_source_ids_extract_underlying_sink_node_name() {
+        assert_eq!(
+            node_name_from_id("pw:monitor:alsa_output.usb-DAC-00.analog-stereo"),
+            Some("alsa_output.usb-DAC-00.analog-stereo")
+        );
+        assert!(is_monitor_source_id(
+            "pw:monitor:alsa_output.usb-DAC-00.analog-stereo"
+        ));
+        assert!(is_monitor_source_id("pw:soundmaster_virtual"));
+        assert!(!is_monitor_source_id("pw:alsa_input.usb-Mic-00.mono"));
+    }
+
+    #[test]
+    fn registry_state_tracks_add_default_format_remove_and_monitor_sources() {
+        let snapshot = Arc::new(RwLock::new(RegistrySnapshot::default()));
+        let (tx, rx) = mpsc::channel();
+        let mut st = RegistryState::new(Arc::clone(&snapshot), tx);
+
+        st.nodes.insert(
+            10,
+            TrackedNode {
+                global_id: 10,
+                node_name: "alsa_output.usb-DAC-00.analog-stereo".to_string(),
+                kind: NodeKind::Sink,
+                info: DeviceInfo {
+                    id: stable_node_id(Some("alsa_output.usb-DAC-00.analog-stereo"), None, 10),
+                    name: "USB DAC".to_string(),
+                    sample_rate: 48_000,
+                    channels: 2,
+                    is_default: false,
+                    device_type: DeviceType::UsbDac,
+                },
+            },
+        );
+        st.nodes.insert(
+            11,
+            TrackedNode {
+                global_id: 11,
+                node_name: "alsa_input.usb-Mic-00.mono".to_string(),
+                kind: NodeKind::Source,
+                info: DeviceInfo {
+                    id: stable_node_id(Some("alsa_input.usb-Mic-00.mono"), None, 11),
+                    name: "USB Mic".to_string(),
+                    sample_rate: 48_000,
+                    channels: 1,
+                    is_default: false,
+                    device_type: DeviceType::UsbDac,
+                },
+            },
+        );
+        st.default_sink_name = Some("alsa_output.usb-DAC-00.analog-stereo".to_string());
+        st.default_source_name = Some("alsa_input.usb-Mic-00.mono".to_string());
+        st.sync_snapshot();
+
+        {
+            let snap = snapshot.read().expect("read snapshot");
+            assert_eq!(snap.sinks.len(), 1);
+            assert!(snap.sinks[0].is_default);
+            assert_eq!(snap.sources.len(), 2);
+            assert!(snap
+                .sources
+                .iter()
+                .any(|s| s.id == "pw:alsa_input.usb-Mic-00.mono" && s.is_default));
+            assert!(snap
+                .sources
+                .iter()
+                .any(|s| s.id == "pw:monitor:alsa_output.usb-DAC-00.analog-stereo"));
+        }
+
+        let changed_id = st.nodes.get_mut(&10).map(|node| {
+            node.info.channels = 6;
+            node.info.id.clone()
+        });
+        if let Some(device_id) = changed_id {
+            st.emit(DeviceEvent::FormatChanged {
+                device_id,
+                sample_rate: 48_000,
+                channels: 6,
+            });
+        }
+        st.sync_snapshot();
+        assert_eq!(snapshot.read().expect("read").sinks[0].channels, 6);
+        assert!(matches!(
+            rx.try_recv().expect("format event"),
+            DeviceEvent::FormatChanged { channels: 6, .. }
+        ));
+
+        let removed = st.nodes.remove(&10).expect("remove sink");
+        st.sync_snapshot();
+        st.emit(DeviceEvent::Removed(removed.info.id));
+        assert!(snapshot.read().expect("read").sinks.is_empty());
+        assert!(matches!(
+            rx.try_recv().expect("remove event"),
+            DeviceEvent::Removed(id) if id == "pw:alsa_output.usb-DAC-00.analog-stereo"
+        ));
     }
 }

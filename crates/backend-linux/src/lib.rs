@@ -17,13 +17,16 @@ mod linux_backend {
     use crate::alsa::AlsaBackend;
     #[cfg(feature = "pipewire")]
     use crate::pipewire::{PipeWireBackend, PipeWireDefaultGuard};
-    use anyhow::Result;
+    use anyhow::{anyhow, bail, Result};
     use engine_core::rt::Wakeup;
     use engine_core::traits::{
         AudioBackend, AudioInputStream, AudioOutputStream, DeviceChangeListener, DeviceEnumerator,
-        DeviceInfo, StreamConfig, StreamFactory,
+        DeviceInfo, DeviceType, StreamConfig, StreamFactory,
     };
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     /// Active default-sink interception guard on Linux (backed by `PipeWire` metadata).
     pub struct LinuxDefaultGuard {
@@ -215,6 +218,159 @@ mod linux_backend {
         }
     }
 
+    /// Translate low-level PipeWire/ALSA open or permission errors into actionable Linux diagnostics.
+    #[must_use]
+    pub fn diagnose_device_access_error(action: &str, device_name: &str, detail: &str) -> String {
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("permission denied")
+            || lower.contains("eacces")
+            || lower.contains("eperm")
+            || lower.contains("operation not permitted")
+            || lower.contains("not authorized")
+        {
+            format!(
+                "{action} '{device_name}' failed due to Linux audio permissions ({detail}). Check PipeWire/Flatpak audio portal permissions or add your user to the 'audio' group (`sudo usermod -aG audio $USER`)."
+            )
+        } else if lower.contains("device or resource busy") || lower.contains("ebusy") {
+            format!(
+                "{action} '{device_name}' failed because the device is busy ({detail}). Close exclusive ALSA clients or route through PipeWire."
+            )
+        } else if lower.contains("no such file")
+            || lower.contains("connection refused")
+            || lower.contains("host is down")
+        {
+            format!(
+                "{action} '{device_name}' failed because the PipeWire/ALSA service is unreachable ({detail}). Verify `systemctl --user status pipewire wireplumber`."
+            )
+        } else {
+            format!("{action} '{device_name}' failed: {detail}")
+        }
+    }
+
+    /// Select the target calibration capture input from enumerated PipeWire/ALSA sources.
+    pub fn resolve_calibration_input(
+        inputs: &[DeviceInfo],
+        requested_id: Option<&str>,
+    ) -> Result<DeviceInfo> {
+        if let Some(id) = requested_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(found) = inputs.iter().find(|d| d.id == id) {
+                return Ok(found.clone());
+            }
+            bail!(
+                "selected calibration input '{id}' is unavailable; refresh devices and check PipeWire/ALSA permissions"
+            );
+        }
+
+        // Prefer the OS default physical microphone; otherwise first physical source;
+        // finally fall back to any available monitor/loopback source.
+        inputs
+            .iter()
+            .find(|d| d.is_default && d.device_type != DeviceType::Virtual)
+            .or_else(|| inputs.iter().find(|d| d.device_type != DeviceType::Virtual))
+            .or_else(|| inputs.first())
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "no Linux microphone or loopback capture source found; verify PipeWire/ALSA input permissions (`wpctl status` or `arecord -l`)"
+                )
+            })
+    }
+
+    /// Record mono `f32` audio from a PipeWire or ALSA microphone / loopback source
+    /// for acoustic chirp calibration.
+    ///
+    /// Updates `recorded_frames_counter` after every captured chunk so the calibration
+    /// coordinator knows the exact sample index at which the test chirp was triggered.
+    pub fn record_calibration_input(
+        backend: &LinuxBackend,
+        capture_device_id: Option<&str>,
+        sample_rate: u32,
+        duration_ms: u32,
+        recorded_frames_counter: &AtomicU64,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<f32>, String)> {
+        let inputs = backend.enumerate_inputs().map_err(|err| {
+            anyhow!(diagnose_device_access_error(
+                "enumerating calibration inputs",
+                "Linux audio",
+                &format!("{err:#}"),
+            ))
+        })?;
+        let device = resolve_calibration_input(&inputs, capture_device_id)?;
+        let dev_name = device.name.clone();
+
+        let cfg = StreamConfig {
+            sample_rate: sample_rate.max(8_000),
+            channels: 1,
+            buffer_size: 480,
+            exclusive_mode: false,
+        };
+        let target_frames =
+            ((u64::from(duration_ms.max(100)) * u64::from(cfg.sample_rate)) / 1000) as usize;
+        let ring_cap = (cfg.sample_rate as usize / 2).max(4096);
+        let (producer, mut consumer) = rtrb::RingBuffer::<f32>::new(ring_cap);
+
+        let mut stream = backend
+            .create_capture_stream_with_wakeup(&device, &cfg, producer, None)
+            .map_err(|err| {
+                anyhow!(diagnose_device_access_error(
+                    "opening calibration input",
+                    &dev_name,
+                    &format!("{err:#}"),
+                ))
+            })?;
+        stream.start().map_err(|err| {
+            anyhow!(diagnose_device_access_error(
+                "starting calibration input",
+                &dev_name,
+                &format!("{err:#}"),
+            ))
+        })?;
+
+        let mut recorded = Vec::with_capacity(target_frames + 1024);
+        let deadline = Instant::now() + Duration::from_millis(u64::from(duration_ms) + 1500);
+
+        while recorded.len() < target_frames && !cancel.load(Ordering::Acquire) {
+            if let Some(err) = stream.last_error() {
+                let _ = stream.stop();
+                bail!(
+                    "{}",
+                    diagnose_device_access_error(
+                        "capturing from calibration input",
+                        &dev_name,
+                        &err
+                    )
+                );
+            }
+            let available = consumer.slots();
+            if available > 0 {
+                let to_read = available
+                    .min(1024)
+                    .min(target_frames.saturating_sub(recorded.len()));
+                if let Ok(chunk) = consumer.read_chunk(to_read) {
+                    let (s1, s2) = chunk.as_slices();
+                    recorded.extend_from_slice(s1);
+                    recorded.extend_from_slice(s2);
+                    chunk.commit_all();
+                    recorded_frames_counter.store(recorded.len() as u64, Ordering::Release);
+                }
+            } else {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        let _ = stream.stop();
+        if recorded.is_empty() && !cancel.load(Ordering::Acquire) {
+            bail!(
+                "no audio samples received from calibration input '{dev_name}'; verify the microphone is unmuted and PipeWire/ALSA permissions allow capture"
+            );
+        }
+        Ok((recorded, dev_name))
+    }
+
     impl AudioBackend for LinuxBackend {
         fn name(&self) -> &str {
             match &self.inner {
@@ -297,11 +453,66 @@ mod linux_backend {
             assert_eq!(backend.name(), "linux-alsa");
             assert!(!backend.is_pipewire());
         }
+
+        #[test]
+        fn access_diagnostics_identify_permissions_busy_and_unreachable_errors() {
+            let perm = diagnose_device_access_error(
+                "opening input",
+                "USB Mic",
+                "Permission denied (EACCES)",
+            );
+            assert!(perm.contains("permissions"));
+            assert!(perm.contains("audio"));
+
+            let busy =
+                diagnose_device_access_error("opening input", "USB Mic", "Device or resource busy");
+            assert!(busy.contains("busy"));
+
+            let down =
+                diagnose_device_access_error("opening input", "USB Mic", "Connection refused");
+            assert!(down.contains("pipewire"));
+        }
+
+        #[test]
+        fn calibration_input_resolution_prefers_explicit_then_default_mic_then_loopback() {
+            let inputs = vec![
+                DeviceInfo {
+                    id: "pw:monitor:alsa_output.usb.stereo".to_string(),
+                    name: "USB DAC (Monitor Loopback)".to_string(),
+                    sample_rate: 48_000,
+                    channels: 2,
+                    is_default: false,
+                    device_type: DeviceType::Virtual,
+                },
+                DeviceInfo {
+                    id: "pw:alsa_input.usb-Mic.mono".to_string(),
+                    name: "USB Mono Mic".to_string(),
+                    sample_rate: 48_000,
+                    channels: 1,
+                    is_default: true,
+                    device_type: DeviceType::UsbDac,
+                },
+            ];
+
+            let auto = resolve_calibration_input(&inputs, None).expect("auto select");
+            assert_eq!(auto.id, "pw:alsa_input.usb-Mic.mono");
+
+            let explicit =
+                resolve_calibration_input(&inputs, Some("pw:monitor:alsa_output.usb.stereo"))
+                    .expect("explicit loopback select");
+            assert_eq!(explicit.id, "pw:monitor:alsa_output.usb.stereo");
+
+            assert!(resolve_calibration_input(&inputs, Some("pw:missing")).is_err());
+            assert!(resolve_calibration_input(&[], None).is_err());
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_backend::{LinuxBackend, LinuxDefaultGuard};
+pub use linux_backend::{
+    diagnose_device_access_error, record_calibration_input, resolve_calibration_input,
+    LinuxBackend, LinuxDefaultGuard, VirtualCaptureSetup,
+};
 
 #[cfg(not(target_os = "linux"))]
 mod unsupported {
