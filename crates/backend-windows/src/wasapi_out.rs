@@ -18,7 +18,7 @@ use std::time::Duration;
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    IAudioClient, IAudioClient3, IAudioClock, IAudioRenderClient, IMMDevice,
+    IAudioClient, IAudioClient3, IAudioRenderClient, IMMDevice,
     AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_EXCLUSIVE,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
@@ -29,16 +29,13 @@ use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FO
 use windows::Win32::System::Com::{CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 
-/// Lock-free hardware clock & OS buffer depth telemetry shared between the WASAPI
-/// render thread and the DSP drift-lock thread.
+/// Lock-free OS buffer depth telemetry shared between the WASAPI render thread
+/// and the DSP drift-lock thread.
 #[derive(Debug, Default)]
 struct AtomicOutputTiming {
     os_padding_frames: AtomicU32,
     os_buffer_frames: AtomicU32,
     stream_latency_ms_bits: AtomicU32,
-    clock_position: AtomicU64,
-    clock_frequency: AtomicU64,
-    clock_qpc_100ns: AtomicU64,
     zero_padded_frames: AtomicU64,
     valid: AtomicBool,
 }
@@ -49,9 +46,6 @@ impl AtomicOutputTiming {
             os_padding_frames: self.os_padding_frames.load(Ordering::Relaxed),
             os_buffer_frames: self.os_buffer_frames.load(Ordering::Relaxed),
             stream_latency_ms: f32::from_bits(self.stream_latency_ms_bits.load(Ordering::Relaxed)),
-            clock_position: self.clock_position.load(Ordering::Relaxed),
-            clock_frequency: self.clock_frequency.load(Ordering::Relaxed),
-            clock_qpc_100ns: self.clock_qpc_100ns.load(Ordering::Relaxed),
             zero_padded_frames: self.zero_padded_frames.load(Ordering::Relaxed),
             valid: self.valid.load(Ordering::Relaxed),
         }
@@ -737,30 +731,31 @@ fn run_render_session(
     let stream_latency_ms = (stream_latency_hns.max(0) as f32) / 10_000.0;
     let render_client: IAudioRenderClient =
         unsafe { client.GetService() }.context("GetService::<IAudioRenderClient> failed")?;
-    let audio_clock: Option<IAudioClock> = unsafe { client.GetService() }.ok();
-    let clock_freq = audio_clock
-        .as_ref()
-        .and_then(|clk| unsafe { clk.GetFrequency() }.ok())
-        .unwrap_or(0);
 
     timing.os_buffer_frames.store(buffer_frames, Ordering::Relaxed);
     timing
         .stream_latency_ms_bits
         .store(stream_latency_ms.to_bits(), Ordering::Relaxed);
-    timing.clock_frequency.store(clock_freq, Ordering::Relaxed);
 
-    // Pre-fill buffer with silence before starting so the first callback does not glitch.
+    // Pre-fill only one device period (or the whole buffer in exclusive mode) with silence
+    // before `Start()` so startup avoids clicks without adding multi-period latency.
     // SAFETY: Valid render client before `Start()`.
     let dst_bytes_per_sample = match active_mode.sample_format {
         OutputSampleFormat::F32 | OutputSampleFormat::I32 | OutputSampleFormat::I24In32 => 4usize,
         OutputSampleFormat::I24 => 3usize,
         OutputSampleFormat::I16 => 2usize,
     };
+    let prefill_frames = if config.exclusive_mode {
+        buffer_frames
+    } else {
+        ((active_mode.period_ms.max(1) * u64::from(active_mode.sample_rate)) / 1000)
+            .clamp(1, u64::from(buffer_frames)) as u32
+    };
     unsafe {
-        let ptr = render_client.GetBuffer(buffer_frames)?;
-        let total_samples = buffer_frames as usize * active_mode.channels;
+        let ptr = render_client.GetBuffer(prefill_frames)?;
+        let total_samples = prefill_frames as usize * active_mode.channels;
         std::ptr::write_bytes(ptr, 0, total_samples * dst_bytes_per_sample);
-        render_client.ReleaseBuffer(buffer_frames, 0)?;
+        render_client.ReleaseBuffer(prefill_frames, 0)?;
         client.Start()?;
     }
 
@@ -910,19 +905,11 @@ fn run_render_session(
         }
         rendered_frames.fetch_add(u64::from(avail_frames), Ordering::Relaxed);
 
-        // Publish live OS buffer depth and hardware clock progress for total-pipeline drift-lock.
+        // Publish live OS buffer depth for raw pipeline latency & drift-lock tracking.
         let queued_padding = padding.saturating_add(avail_frames).min(buffer_frames);
         timing
             .os_padding_frames
             .store(queued_padding, Ordering::Relaxed);
-        if let Some(clk) = &audio_clock {
-            let mut pos: u64 = 0;
-            let mut qpc: u64 = 0;
-            if unsafe { clk.GetPosition(&mut pos, Some(&mut qpc)) }.is_ok() {
-                timing.clock_position.store(pos, Ordering::Relaxed);
-                timing.clock_qpc_100ns.store(qpc, Ordering::Relaxed);
-            }
-        }
         timing.valid.store(true, Ordering::Release);
     }
 
