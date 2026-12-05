@@ -71,6 +71,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::drop_non_drop)]
     fn duplicate_acquire_returns_none_until_first_guard_is_dropped() {
         let name = format!(
             r"Local\SoundMasterSingleInstanceTest_{}",

@@ -64,6 +64,16 @@ export component MainWindow inherits Window {
     in property <string> sample-rate-text: "48 kHz";
     in property <int> sample-rate-index: 1;
     in property <int> buffer-size-index: 1;
+    in property <int> latency-preset-index: 0; // 0=Custom, 1=Safe, 2=Low Latency, 3=Pro Audio
+    in property <string> negotiated-latency-text: "48 kHz · 480 f (10.0 ms)";
+    in property <bool> realtime-active: false;
+    in property <string> realtime-policy: "Unknown";
+    in property <string> scheduling-warning: "";
+    in property <int> callback-overruns: 0;
+    in property <int> xruns: 0;
+    in property <int> capture-ring-drops: 0;
+    in property <int> render-underruns: 0;
+    in property <int> worst-callback-us: 0;
     in property <string> status-line: "Connecting to soundmaster-daemon...";
     in property <string> section-title: "Mixer";
     in-out property <int> active-view: 0; // 0=Mixer, 1=Routing, 2=Devices, 3=EQ, 4=Settings, 5=About
@@ -130,6 +140,7 @@ export component MainWindow inherits Window {
     callback set-limiter(bool);
     callback set-sample-rate(int);
     callback set-buffer-size(int);
+    callback set-latency-preset(int);
     callback add-bus();
     callback remove-bus(int);
     callback rename-bus(int, string);
@@ -583,6 +594,15 @@ export component MainWindow inherits Window {
                         connected: root.connected;
                         backend-name: root.backend-name;
                         sample-rate-text: root.sample-rate-text;
+                        negotiated-latency-text: root.negotiated-latency-text;
+                        realtime-active: root.realtime-active;
+                        realtime-policy: root.realtime-policy;
+                        scheduling-warning: root.scheduling-warning;
+                        callback-overruns: root.callback-overruns;
+                        xruns: root.xruns;
+                        capture-ring-drops: root.capture-ring-drops;
+                        render-underruns: root.render-underruns;
+                        worst-callback-us: root.worst-callback-us;
                         signal-path: root.signal-path;
                         test-tone-active: root.test-tone-active;
                         calibration-active: root.calibration-active;
@@ -628,6 +648,10 @@ export component MainWindow inherits Window {
                         connected: root.connected;
                         backend-name: root.backend-name;
                         sample-rate-text: root.sample-rate-text;
+                        negotiated-latency-text: root.negotiated-latency-text;
+                        realtime-active: root.realtime-active;
+                        realtime-policy: root.realtime-policy;
+                        latency-preset-index: root.latency-preset-index;
                         status-line: root.status-line;
                         profile-name: root.profile-name;
                         save-name-input <=> root.save-name-input;
@@ -635,6 +659,7 @@ export component MainWindow inherits Window {
                         active-profile-index: root.active-profile-index;
                         save-profile(n) => { root.save-profile(n); }
                         load-profile(n) => { root.load-profile(n); }
+                        set-latency-preset(i) => { root.set-latency-preset(i); }
                         reconnect => { root.reconnect(); }
                         refresh-devices => { root.refresh-devices(); }
                         quit-app => { root.quit-app(); }

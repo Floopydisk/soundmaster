@@ -6,6 +6,10 @@ export component SettingsView inherits ScrollView {
     in property <bool> connected;
     in property <string> backend-name;
     in property <string> sample-rate-text;
+    in property <string> negotiated-latency-text;
+    in property <bool> realtime-active;
+    in property <string> realtime-policy;
+    in property <int> latency-preset-index: 0;
     in property <string> status-line;
     in property <string> profile-name;
     in-out property <string> save-name-input;
@@ -14,6 +18,7 @@ export component SettingsView inherits ScrollView {
 
     callback save-profile(string);
     callback load-profile(string);
+    callback set-latency-preset(int);
     callback reconnect();
     callback refresh-devices();
     callback quit-app();
@@ -140,16 +145,44 @@ export component SettingsView inherits ScrollView {
                     horizontal-stretch: 1;
                     card-padding: 10px;
                     card-spacing: 4px;
-                    Text { text: "SAMPLE RATE"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
-                    Text { text: root.sample-rate-text + " · 32-bit float"; font-family: Theme.font-mono; font-size: 13px; font-weight: 700; color: Theme.accent-bright; }
+                    Text { text: "NEGOTIATED LATENCY"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+                    Text { text: root.negotiated-latency-text; font-family: Theme.font-mono; font-size: 12px; font-weight: 700; color: Theme.accent-bright; overflow: elide; }
                 }
 
                 SurfaceCard {
-                    horizontal-stretch: 1.4;
+                    horizontal-stretch: 1;
                     card-padding: 10px;
                     card-spacing: 4px;
-                    Text { text: "STATUS"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
-                    Text { text: root.status-line; font-size: 12px; color: Theme.text-secondary; overflow: elide; }
+                    Text { text: "SCHEDULING"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+                    Text {
+                        text: (root.realtime-active ? "RT · " : "STD · ") + root.realtime-policy;
+                        font-family: Theme.font-mono;
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: root.realtime-active ? Theme.ok : Theme.warn;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+
+                Text {
+                    text: "Latency preset:";
+                    font-size: 12px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
+                }
+
+                DarkSelect {
+                    width: 240px;
+                    height: 32px;
+                    model: ["Custom", "Safe (512 f · ~10.7 ms)", "Low Latency (256 f · ~5.3 ms)", "Pro Audio (128 f · ~2.7 ms)"];
+                    current-index: root.latency-preset-index;
+                    placeholder: "Select latency preset...";
+                    selected(idx) => { root.set-latency-preset(idx); }
                 }
             }
 

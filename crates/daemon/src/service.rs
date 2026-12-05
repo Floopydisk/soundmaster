@@ -1,7 +1,9 @@
 //! Windows Service Control Manager (SCM), per-user Registry autostart,
 //! and CLI mode parsing for `soundmaster-daemon`.
 
-use anyhow::{bail, Context, Result};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::{bail, Result};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Notify;

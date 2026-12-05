@@ -7,6 +7,15 @@ export component DevicesView inherits ScrollView {
     in property <bool> connected;
     in property <string> backend-name;
     in property <string> sample-rate-text;
+    in property <string> negotiated-latency-text;
+    in property <bool> realtime-active;
+    in property <string> realtime-policy;
+    in property <string> scheduling-warning;
+    in property <int> callback-overruns;
+    in property <int> xruns;
+    in property <int> capture-ring-drops;
+    in property <int> render-underruns;
+    in property <int> worst-callback-us;
     in property <int> signal-path;
     in property <bool> test-tone-active;
     in property <bool> calibration-active;
@@ -92,7 +101,7 @@ export component DevicesView inherits ScrollView {
                     alignment: end;
 
                     if root.capture-mode == "virtual-intercept" : PillButton {
-                        text: root.intercepting-default ? "Release Windows Default" : "Intercept Windows Default";
+                        text: root.intercepting-default ? "Release System Default" : "Intercept System Default";
                         active: root.intercepting-default;
                         tone: "accent";
                         enabled: root.connected;
@@ -177,7 +186,7 @@ export component DevicesView inherits ScrollView {
                     padding-left: 12px;
                     padding-right: 12px;
                     Text {
-                        text: "Windows default audio is routed into SoundMaster · '" + root.previous-default-device + "' will be restored automatically on stop.";
+                        text: "System default audio is routed into SoundMaster · '" + root.previous-default-device + "' will be restored automatically on stop.";
                         font-size: 11.5px;
                         color: #9EEBD0;
                         vertical-alignment: center;
@@ -206,11 +215,105 @@ export component DevicesView inherits ScrollView {
                 }
             }
 
-            if root.last-error != "" : Text {
-                text: "Capture warning: " + root.last-error;
-                font-size: 12px;
-                color: Theme.error;
-                wrap: word-wrap;
+            // Backend, negotiated latency & real-time scheduling row
+            HorizontalLayout {
+                spacing: 10px;
+
+                SurfaceCard {
+                    horizontal-stretch: 1;
+                    card-padding: 10px;
+                    card-spacing: 4px;
+                    Text { text: "ACTIVE BACKEND"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+                    Text {
+                        text: root.backend-name;
+                        font-family: Theme.font-mono;
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+                }
+
+                SurfaceCard {
+                    horizontal-stretch: 1.2;
+                    card-padding: 10px;
+                    card-spacing: 4px;
+                    Text { text: "NEGOTIATED LATENCY"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+                    Text {
+                        text: root.negotiated-latency-text;
+                        font-family: Theme.font-mono;
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: Theme.accent-bright;
+                        overflow: elide;
+                    }
+                }
+
+                SurfaceCard {
+                    horizontal-stretch: 1.1;
+                    card-padding: 10px;
+                    card-spacing: 4px;
+                    Text { text: "REALTIME SCHEDULING"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+                    Text {
+                        text: (root.realtime-active ? "ACTIVE · " : "STANDARD · ") + root.realtime-policy;
+                        font-family: Theme.font-mono;
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: root.realtime-active ? Theme.ok : Theme.warn;
+                        overflow: elide;
+                    }
+                }
+
+                SurfaceCard {
+                    horizontal-stretch: 1.3;
+                    card-padding: 10px;
+                    card-spacing: 4px;
+                    Text { text: "RT CALLBACK HEALTH"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+                    Text {
+                        text: "XRUN " + root.xruns + " · OVR " + root.callback-overruns + " · DROP " + root.capture-ring-drops + " · UND " + root.render-underruns + " · MAX " + root.worst-callback-us + "µs";
+                        font-family: Theme.font-mono;
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: (root.xruns > 0 || root.callback-overruns > 0) ? Theme.warn : Theme.text-secondary;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            if root.scheduling-warning != "" : Rectangle {
+                min-height: 32px;
+                border-radius: 8px;
+                background: #2A2110;
+                border-width: 1px;
+                border-color: Theme.warn.with-alpha(0.45);
+
+                HorizontalLayout {
+                    padding: 8px;
+                    Text {
+                        text: "Scheduling advisory (non-fatal): " + root.scheduling-warning;
+                        font-size: 11.5px;
+                        color: Theme.warn;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if root.last-error != "" : Rectangle {
+                min-height: 32px;
+                border-radius: 8px;
+                background: #2A1216;
+                border-width: 1px;
+                border-color: Theme.error.with-alpha(0.5);
+
+                HorizontalLayout {
+                    padding: 8px;
+                    Text {
+                        text: "Audio device error: " + root.last-error;
+                        font-size: 11.5px;
+                        color: Theme.error;
+                        wrap: word-wrap;
+                    }
+                }
             }
         }
 

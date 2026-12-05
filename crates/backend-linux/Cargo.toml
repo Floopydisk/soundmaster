@@ -4,15 +4,26 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Linux audio backend stub: PipeWire / ALSA trait implementations (Phase 2)"
+description = "Linux PipeWire and ALSA audio backend"
+
+[features]
+default = ["pipewire"]
+pipewire = ["dep:pipewire", "dep:libspa"]
 
 [dependencies]
 core-dsp.workspace = true
 engine-core.workspace = true
 rtrb.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = "0.15"
+libc = "0.2"
+pipewire = { version = "0.8", optional = true }
+libspa = { version = "0.8", optional = true }
 
 [dev-dependencies]
 

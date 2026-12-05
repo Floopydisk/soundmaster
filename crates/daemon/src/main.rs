@@ -33,7 +33,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing_subscriber::EnvFilter;
 
 /// Maximum pre-allocated output bus slots in the real-time DSP graph.
@@ -141,15 +141,43 @@ impl ConnectivityTestTone {
     }
 }
 
+/// Scheduling status reported by the DSP thread after attempting RT elevation.
+#[derive(Debug, Clone)]
+struct SchedulingSnapshot {
+    realtime_active: bool,
+    realtime_policy: String,
+    scheduling_warning: Option<String>,
+}
+
+impl Default for SchedulingSnapshot {
+    fn default() -> Self {
+        Self {
+            realtime_active: false,
+            realtime_policy: "Initializing".to_string(),
+            scheduling_warning: None,
+        }
+    }
+}
+
 /// Shared runtime status and interception controls queried by IPC and startup diagnostics.
 struct EngineRuntime {
+    backend_name: String,
+    configured_sample_rate: u32,
+    configured_block_size: u32,
     capture_device_id: String,
     capture_device_name: String,
     capture_mode: String,
     capture_stream: Mutex<Option<Box<dyn AudioInputStream>>>,
     #[cfg(windows)]
     default_guard: Mutex<Option<backend_windows::policy_config::DefaultEndpointGuard>>,
+    #[cfg(target_os = "linux")]
+    default_guard: Mutex<Option<backend_linux::LinuxDefaultGuard>>,
     sink_health: Arc<SinkHealthCounters>,
+    scheduling: Arc<Mutex<SchedulingSnapshot>>,
+    dsp_callback_overruns: Arc<AtomicU64>,
+    dsp_worst_callback_us: Arc<AtomicU64>,
+    capture_backlog_drops: Arc<AtomicU64>,
+    device_generation: Arc<AtomicU64>,
     test_tone_trigger: Arc<AtomicU64>,
     test_tone_active: Arc<AtomicBool>,
     dsp_wakeup: Arc<Wakeup>,
@@ -157,8 +185,19 @@ struct EngineRuntime {
 }
 
 impl EngineRuntime {
+    #[allow(clippy::too_many_lines)]
     fn snapshot_status(&self) -> EngineStatus {
-        let (capture_frames, non_silent_frames, last_error) = self
+        let (
+            capture_frames,
+            non_silent_frames,
+            cap_dropped,
+            cap_xruns,
+            cap_overruns,
+            cap_worst_us,
+            cap_quantum,
+            cap_rate,
+            last_error,
+        ) = self
             .capture_stream
             .lock()
             .ok()
@@ -167,13 +206,19 @@ impl EngineRuntime {
                     (
                         cap.captured_frames(),
                         cap.non_silent_frames(),
+                        cap.dropped_frames(),
+                        cap.xrun_count(),
+                        cap.callback_overruns(),
+                        cap.worst_callback_us(),
+                        cap.negotiated_quantum(),
+                        cap.negotiated_sample_rate(),
                         cap.last_error(),
                     )
                 })
             })
-            .unwrap_or((0, 0, None));
+            .unwrap_or((0, 0, 0, 0, 0, 0, 0, 0, None));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let (intercepting_default, previous_default_device_name) = self
             .default_guard
             .lock()
@@ -188,8 +233,64 @@ impl EngineRuntime {
             })
             .unwrap_or((false, None));
 
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let (intercepting_default, previous_default_device_name) = (false, None);
+
+        let sched = self
+            .scheduling
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let render_quantum = self
+            .sink_health
+            .negotiated_render_quantum
+            .load(Ordering::Relaxed);
+        let render_rate = self
+            .sink_health
+            .negotiated_render_sample_rate
+            .load(Ordering::Relaxed);
+        let negotiated_sample_rate = if cap_rate > 0 {
+            cap_rate
+        } else if render_rate > 0 {
+            render_rate
+        } else {
+            self.configured_sample_rate
+        };
+        let negotiated_quantum = if cap_quantum > 0 {
+            cap_quantum
+        } else if render_quantum > 0 {
+            render_quantum
+        } else {
+            self.configured_block_size
+        };
+        let negotiated_latency_us = if negotiated_sample_rate > 0 {
+            ((u64::from(negotiated_quantum) * 1_000_000) / u64::from(negotiated_sample_rate))
+                .min(u64::from(u32::MAX)) as u32
+        } else {
+            0
+        };
+
+        let dsp_overruns = self.dsp_callback_overruns.load(Ordering::Relaxed);
+        let render_overruns = self
+            .sink_health
+            .total_render_overruns
+            .load(Ordering::Relaxed);
+        let render_xruns = self.sink_health.total_render_xruns.load(Ordering::Relaxed);
+        let render_underruns = self
+            .sink_health
+            .total_render_underruns
+            .load(Ordering::Relaxed);
+        let backlog_drops = self.capture_backlog_drops.load(Ordering::Relaxed);
+        let worst_callback_us = self
+            .dsp_worst_callback_us
+            .load(Ordering::Relaxed)
+            .max(cap_worst_us)
+            .max(
+                self.sink_health
+                    .worst_render_callback_us
+                    .load(Ordering::Relaxed),
+            );
 
         EngineStatus {
             capture_device_id: self.capture_device_id.clone(),
@@ -208,6 +309,21 @@ impl EngineRuntime {
             last_error,
             calibration_active: self.cal_shared.active.load(Ordering::Relaxed),
             calibration_status: self.cal_shared.status_text(),
+            backend_name: self.backend_name.clone(),
+            negotiated_sample_rate,
+            negotiated_quantum,
+            negotiated_latency_us,
+            realtime_active: sched.realtime_active,
+            realtime_policy: sched.realtime_policy,
+            scheduling_warning: sched.scheduling_warning,
+            callback_overruns: dsp_overruns
+                .saturating_add(cap_overruns)
+                .saturating_add(render_overruns),
+            xruns: cap_xruns.saturating_add(render_xruns),
+            capture_ring_drops: cap_dropped.saturating_add(backlog_drops),
+            render_underruns,
+            worst_callback_us,
+            device_generation: self.device_generation.load(Ordering::Acquire),
         }
     }
 
@@ -234,9 +350,27 @@ impl EngineRuntime {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    fn set_intercept_default(&self, enabled: bool) -> Result<()> {
+        let mut guard = self
+            .default_guard
+            .lock()
+            .map_err(|_| anyhow::anyhow!("default sink guard lock poisoned"))?;
+        let Some(policy) = guard.as_mut() else {
+            anyhow::bail!(
+                "PipeWire virtual sink interception is unavailable (running on ALSA fallback); start PipeWire or route audio manually"
+            );
+        };
+        if enabled {
+            policy.engage()
+        } else {
+            policy.restore()
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     fn set_intercept_default(&self, _enabled: bool) -> Result<()> {
-        anyhow::bail!("Windows default-endpoint switching is not applicable on this platform")
+        anyhow::bail!("default-endpoint switching is not supported on this platform")
     }
 
     fn shutdown(&self) {
@@ -246,11 +380,11 @@ impl EngineRuntime {
                 let _ = cap.stop();
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Ok(mut guard) = self.default_guard.lock() {
             if let Some(mut policy) = guard.take() {
                 if let Err(err) = policy.restore() {
-                    tracing::warn!("failed to restore previous Windows default endpoint: {err}");
+                    tracing::warn!("failed to restore previous default audio endpoint: {err}");
                 }
             }
         }
@@ -262,6 +396,7 @@ struct DaemonDeviceListener {
     backend: PlatformBackend,
     devices_cache: Arc<Mutex<Vec<DeviceInfo>>>,
     sink_events: Arc<Mutex<Option<SinkEventSender>>>,
+    device_generation: Arc<AtomicU64>,
 }
 
 impl DaemonDeviceListener {
@@ -271,6 +406,7 @@ impl DaemonDeviceListener {
                 *guard = list;
             }
         }
+        self.device_generation.fetch_add(1, Ordering::Release);
     }
 
     fn emit(&self, ev: ManagerEvent) {
@@ -297,6 +433,17 @@ impl DeviceChangeListener for DaemonDeviceListener {
 
     fn on_default_changed(&self, device: &DeviceInfo) {
         tracing::info!(id = %device.id, name = %device.name, "OS default audio device changed");
+        self.refresh();
+        self.emit(ManagerEvent::DevicesChanged);
+    }
+
+    fn on_format_changed(&self, device_id: &str, sample_rate: u32, channels: u16) {
+        tracing::info!(
+            id = %device_id,
+            sample_rate,
+            channels,
+            "audio device format changed"
+        );
         self.refresh();
         self.emit(ManagerEvent::DevicesChanged);
     }
@@ -554,8 +701,29 @@ impl IpcHandler for DaemonIpcHandler {
                     self.state.update_profile(|p| {
                         p.sample_rate = sample_rate;
                         p.block_size = block_size;
+                        if p.latency_preset
+                            .is_some_and(|preset| preset.block_size() != block_size)
+                        {
+                            p.latency_preset = None;
+                        }
                     });
                     let _ = self.restart_tx.send((sample_rate, block_size));
+                    let updated = (**self.state.profile.load()).clone();
+                    IpcResponse::Profile(updated)
+                }
+                IpcCommand::SetLatencyPreset { preset } => {
+                    let (sr, bs) = {
+                        let current = self.state.profile.load();
+                        let next_bs = preset.map_or(current.block_size, |p| p.block_size());
+                        (current.sample_rate, next_bs)
+                    };
+                    self.state.update_profile(|p| {
+                        p.latency_preset = preset;
+                        if let Some(selected) = preset {
+                            p.block_size = selected.block_size();
+                        }
+                    });
+                    let _ = self.restart_tx.send((sr, bs));
                     let updated = (**self.state.profile.load()).clone();
                     IpcResponse::Profile(updated)
                 }
@@ -703,6 +871,10 @@ fn spawn_dsp_thread(
     mut cmd_rx: rtrb::Consumer<SinkCommand>,
     state: Arc<SharedEngineState>,
     sink_health: Arc<SinkHealthCounters>,
+    scheduling: Arc<Mutex<SchedulingSnapshot>>,
+    dsp_callback_overruns: Arc<AtomicU64>,
+    dsp_worst_callback_us: Arc<AtomicU64>,
+    capture_backlog_drops: Arc<AtomicU64>,
     test_tone_trigger: Arc<AtomicU64>,
     test_tone_active: Arc<AtomicBool>,
     garbage_tx: rtrb::Producer<Garbage>,
@@ -714,7 +886,51 @@ fn spawn_dsp_thread(
         .name("soundmaster-dsp".to_string())
         .spawn(move || {
             #[cfg(windows)]
-            let _mmcss = backend_windows::mmcss::boost_thread_priority().ok();
+            let _mmcss = match backend_windows::mmcss::boost_thread_priority() {
+                Ok(guard) => {
+                    if let Ok(mut slot) = scheduling.lock() {
+                        *slot = SchedulingSnapshot {
+                            realtime_active: true,
+                            realtime_policy: "MMCSS Pro Audio".to_string(),
+                            scheduling_warning: None,
+                        };
+                    }
+                    Some(guard)
+                }
+                Err(err) => {
+                    if let Ok(mut slot) = scheduling.lock() {
+                        *slot = SchedulingSnapshot {
+                            realtime_active: false,
+                            realtime_policy: "Standard".to_string(),
+                            scheduling_warning: Some(format!(
+                                "MMCSS Pro Audio priority unavailable: {err}"
+                            )),
+                        };
+                    }
+                    None
+                }
+            };
+            #[cfg(target_os = "linux")]
+            {
+                let report = backend_linux::rt_sched::apply_realtime_scheduling(70);
+                if let Ok(mut slot) = scheduling.lock() {
+                    *slot = SchedulingSnapshot {
+                        realtime_active: report.active,
+                        realtime_policy: report.policy,
+                        scheduling_warning: report.warning,
+                    };
+                }
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
+            {
+                if let Ok(mut slot) = scheduling.lock() {
+                    *slot = SchedulingSnapshot {
+                        realtime_active: false,
+                        realtime_policy: "Standard".to_string(),
+                        scheduling_warning: None,
+                    };
+                }
+            }
             let _denormal_guard = enable_denormal_ftz_daz();
 
             wakeup.register_current();
@@ -768,12 +984,16 @@ fn spawn_dsp_thread(
                 }
 
                 // 0b. Keep capture queue latency bounded to ~10–20 ms across scheduling stalls.
-                let _ = trim_capture_backlog(
+                let trimmed = trim_capture_backlog(
                     &mut capture_consumer,
                     quantum_samples,
                     max_capture_backlog,
                     capture_channels,
                 );
+                if trimmed > 0 {
+                    capture_backlog_drops
+                        .fetch_add((trimmed / capture_channels) as u64, Ordering::Relaxed);
+                }
 
                 // 1. Drain one frame-aligned quantum of interleaved `f32` from capture.
                 let read = pop_frames(
@@ -784,6 +1004,7 @@ fn spawn_dsp_thread(
                 if read < quantum_samples {
                     continue;
                 }
+                let block_started = Instant::now();
 
                 // 2. Check atomic generation; only load a new Arc<DspGraphConfig> on change,
                 //    and retire the previous Arc to the non-RT garbage queue so we never free here.
@@ -825,6 +1046,17 @@ fn spawn_dsp_thread(
                     &mut out_interleaved,
                     Some((&mut cal_injector, &cal_shared)),
                 );
+
+                let elapsed_us = block_started.elapsed().as_micros() as u64;
+                dsp_worst_callback_us.fetch_max(elapsed_us, Ordering::Relaxed);
+                let budget_us = if sample_rate > 0 {
+                    (block_size as u64 * 1_000_000) / u64::from(sample_rate)
+                } else {
+                    0
+                };
+                if budget_us > 0 && elapsed_us > budget_us {
+                    dsp_callback_overruns.fetch_add(1, Ordering::Relaxed);
+                }
             }
 
             // Stop all active output streams cleanly on shutdown and retire remaining sinks/commands.
@@ -872,10 +1104,13 @@ struct CaptureInitResult {
     preferred_physical_id: Option<String>,
     #[cfg(windows)]
     default_guard: Option<backend_windows::policy_config::DefaultEndpointGuard>,
+    #[cfg(target_os = "linux")]
+    default_guard: Option<backend_linux::LinuxDefaultGuard>,
 }
 
 #[cfg(windows)]
 fn start_capture_and_interception(
+    _backend: &PlatformBackend,
     virtual_pattern: &str,
     stream_cfg: &StreamConfig,
     cap_producer: rtrb::Producer<f32>,
@@ -960,24 +1195,158 @@ fn start_capture_and_interception(
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines)]
 fn start_capture_and_interception(
+    backend: &PlatformBackend,
     _virtual_pattern: &str,
-    _stream_cfg: &StreamConfig,
-    _cap_producer: rtrb::Producer<f32>,
-    _dsp_wakeup: &Arc<Wakeup>,
-    _devices: &[DeviceInfo],
-    _auto_intercept_default: bool,
+    stream_cfg: &StreamConfig,
+    cap_producer: rtrb::Producer<f32>,
+    dsp_wakeup: &Arc<Wakeup>,
+    devices: &[DeviceInfo],
+    auto_intercept_default: bool,
 ) -> CaptureInitResult {
-    tracing::warn!(
-        "non-Windows host detected: running in IPC-only stub mode (Linux PipeWire backend pending)"
-    );
-    CaptureInitResult {
-        stream: None,
-        captured_device_id: None,
-        captured_device_name: "None".to_string(),
-        capture_mode: "unavailable".to_string(),
-        preferred_physical_id: None,
+    let preferred_physical_id = devices
+        .iter()
+        .find(|d| d.is_default && d.device_type != DeviceType::Virtual)
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|d| d.device_type != DeviceType::Virtual)
+        })
+        .map(|d| d.id.clone());
+
+    if backend.is_pipewire() {
+        match backend.create_virtual_capture_and_guard(
+            stream_cfg,
+            cap_producer,
+            Some(Arc::clone(dsp_wakeup)),
+        ) {
+            Ok(Some((virtual_dev, mut capture, mut guard))) => {
+                if auto_intercept_default {
+                    if let Err(err) = guard.engage() {
+                        tracing::warn!(
+                            "could not switch PipeWire default sink automatically: {err:#}"
+                        );
+                    }
+                }
+                match capture.start() {
+                    Ok(()) => {
+                        tracing::info!(
+                            device = %virtual_dev.name,
+                            intercepting_default = guard.is_engaged(),
+                            "PipeWire virtual sink monitor capture stream active"
+                        );
+                        return CaptureInitResult {
+                            stream: Some(capture),
+                            captured_device_id: Some(virtual_dev.id),
+                            captured_device_name: virtual_dev.name,
+                            capture_mode: "virtual-intercept".to_string(),
+                            preferred_physical_id,
+                            default_guard: Some(guard),
+                        };
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            "failed to start PipeWire virtual monitor capture: {err:#}"
+                        );
+                        let _ = guard.restore();
+                        return CaptureInitResult {
+                            stream: None,
+                            captured_device_id: None,
+                            captured_device_name: "None".to_string(),
+                            capture_mode: "unavailable".to_string(),
+                            preferred_physical_id,
+                            default_guard: None,
+                        };
+                    }
+                }
+            }
+            Ok(None) => unreachable!("is_pipewire() checked above"),
+            Err(err) => {
+                tracing::error!("failed to initialize PipeWire virtual sink capture: {err:#}");
+                return CaptureInitResult {
+                    stream: None,
+                    captured_device_id: None,
+                    captured_device_name: "None".to_string(),
+                    capture_mode: "unavailable".to_string(),
+                    preferred_physical_id,
+                    default_guard: None,
+                };
+            }
+        }
+    }
+
+    // ALSA fallback capture path: exclude physical output devices to prevent feedback loops.
+    let inputs = match backend.enumerate_inputs() {
+        Ok(inputs) => inputs,
+        Err(err) => {
+            tracing::warn!("could not enumerate Linux capture devices: {err:#}");
+            Vec::new()
+        }
+    };
+    let output_ids: std::collections::HashSet<&str> =
+        devices.iter().map(|d| d.id.as_str()).collect();
+    let eligible_inputs: Vec<&DeviceInfo> = inputs
+        .iter()
+        .filter(|d| !output_ids.contains(d.id.as_str()))
+        .collect();
+    let selected = eligible_inputs
+        .iter()
+        .copied()
+        .find(|d| d.is_default)
+        .or_else(|| eligible_inputs.first().copied());
+    let Some(device) = selected else {
+        tracing::warn!(
+            "no Linux capture device available; routing will run without an input stream"
+        );
+        return CaptureInitResult {
+            stream: None,
+            captured_device_id: None,
+            captured_device_name: "None".to_string(),
+            capture_mode: "unavailable".to_string(),
+            preferred_physical_id,
+            default_guard: None,
+        };
+    };
+    match backend.create_capture_stream_with_wakeup(
+        device,
+        stream_cfg,
+        cap_producer,
+        Some(Arc::clone(dsp_wakeup)),
+    ) {
+        Ok(mut capture) => match capture.start() {
+            Ok(()) => CaptureInitResult {
+                stream: Some(capture),
+                captured_device_id: Some(device.id.clone()),
+                captured_device_name: device.name.clone(),
+                capture_mode: "alsa-input".to_string(),
+                preferred_physical_id,
+                default_guard: None,
+            },
+            Err(err) => {
+                tracing::warn!(device = %device.name, "failed to start Linux capture stream: {err:#}");
+                CaptureInitResult {
+                    stream: None,
+                    captured_device_id: None,
+                    captured_device_name: "None".to_string(),
+                    capture_mode: "unavailable".to_string(),
+                    preferred_physical_id,
+                    default_guard: None,
+                }
+            }
+        },
+        Err(err) => {
+            tracing::warn!(device = %device.name, "failed to create Linux capture stream: {err:#}");
+            CaptureInitResult {
+                stream: None,
+                captured_device_id: None,
+                captured_device_name: "None".to_string(),
+                capture_mode: "unavailable".to_string(),
+                preferred_physical_id,
+                default_guard: None,
+            }
+        }
     }
 }
 
@@ -1007,11 +1376,13 @@ fn register_hotplug_monitor(
     backend: &PlatformBackend,
     devices_cache: &Arc<Mutex<Vec<DeviceInfo>>>,
     sink_events: &Arc<Mutex<Option<SinkEventSender>>>,
+    device_generation: &Arc<AtomicU64>,
 ) -> Option<backend_windows::enumerator::HotPlugMonitor> {
     let listener = Arc::new(DaemonDeviceListener {
         backend: backend.clone(),
         devices_cache: Arc::clone(devices_cache),
         sink_events: Arc::clone(sink_events),
+        device_generation: Arc::clone(device_generation),
     });
     match backend_windows::enumerator::HotPlugMonitor::register(listener) {
         Ok(mon) => Some(mon),
@@ -1020,6 +1391,22 @@ fn register_hotplug_monitor(
             None
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn register_hotplug_monitor(
+    backend: &PlatformBackend,
+    devices_cache: &Arc<Mutex<Vec<DeviceInfo>>>,
+    sink_events: &Arc<Mutex<Option<SinkEventSender>>>,
+    device_generation: &Arc<AtomicU64>,
+) {
+    let listener = Arc::new(DaemonDeviceListener {
+        backend: backend.clone(),
+        devices_cache: Arc::clone(devices_cache),
+        sink_events: Arc::clone(sink_events),
+        device_generation: Arc::clone(device_generation),
+    });
+    backend.register_hotplug_listener(listener);
 }
 
 /// Run an automatic startup connectivity check confirming both capture and render
@@ -1084,6 +1471,7 @@ impl AudioPipelineSession {
         backend: &PlatformBackend,
         state: &Arc<SharedEngineState>,
         devices_cache: &Arc<Mutex<Vec<DeviceInfo>>>,
+        device_generation: &Arc<AtomicU64>,
         cal_shared: &Arc<calibration::CalibrationShared>,
         shared_session: &SharedSessionHandle,
         auto_intercept_default: bool,
@@ -1099,6 +1487,10 @@ impl AudioPipelineSession {
         let running = Arc::new(AtomicBool::new(true));
         let dsp_wakeup = Arc::new(Wakeup::new());
         let sink_health = Arc::new(SinkHealthCounters::default());
+        let scheduling = Arc::new(Mutex::new(SchedulingSnapshot::default()));
+        let dsp_callback_overruns = Arc::new(AtomicU64::new(0));
+        let dsp_worst_callback_us = Arc::new(AtomicU64::new(0));
+        let capture_backlog_drops = Arc::new(AtomicU64::new(0));
         let test_tone_trigger = Arc::new(AtomicU64::new(0));
         let test_tone_active = Arc::new(AtomicBool::new(false));
 
@@ -1133,6 +1525,7 @@ impl AudioPipelineSession {
         let (garbage_tx, garbage_rx) = rtrb::RingBuffer::<Garbage>::new(GARBAGE_QUEUE_CAPACITY);
 
         let cap_init = start_capture_and_interception(
+            backend,
             virtual_pattern,
             &stream_cfg,
             cap_producer,
@@ -1151,13 +1544,21 @@ impl AudioPipelineSession {
 
         let captured_device_id = cap_init.captured_device_id.clone();
         let runtime = Arc::new(EngineRuntime {
+            backend_name: backend.name().to_string(),
+            configured_sample_rate: sample_rate,
+            configured_block_size: block_size as u32,
             capture_device_id: cap_init.captured_device_id.unwrap_or_default(),
             capture_device_name: cap_init.captured_device_name,
             capture_mode: cap_init.capture_mode,
             capture_stream: Mutex::new(cap_init.stream),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             default_guard: Mutex::new(cap_init.default_guard),
             sink_health: Arc::clone(&sink_health),
+            scheduling: Arc::clone(&scheduling),
+            dsp_callback_overruns: Arc::clone(&dsp_callback_overruns),
+            dsp_worst_callback_us: Arc::clone(&dsp_worst_callback_us),
+            capture_backlog_drops: Arc::clone(&capture_backlog_drops),
+            device_generation: Arc::clone(device_generation),
             test_tone_trigger: Arc::clone(&test_tone_trigger),
             test_tone_active: Arc::clone(&test_tone_active),
             dsp_wakeup: Arc::clone(&dsp_wakeup),
@@ -1172,6 +1573,10 @@ impl AudioPipelineSession {
             cmd_rx,
             Arc::clone(state),
             Arc::clone(&sink_health),
+            Arc::clone(&scheduling),
+            Arc::clone(&dsp_callback_overruns),
+            Arc::clone(&dsp_worst_callback_us),
+            Arc::clone(&capture_backlog_drops),
             Arc::clone(&test_tone_trigger),
             Arc::clone(&test_tone_active),
             garbage_tx,
@@ -1307,11 +1712,23 @@ async fn run_daemon_async(
     );
 
     let devices_cache = Arc::new(Mutex::new(initial_devices));
+    let device_generation = Arc::new(AtomicU64::new(1));
     let shared_session = SharedSessionHandle::new();
 
     #[cfg(windows)]
-    let _hotplug_monitor =
-        register_hotplug_monitor(&backend, &devices_cache, &shared_session.sink_events);
+    let _hotplug_monitor = register_hotplug_monitor(
+        &backend,
+        &devices_cache,
+        &shared_session.sink_events,
+        &device_generation,
+    );
+    #[cfg(target_os = "linux")]
+    register_hotplug_monitor(
+        &backend,
+        &devices_cache,
+        &shared_session.sink_events,
+        &device_generation,
+    );
 
     let cal_shared = Arc::new(calibration::CalibrationShared::default());
     let (restart_tx, mut restart_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
@@ -1323,6 +1740,7 @@ async fn run_daemon_async(
         &backend,
         &state,
         &devices_cache,
+        &device_generation,
         &cal_shared,
         &shared_session,
         auto_intercept_default,
@@ -1385,6 +1803,7 @@ async fn run_daemon_async(
                             &backend,
                             &state,
                             &devices_cache,
+                            &device_generation,
                             &cal_shared,
                             &shared_session,
                             auto_intercept_default,

@@ -87,12 +87,47 @@ impl OutputBusProfile {
     }
 }
 
+/// Optional audio latency preset mapping to a recommended quantum / block size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LatencyPreset {
+    /// Conservative buffering (512 frames, ~10.7 ms @ 48 kHz) for maximum stability.
+    Safe,
+    /// Low-latency desktop/gaming profile (256 frames, ~5.3 ms @ 48 kHz).
+    LowLatency,
+    /// Pro-audio / DAW-grade quantum (128 frames, ~2.7 ms @ 48 kHz).
+    ProAudio,
+}
+
+impl LatencyPreset {
+    /// Recommended callback quantum / DSP block size in frames.
+    #[must_use]
+    pub const fn block_size(self) -> u32 {
+        match self {
+            Self::Safe => 512,
+            Self::LowLatency => 256,
+            Self::ProAudio => 128,
+        }
+    }
+
+    /// Human-readable display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Safe => "Safe",
+            Self::LowLatency => "Low Latency",
+            Self::ProAudio => "Pro Audio",
+        }
+    }
+}
+
 /// Top-level serializable `SoundMaster` engine profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineProfile {
     pub name: String,
     pub sample_rate: u32,
     pub block_size: u32,
+    #[serde(default)]
+    pub latency_preset: Option<LatencyPreset>,
     pub virtual_input_pattern: String,
     #[serde(default)]
     pub master_gain_db: f32,
@@ -124,6 +159,7 @@ impl EngineProfile {
             name: "default".to_string(),
             sample_rate: 48_000,
             block_size: 480,
+            latency_preset: None,
             virtual_input_pattern: "SoundMaster Virtual".to_string(),
             master_gain_db: 0.0,
             limiter_enabled: true,
@@ -583,5 +619,20 @@ mod tests {
         assert!(parsed.buses.iter().all(|b| !b.auto_align));
         let cfg = parsed.to_dsp_config(2);
         assert!(cfg.buses.iter().all(|b| !b.auto_align));
+    }
+
+    #[test]
+    fn latency_preset_maps_block_sizes_and_round_trips_in_toml() {
+        assert_eq!(LatencyPreset::Safe.block_size(), 512);
+        assert_eq!(LatencyPreset::LowLatency.block_size(), 256);
+        assert_eq!(LatencyPreset::ProAudio.block_size(), 128);
+
+        let mut p = EngineProfile::default_profile();
+        p.latency_preset = Some(LatencyPreset::ProAudio);
+        p.block_size = LatencyPreset::ProAudio.block_size();
+        let toml = p.to_toml_string().expect("serialize");
+        let parsed = EngineProfile::from_toml_str(&toml).expect("deserialize");
+        assert_eq!(parsed.latency_preset, Some(LatencyPreset::ProAudio));
+        assert_eq!(parsed.block_size, 128);
     }
 }

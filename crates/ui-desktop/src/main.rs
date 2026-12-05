@@ -12,7 +12,7 @@ use core_dsp::biquad::{BiquadCoeffs, EqBandParams, FilterType};
 use core_dsp::crossover::{CrossoverMode, CrossoverOrder};
 use core_dsp::matrix::{InputChannel, RouteConfig};
 use engine_core::ipc::IpcClient;
-use engine_core::profile::{EngineProfile, OutputBusProfile};
+use engine_core::profile::{EngineProfile, LatencyPreset, OutputBusProfile};
 use engine_core::single_instance::SingleInstanceGuard;
 use engine_core::traits::{
     BusTelemetry, DeviceInfo, DeviceType, EngineStatus, IpcCommand, IpcResponse, VisualizerData,
@@ -178,6 +178,7 @@ fn spawn_ipc_worker(
 
                 let mut client = try_connect(&evt_tx).await;
                 let mut last_status = Instant::now();
+                let mut last_device_gen: u64 = 0;
                 let mut viz_tick = tokio::time::interval(Duration::from_millis(50));
                 viz_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -241,7 +242,18 @@ fn spawn_ipc_worker(
                                     if let Ok(IpcResponse::Status(st)) =
                                         c.send_command(IpcCommand::GetStatus).await
                                     {
+                                        let gen_now = st.device_generation;
                                         let _ = evt_tx.send(WorkerEvent::EngineStatus(st));
+                                        if last_device_gen != 0 && gen_now != last_device_gen {
+                                            if let Ok(IpcResponse::Devices(devs)) =
+                                                c.send_command(IpcCommand::GetDevices).await
+                                            {
+                                                let _ = evt_tx.send(WorkerEvent::Devices(devs));
+                                            }
+                                        }
+                                        if gen_now != 0 {
+                                            last_device_gen = gen_now;
+                                        }
                                     }
                                 }
                             }
@@ -859,6 +871,7 @@ struct ChromeSnapshot {
     sample_rate_text: SharedString,
     sample_rate_index: i32,
     buffer_size_index: i32,
+    latency_preset_index: i32,
     status_line: SharedString,
     section_title: SharedString,
     active_view: i32,
@@ -893,6 +906,15 @@ struct StatusSnapshot {
     active_sinks: i32,
     render_frames: i32,
     last_error: SharedString,
+    negotiated_latency_text: SharedString,
+    realtime_active: bool,
+    realtime_policy: SharedString,
+    scheduling_warning: SharedString,
+    callback_overruns: i32,
+    xruns: i32,
+    capture_ring_drops: i32,
+    render_underruns: i32,
+    worst_callback_us: i32,
 }
 
 struct VisualizerSnapshot {
@@ -974,6 +996,12 @@ fn extract_chrome(st: &mut UiState) -> Option<ChromeSnapshot> {
         sample_rate_text: SharedString::from(format!("{} kHz", st.sample_rate / 1000)),
         sample_rate_index: sample_rate_to_index(st.sample_rate),
         buffer_size_index: block_size_to_index(st.profile.block_size),
+        latency_preset_index: match st.profile.latency_preset {
+            None => 0,
+            Some(LatencyPreset::Safe) => 1,
+            Some(LatencyPreset::LowLatency) => 2,
+            Some(LatencyPreset::ProAudio) => 3,
+        },
         status_line: SharedString::from(st.status_line.as_str()),
         section_title: SharedString::from(section_title),
         active_view: st.active_view,
@@ -1011,6 +1039,32 @@ fn extract_status(st: &mut UiState) -> Option<StatusSnapshot> {
     } else {
         i32::from(st.connected)
     };
+    let negotiated_rate = if es.negotiated_sample_rate > 0 {
+        es.negotiated_sample_rate
+    } else {
+        st.sample_rate
+    };
+    let negotiated_quantum = if es.negotiated_quantum > 0 {
+        es.negotiated_quantum
+    } else {
+        st.profile.block_size
+    };
+    let negotiated_ms = if es.negotiated_latency_us > 0 {
+        es.negotiated_latency_us as f32 / 1000.0
+    } else if negotiated_rate > 0 {
+        (negotiated_quantum as f32 / negotiated_rate as f32) * 1000.0
+    } else {
+        0.0
+    };
+    let negotiated_latency_text = SharedString::from(format!(
+        "{} kHz · {negotiated_quantum} f ({negotiated_ms:.1} ms)",
+        negotiated_rate / 1000
+    ));
+    let realtime_policy = if es.realtime_policy.is_empty() {
+        "Unknown"
+    } else {
+        es.realtime_policy.as_str()
+    };
     Some(StatusSnapshot {
         signal_path,
         test_tone_active: es.test_tone_active,
@@ -1027,6 +1081,15 @@ fn extract_status(st: &mut UiState) -> Option<StatusSnapshot> {
         active_sinks: to_i32(es.active_sinks),
         render_frames: es.render_frames.min(i32::MAX as u64) as i32,
         last_error: SharedString::from(es.last_error.as_deref().unwrap_or("")),
+        negotiated_latency_text,
+        realtime_active: es.realtime_active,
+        realtime_policy: SharedString::from(realtime_policy),
+        scheduling_warning: SharedString::from(es.scheduling_warning.as_deref().unwrap_or("")),
+        callback_overruns: es.callback_overruns.min(i32::MAX as u64) as i32,
+        xruns: es.xruns.min(i32::MAX as u64) as i32,
+        capture_ring_drops: es.capture_ring_drops.min(i32::MAX as u64) as i32,
+        render_underruns: es.render_underruns.min(i32::MAX as u64) as i32,
+        worst_callback_us: es.worst_callback_us.min(i32::MAX as u64) as i32,
     })
 }
 
@@ -1248,6 +1311,7 @@ fn push_all(ui: &MainWindow) {
         ui.set_sample_rate_text(c.sample_rate_text);
         ui.set_sample_rate_index(c.sample_rate_index);
         ui.set_buffer_size_index(c.buffer_size_index);
+        ui.set_latency_preset_index(c.latency_preset_index);
         ui.set_status_line(c.status_line);
         ui.set_section_title(c.section_title);
         ui.set_active_view(c.active_view);
@@ -1278,6 +1342,15 @@ fn push_all(ui: &MainWindow) {
         ui.set_active_sinks(es.active_sinks);
         ui.set_render_frames(es.render_frames);
         ui.set_last_error(es.last_error);
+        ui.set_negotiated_latency_text(es.negotiated_latency_text);
+        ui.set_realtime_active(es.realtime_active);
+        ui.set_realtime_policy(es.realtime_policy);
+        ui.set_scheduling_warning(es.scheduling_warning);
+        ui.set_callback_overruns(es.callback_overruns);
+        ui.set_xruns(es.xruns);
+        ui.set_capture_ring_drops(es.capture_ring_drops);
+        ui.set_render_underruns(es.render_underruns);
+        ui.set_worst_callback_us(es.worst_callback_us);
     }
 
     sync_vec_model(&bus_model, strips);
@@ -1567,6 +1640,27 @@ fn wire_callbacks(ui: &MainWindow, allow_quit: &Arc<AtomicBool>) {
 
     ui.on_set_intercept(|enabled| {
         with_state(|st| st.send_cmd(IpcCommand::SetInterceptDefault { enabled }));
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_latency_preset(move |idx| {
+        let preset = match idx {
+            1 => Some(LatencyPreset::Safe),
+            2 => Some(LatencyPreset::LowLatency),
+            3 => Some(LatencyPreset::ProAudio),
+            _ => None,
+        };
+        with_state(|st| {
+            st.profile.latency_preset = preset;
+            if let Some(p) = preset {
+                st.profile.block_size = p.block_size();
+            }
+            st.chrome_dirty = true;
+            st.send_cmd(IpcCommand::SetLatencyPreset { preset });
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
     });
 
     let weak = ui.as_weak();

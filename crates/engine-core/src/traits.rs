@@ -1,6 +1,6 @@
 //! Platform-agnostic audio backend traits and daemon-to-UI IPC protocol types.
 
-use crate::profile::{EngineProfile, OutputBusProfile};
+use crate::profile::{EngineProfile, LatencyPreset, OutputBusProfile};
 use core_dsp::biquad::EqBandParams;
 use core_dsp::crossover::{CrossoverMode, CrossoverOrder};
 use core_dsp::matrix::RouteConfig;
@@ -126,6 +126,7 @@ pub trait DeviceChangeListener: Send + Sync {
     fn on_device_added(&self, device: &DeviceInfo);
     fn on_device_removed(&self, device_id: &str);
     fn on_default_changed(&self, device: &DeviceInfo);
+    fn on_format_changed(&self, _device_id: &str, _sample_rate: u32, _channels: u16) {}
 }
 
 /// Active audio render stream draining samples from an SPSC ring buffer into a physical device.
@@ -151,6 +152,26 @@ pub trait AudioOutputStream: Send {
     fn rendered_frames(&self) -> u64 {
         0
     }
+    /// Cumulative backend XRUNs (overruns/underruns reported by PipeWire/ALSA).
+    fn xrun_count(&self) -> u64 {
+        0
+    }
+    /// Cumulative render callbacks whose execution exceeded the quantum budget.
+    fn callback_overruns(&self) -> u64 {
+        0
+    }
+    /// Worst observed render callback execution duration in microseconds.
+    fn worst_callback_us(&self) -> u64 {
+        0
+    }
+    /// Negotiated stream quantum / period size in frames.
+    fn negotiated_quantum(&self) -> u32 {
+        self.stream_config().buffer_size
+    }
+    /// Negotiated stream sample rate in Hz.
+    fn negotiated_sample_rate(&self) -> u32 {
+        self.stream_config().sample_rate
+    }
     /// Most recent stream initialization or runtime error, if any.
     fn last_error(&self) -> Option<String> {
         None
@@ -170,6 +191,30 @@ pub trait AudioInputStream: Send {
     /// Cumulative non-silent audio frames observed from system applications.
     fn non_silent_frames(&self) -> u64 {
         0
+    }
+    /// Cumulative frames dropped when the capture SPSC ring buffer was full.
+    fn dropped_frames(&self) -> u64 {
+        0
+    }
+    /// Cumulative backend XRUNs reported on the capture stream.
+    fn xrun_count(&self) -> u64 {
+        0
+    }
+    /// Cumulative capture callbacks whose execution exceeded the quantum budget.
+    fn callback_overruns(&self) -> u64 {
+        0
+    }
+    /// Worst observed capture callback execution duration in microseconds.
+    fn worst_callback_us(&self) -> u64 {
+        0
+    }
+    /// Negotiated capture stream quantum / period size in frames.
+    fn negotiated_quantum(&self) -> u32 {
+        self.stream_config().buffer_size
+    }
+    /// Negotiated capture stream sample rate in Hz.
+    fn negotiated_sample_rate(&self) -> u32 {
+        self.stream_config().sample_rate
     }
     /// Most recent capture initialization or runtime error, if any.
     fn last_error(&self) -> Option<String> {
@@ -270,8 +315,47 @@ pub struct EngineStatus {
     /// Human-readable status or latest summary from acoustic calibration.
     #[serde(default)]
     pub calibration_status: String,
-    /// Latest capture or initialization error, if any.
+    /// Latest audio-device / capture initialization or runtime error, if any.
     pub last_error: Option<String>,
+    /// Active audio backend identifier (e.g., `"linux-pipewire"`, `"linux-alsa"`, `"windows-wasapi"`).
+    #[serde(default)]
+    pub backend_name: String,
+    /// Actual negotiated sample rate in Hz reported by the active backend.
+    #[serde(default)]
+    pub negotiated_sample_rate: u32,
+    /// Actual negotiated callback quantum / period in frames.
+    #[serde(default)]
+    pub negotiated_quantum: u32,
+    /// Negotiated nominal callback latency in microseconds.
+    #[serde(default)]
+    pub negotiated_latency_us: u32,
+    /// Whether elevated real-time scheduling (`SCHED_FIFO`/`SCHED_RR`/MMCSS) is active.
+    #[serde(default)]
+    pub realtime_active: bool,
+    /// Human-readable active scheduling policy (e.g. `"SCHED_FIFO (prio 70)"` or `"SCHED_OTHER"`).
+    #[serde(default)]
+    pub realtime_policy: String,
+    /// Non-fatal scheduling advisory (distinct from `last_error` audio-device errors).
+    #[serde(default)]
+    pub scheduling_warning: Option<String>,
+    /// Cumulative callback / DSP block executions that exceeded their quantum budget.
+    #[serde(default)]
+    pub callback_overruns: u64,
+    /// Cumulative backend XRUNs across capture and render streams.
+    #[serde(default)]
+    pub xruns: u64,
+    /// Cumulative capture-ring dropped/trimmed frames.
+    #[serde(default)]
+    pub capture_ring_drops: u64,
+    /// Cumulative render underrun events across active output streams.
+    #[serde(default)]
+    pub render_underruns: u64,
+    /// Worst observed audio/DSP callback duration in microseconds.
+    #[serde(default)]
+    pub worst_callback_us: u64,
+    /// Monotonic counter incremented whenever audio device topology changes (hot-plug).
+    #[serde(default)]
+    pub device_generation: u64,
 }
 
 impl Default for EngineStatus {
@@ -290,6 +374,19 @@ impl Default for EngineStatus {
             calibration_active: false,
             calibration_status: String::new(),
             last_error: None,
+            backend_name: String::new(),
+            negotiated_sample_rate: 48_000,
+            negotiated_quantum: 480,
+            negotiated_latency_us: 10_000,
+            realtime_active: false,
+            realtime_policy: "Unknown".to_string(),
+            scheduling_warning: None,
+            callback_overruns: 0,
+            xruns: 0,
+            capture_ring_drops: 0,
+            render_underruns: 0,
+            worst_callback_us: 0,
+            device_generation: 0,
         }
     }
 }
@@ -357,6 +454,9 @@ pub enum IpcCommand {
     SetStreamConfig {
         sample_rate: u32,
         block_size: u32,
+    },
+    SetLatencyPreset {
+        preset: Option<LatencyPreset>,
     },
     GetTelemetry,
     GetVisualizer,

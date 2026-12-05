@@ -13,7 +13,7 @@ use engine_core::traits::{
 };
 use engine_core::SharedEngineState;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -24,6 +24,12 @@ use std::time::Duration;
 pub struct SinkHealthCounters {
     pub active_sinks: AtomicUsize,
     pub total_rendered_frames: AtomicU64,
+    pub total_render_underruns: AtomicU64,
+    pub total_render_xruns: AtomicU64,
+    pub total_render_overruns: AtomicU64,
+    pub worst_render_callback_us: AtomicU64,
+    pub negotiated_render_quantum: AtomicU32,
+    pub negotiated_render_sample_rate: AtomicU32,
 }
 
 /// Maximum number of channels supported per output hardware device.
@@ -410,8 +416,19 @@ pub fn fan_out_sinks(
 
     // Step 2: Per-sink drift-lock (or zero-cost 1:1 bypass) + interleaving + ring push + telemetry.
     let mut rendered_sum = 0u64;
+    let mut underruns_sum = 0u64;
+    let mut xruns_sum = 0u64;
+    let mut overruns_sum = 0u64;
+    let mut worst_cb_us = 0u64;
+    let mut negotiated_quantum = 0u32;
+    let mut negotiated_rate = 0u32;
     for sink in sinks.iter_mut() {
         rendered_sum = rendered_sum.saturating_add(sink.stream.rendered_frames());
+        xruns_sum = xruns_sum.saturating_add(sink.stream.xrun_count());
+        overruns_sum = overruns_sum.saturating_add(sink.stream.callback_overruns());
+        worst_cb_us = worst_cb_us.max(sink.stream.worst_callback_us());
+        negotiated_quantum = negotiated_quantum.max(sink.stream.negotiated_quantum());
+        negotiated_rate = negotiated_rate.max(sink.stream.negotiated_sample_rate());
         let channels = sink.channels.clamp(1, MAX_DEVICE_CHANNELS);
         let fill_samples = sink.ring_capacity.saturating_sub(sink.producer.slots());
         let timing = sink.stream.timing_snapshot();
@@ -529,6 +546,7 @@ pub fn fan_out_sinks(
         };
         let sink_sync_locked = any_synced && sink.drift_ctrl.is_stable();
         let underruns = sink.stream.underrun_count();
+        underruns_sum = underruns_sum.saturating_add(underruns);
         let total_dropped = zero_padded.saturating_add(sink.overrun_dropped_frames);
 
         for bus_idx in sink.channel_map[..channels].iter().flatten().copied() {
@@ -570,6 +588,28 @@ pub fn fan_out_sinks(
     health
         .total_rendered_frames
         .store(rendered_sum, Ordering::Relaxed);
+    health
+        .total_render_underruns
+        .store(underruns_sum, Ordering::Relaxed);
+    health
+        .total_render_xruns
+        .store(xruns_sum, Ordering::Relaxed);
+    health
+        .total_render_overruns
+        .store(overruns_sum, Ordering::Relaxed);
+    health
+        .worst_render_callback_us
+        .fetch_max(worst_cb_us, Ordering::Relaxed);
+    if negotiated_quantum > 0 {
+        health
+            .negotiated_render_quantum
+            .store(negotiated_quantum, Ordering::Relaxed);
+    }
+    if negotiated_rate > 0 {
+        health
+            .negotiated_render_sample_rate
+            .store(negotiated_rate, Ordering::Relaxed);
+    }
 
     // Publish meter-only telemetry for buses not currently mapped to any active sink.
     for (bus_idx, _bcfg) in current_cfg
