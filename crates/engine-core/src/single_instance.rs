@@ -72,15 +72,18 @@ mod tests {
 
     #[test]
     fn duplicate_acquire_returns_none_until_first_guard_is_dropped() {
-        let name = format!(r"Local\SoundMasterSingleInstanceTest_{}", std::process::id());
+        let name = format!(
+            r"Local\SoundMasterSingleInstanceTest_{}",
+            std::process::id()
+        );
         let first = SingleInstanceGuard::acquire(&name)
             .expect("first acquire must not error")
             .expect("first acquire must obtain guard");
 
         #[cfg(windows)]
         {
-            let second = SingleInstanceGuard::acquire(&name)
-                .expect("second acquire must not error");
+            let second =
+                SingleInstanceGuard::acquire(&name).expect("second acquire must not error");
             assert!(
                 second.is_none(),
                 "expected second acquire while first is alive to return None"
