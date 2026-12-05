@@ -114,10 +114,7 @@ impl LevelMeter {
             energy = self.decay_8.mul_add(energy, weighted_sq);
         }
 
-        let mut peak = peak_vec
-            .to_array()
-            .into_iter()
-            .fold(0.0_f32, f32::max);
+        let mut peak = peak_vec.to_array().into_iter().fold(0.0_f32, f32::max);
 
         for &sample in tail {
             let abs = sample.abs();
