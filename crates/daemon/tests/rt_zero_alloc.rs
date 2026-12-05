@@ -200,7 +200,11 @@ fn dsp_graph_and_fan_out_sinks_zero_heap_allocations() {
         } else {
             "sink-2ch".to_string()
         };
-        bus.device_channel = if idx < 4 { idx as u16 } else { (idx - 4) as u16 };
+        bus.device_channel = if idx < 4 {
+            idx as u16
+        } else {
+            (idx - 4) as u16
+        };
         bus.auto_sync = idx < 4;
     }
     profile.buses[0].routes = vec![RouteConfig::new(InputChannel::DownmixLeft)];
@@ -270,8 +274,7 @@ fn dsp_graph_and_fan_out_sinks_zero_heap_allocations() {
                     graph.apply_config(&next_cfg);
                     recompute_sink_maps(&mut sinks, &next_cfg);
                     let old_cfg = std::mem::replace(&mut current_cfg, next_cfg);
-                    if let Err(Garbage::Config(returned)) =
-                        garbage.retire(Garbage::Config(old_cfg))
+                    if let Err(Garbage::Config(returned)) = garbage.retire(Garbage::Config(old_cfg))
                     {
                         current_cfg = returned;
                     } else {
@@ -322,7 +325,10 @@ fn dsp_graph_and_fan_out_sinks_zero_heap_allocations() {
         drop(item);
         drained += 1;
     }
-    assert!(drained >= 2, "expected retired sink, id, and config in garbage queue");
+    assert!(
+        drained >= 2,
+        "expected retired sink, id, and config in garbage queue"
+    );
     // Silence unused-running warning in stub while verifying Running guard pattern.
     let _flag = AtomicBool::new(true);
 }
