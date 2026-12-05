@@ -1,10 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- WiX v4 MSI Packaging Template for SoundMaster (build with: wix build packaging\windows\soundmaster.wxs -arch x64 -o SoundMaster.msi) -->
+<!-- WiX v4 MSI Packaging Template for SoundMaster (build with: wix build -d ProductVersion=0.1.0.0 packaging\windows\soundmaster.wxs -arch x64 -o SoundMaster.msi) -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?ifndef ProductVersion?>
+    <?define ProductVersion = "0.1.0.0"?> <!-- x-release-please-version -->
+  <?endif?>
+
   <Package
     Name="SoundMaster"
     Manufacturer="SoundMaster Project"
-    Version="0.1.0.0"
+    Version="$(var.ProductVersion)"
     UpgradeCode="9C2E1B46-54A0-4821-B190-5586C0E9D402"
     Scope="perMachine">
 
@@ -12,7 +16,9 @@
     <MediaTemplate EmbedCab="yes" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="SoundMaster" />
+      <Directory Id="INSTALLFOLDER" Name="SoundMaster">
+        <Directory Id="DRIVERFOLDER" Name="driver" />
+      </Directory>
     </StandardDirectory>
 
     <StandardDirectory Id="ProgramMenuFolder">
@@ -21,6 +27,7 @@
 
     <Feature Id="ProductFeature" Title="SoundMaster Virtual Audio Router &amp; DSP" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="DriverComponents" />
       <ComponentRef Id="ApplicationShortcut" />
     </Feature>
 
@@ -51,6 +58,22 @@
         <File Id="SoundMasterUiExe"
               Source="..\..\target\release\soundmaster-ui.exe"
               KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="DriverComponents" Directory="DRIVERFOLDER">
+      <Component Id="SignedVadDriverComponent" Guid="9C2E1B46-54A0-4821-B190-5586C0E9D406">
+        <File Id="VirtualAudioDriverInf"
+              Source="..\..\drivers\mit-signed-vad\VirtualAudioDriver.inf"
+              KeyPath="yes" />
+        <File Id="VirtualAudioDriverSys"
+              Source="..\..\drivers\mit-signed-vad\VirtualAudioDriver.sys" />
+        <File Id="VirtualAudioDriverCat"
+              Source="..\..\drivers\mit-signed-vad\virtualaudiodriver.cat" />
+        <File Id="InstallDriverPs1"
+              Source="..\..\drivers\windows-vad\scripts\install_driver.ps1" />
+        <File Id="UninstallDriverPs1"
+              Source="..\..\drivers\windows-vad\scripts\uninstall_driver.ps1" />
       </Component>
     </ComponentGroup>
 
