@@ -10,6 +10,10 @@ permissions:
   contents: write
   pull-requests: write
 
+concurrency:
+  group: release-please-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release-please:
     name: Manage Version & Release PR
@@ -24,8 +28,18 @@ jobs:
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
-          # Note: To trigger release.yml automatically when release-please creates a tag,
-          # configure a PAT secret named RELEASE_PLEASE_TOKEN with repo + workflow scopes.
-          # Without it, GITHUB_TOKEN still opens Release PRs and creates tags/releases,
-          # and release.yml can be dispatched manually or triggered by pushing a v* tag.
+          # Using PAT secret RELEASE_PLEASE_TOKEN ensures Release PRs trigger CI
+          # and created v* tags automatically trigger release.yml via `on: push: tags`.
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Report release trigger status
+        if: steps.release.outputs.release_created == 'true'
+        env:
+          HAS_PAT: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
+          TAG_NAME: ${{ steps.release.outputs.tag_name }}
+        run: |
+          if [ "$HAS_PAT" = "true" ]; then
+            echo "Release $TAG_NAME created with RELEASE_PLEASE_TOKEN; release.yml will trigger automatically from the tag push."
+          else
+            echo "::warning::Release $TAG_NAME was created with GITHUB_TOKEN (RELEASE_PLEASE_TOKEN secret is empty), so release.yml will not auto-trigger. Dispatch release.yml manually or set RELEASE_PLEASE_TOKEN."
+          fi
