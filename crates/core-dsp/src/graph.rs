@@ -50,6 +50,8 @@ pub struct OutputBusConfig {
     #[serde(default)]
     pub auto_sync: bool,
     #[serde(default)]
+    pub auto_align: bool,
+    #[serde(default)]
     pub calibrated_os_latency_ms: f32,
     #[serde(default)]
     pub exclusive_mode: bool,
@@ -71,6 +73,7 @@ impl Default for OutputBusConfig {
             device_channel: 0,
             active: true,
             auto_sync: false,
+            auto_align: false,
             calibrated_os_latency_ms: 0.0,
             exclusive_mode: false,
         }
@@ -215,7 +218,7 @@ impl OutputBus {
         let shifted_delay =
             cfg.delay_ms.clamp(MIN_DELAY_MS, MAX_DELAY_MS) + global_delay_offset_ms.max(0.0);
         self.base_delay_ms = shifted_delay.clamp(0.0, MAX_DELAY_MS);
-        if !cfg.auto_sync {
+        if !cfg.auto_align {
             self.auto_align_delay_ms = 0.0;
         }
         let effective_delay_ms = (self.base_delay_ms + self.auto_align_delay_ms).clamp(0.0, MAX_DELAY_MS);
