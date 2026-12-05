@@ -101,7 +101,9 @@ fn create_hardened_pipe_server(
 
     // SAFETY: `sa` points to a valid `SECURITY_ATTRIBUTES` whose security descriptor
     // stays alive for the synchronous `CreateNamedPipeW` call inside Tokio.
-    unsafe { opts.create_with_security_attributes_raw(pipe_name, std::ptr::addr_of_mut!(sa).cast()) }
+    unsafe {
+        opts.create_with_security_attributes_raw(pipe_name, std::ptr::addr_of_mut!(sa).cast())
+    }
 }
 
 /// Command handler implemented by the daemon to service IPC requests.
