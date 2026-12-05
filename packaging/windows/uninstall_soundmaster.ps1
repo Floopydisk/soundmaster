@@ -50,12 +50,17 @@ foreach ($dir in @(
 }
 
 if ($RemoveDriver) {
-    Write-Host "[3/4] Removing SoundMaster Virtual Audio driver from Driver Store..." -ForegroundColor Cyan
-    $oemInf = Get-ChildItem "$env:SystemRoot\INF\oem*.inf" -ErrorAction SilentlyContinue |
-        Select-String -Pattern "SoundMasterVAD" -List
-    foreach ($hit in $oemInf) {
-        $leaf = Split-Path -Leaf $hit.Path
-        & pnputil.exe /delete-driver $leaf /uninstall /force
+    Write-Host "[3/4] Removing Virtual Audio Driver from Device Manager & Driver Store..." -ForegroundColor Cyan
+    foreach ($hwid in @("ROOT\VirtualAudioDriver*", "ROOT\SoundMasterVAD*")) {
+        $devs = Get-PnpDevice -InstanceId $hwid -ErrorAction SilentlyContinue
+        foreach ($d in $devs) {
+            & pnputil.exe /remove-device $d.InstanceId
+        }
+    }
+    $drivers = & pnputil.exe /enum-drivers | Out-String
+    $matches = [regex]::Matches($drivers, '(oem\d+\.inf)\s+Original Name:\s+(virtualaudiodriver\.inf|soundmaster_vad\.inf)', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    foreach ($m in $matches) {
+        & pnputil.exe /delete-driver $m.Groups[1].Value /uninstall /force
     }
 } else {
     Write-Host "[3/4] Preserving Driver Store package (pass -RemoveDriver to remove)." -ForegroundColor DarkGray
