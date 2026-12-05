@@ -52,10 +52,6 @@ pub struct DriftController {
     latency_ema_initialized: bool,
     /// Signed frame-slip offset caused by zero-padded underruns or dropped overruns.
     stall_offset_frames: f64,
-    /// Previous `IAudioClock::GetPosition` & QPC timestamp for hardware rate estimation.
-    prev_clock_pos: u64,
-    prev_clock_qpc_100ns: u64,
-    hw_clock_ppm: f64,
     /// Cumulative zero-padded & overrun-dropped frames accounted for.
     total_padded_frames: u64,
     total_dropped_frames: u64,
@@ -99,9 +95,6 @@ impl DriftController {
             smoothed_total_latency_ms: 0.0,
             latency_ema_initialized: false,
             stall_offset_frames: 0.0,
-            prev_clock_pos: 0,
-            prev_clock_qpc_100ns: 0,
-            hw_clock_ppm: 0.0,
             total_padded_frames: 0,
             total_dropped_frames: 0,
         }
@@ -153,9 +146,6 @@ impl DriftController {
         self.smoothed_total_latency_ms = 0.0;
         self.latency_ema_initialized = false;
         self.stall_offset_frames = 0.0;
-        self.prev_clock_pos = 0;
-        self.prev_clock_qpc_100ns = 0;
-        self.hw_clock_ppm = 0.0;
     }
 
     /// Update the PI controller with the current SPSC ring-buffer fill level (in samples)
@@ -207,10 +197,13 @@ impl DriftController {
         self.update_ticks = self.update_ticks.saturating_add(1);
 
         let spsc_frames = spsc_fill_samples as f64 / ch_f64;
+        // In Windows shared-mode WASAPI, `GetStreamLatency()` already encompasses the
+        // audio engine's endpoint buffer period, so take `max(os_padding, stream_latency)`
+        // rather than summing them (which double-counts the OS buffer).
         let os_frames = if timing.valid {
             let stream_frames =
                 f64::from(timing.stream_latency_ms.max(0.0)) * 0.001 * self.sample_rate;
-            f64::from(timing.os_padding_frames) + stream_frames
+            f64::from(timing.os_padding_frames).max(stream_frames)
         } else {
             0.0
         };
@@ -229,8 +222,6 @@ impl DriftController {
             self.smoothed_total_latency_ms = instant_latency_ms;
             self.latency_ema_initialized = true;
         }
-
-        self.update_hw_clock_ppm(timing);
 
         // Account for exact frame slips (padded silence pushes follower ahead, dropped overrun frames
         // leave follower behind), then gently damp as the PI controller absorbs the offset.
@@ -306,35 +297,6 @@ impl DriftController {
         ratio
     }
 
-    /// Estimate hardware crystal drift from `IAudioClock::GetPosition` vs QPC when available.
-    fn update_hw_clock_ppm(&mut self, timing: &OutputTimingSnapshot) {
-        if !timing.valid || timing.clock_frequency == 0 || timing.clock_qpc_100ns == 0 {
-            return;
-        }
-        if self.prev_clock_qpc_100ns > 0
-            && timing.clock_qpc_100ns > self.prev_clock_qpc_100ns
-            && timing.clock_position >= self.prev_clock_pos
-        {
-            let dt_sec =
-                (timing.clock_qpc_100ns - self.prev_clock_qpc_100ns) as f64 / 10_000_000.0;
-            if dt_sec >= 0.05 {
-                let dp = (timing.clock_position - self.prev_clock_pos) as f64;
-                let measured_hz = dp / dt_sec;
-                let ppm = ((measured_hz - timing.clock_frequency as f64)
-                    / timing.clock_frequency as f64)
-                    * 1_000_000.0;
-                if ppm.is_finite() && ppm.abs() < 10_000.0 {
-                    self.hw_clock_ppm = 0.2 * ppm + 0.8 * self.hw_clock_ppm;
-                }
-                self.prev_clock_pos = timing.clock_position;
-                self.prev_clock_qpc_100ns = timing.clock_qpc_100ns;
-            }
-        } else {
-            self.prev_clock_pos = timing.clock_position;
-            self.prev_clock_qpc_100ns = timing.clock_qpc_100ns;
-        }
-    }
-
     /// Current resampling ratio (`1.0` = nominal).
     #[inline]
     #[must_use]
@@ -349,18 +311,11 @@ impl DriftController {
         (self.last_ratio - 1.0) * 1_000_000.0
     }
 
-    /// Measured end-to-end pipeline latency (SPSC + OS padding + stream latency) in ms.
+    /// Measured raw render pipeline latency (SPSC + OS endpoint buffer, without double-counting) in ms.
     #[inline]
     #[must_use]
     pub fn measured_latency_ms(&self) -> f32 {
         self.smoothed_total_latency_ms as f32
-    }
-
-    /// Hardware sample-clock offset estimated from `IAudioClock::GetPosition` vs QPC in ppm.
-    #[inline]
-    #[must_use]
-    pub fn hw_clock_ppm(&self) -> f64 {
-        self.hw_clock_ppm
     }
 
     /// Target watermark in samples.
@@ -502,21 +457,16 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_update_tracks_os_latency_slips_and_hw_clock_ppm() {
+    fn pipeline_update_tracks_os_latency_without_double_counting_and_handles_slips() {
         let mut ctrl = DriftController::from_latency_ms(10.0, 48_000.0, 2);
 
-        // Simulate 10 ms SPSC (480 frames) + 10 ms OS padding (480 frames) + 5 ms stream latency = 25 ms total.
-        // Plus a +100 ppm hardware clock rate on IAudioClock.
-        for i in 0..40 {
-            let qpc = 1_000_000_u64 + (i as u64) * 1_000_000; // 100 ms steps
-            let pos = (i as u64) * 4800 + (i as u64) / 2; // ~+104 ppm above 48000 Hz
+        // Simulate 10 ms SPSC (480 frames) + max(10 ms OS padding, 5 ms stream latency) = 20 ms total
+        // (not 25 ms from double-counting OS padding + stream latency).
+        for _ in 0..40 {
             let timing = OutputTimingSnapshot {
                 os_padding_frames: 480,
                 os_buffer_frames: 960,
                 stream_latency_ms: 5.0,
-                clock_position: pos,
-                clock_frequency: 48_000,
-                clock_qpc_100ns: qpc,
                 zero_padded_frames: 0,
                 valid: true,
             };
@@ -524,14 +474,9 @@ mod tests {
         }
 
         assert!(
-            (ctrl.measured_latency_ms() - 25.0).abs() < 0.5,
-            "expected ~25.0 ms pipeline latency, got {}",
+            (ctrl.measured_latency_ms() - 20.0).abs() < 0.5,
+            "expected ~20.0 ms raw pipeline latency (no double counting), got {}",
             ctrl.measured_latency_ms()
-        );
-        assert!(
-            ctrl.hw_clock_ppm() > 50.0 && ctrl.hw_clock_ppm() < 150.0,
-            "expected hw_clock_ppm near +104 ppm, got {}",
-            ctrl.hw_clock_ppm()
         );
 
         // Feed padded frames and verify slip compensation nudges ratio > 1.0.
@@ -539,9 +484,6 @@ mod tests {
             os_padding_frames: 480,
             os_buffer_frames: 960,
             stream_latency_ms: 5.0,
-            clock_position: 40 * 4800,
-            clock_frequency: 48_000,
-            clock_qpc_100ns: 1_000_000 + 40 * 1_000_000,
             zero_padded_frames: 120,
             valid: true,
         };
