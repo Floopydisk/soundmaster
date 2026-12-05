@@ -41,7 +41,7 @@ flowchart LR
 | `core-dsp` | **None** (`#![forbid(unsafe_code)]`) | Biquad EQ (`biquad.rs`), LR2/LR4/LR8 crossovers (`crossover.rs`), circular delay lines (`delay_line.rs`), cubic Hermite resampler (`resampler.rs`), routing matrix (`matrix.rs`), atomic meters (`metering.rs`), master `DspGraph` (`graph.rs`). |
 | `engine-core` | Tokio IPC (`cfg` gated) | Backend traits (`AudioBackend`, `DeviceEnumerator`, `AudioOutputStream`, `AudioInputStream`, `StreamFactory`), PI drift controller (`clock_sync.rs`), Named Pipe / Unix Socket IPC (`ipc.rs`), TOML/JSON presets (`profile.rs`), lock-free `SharedEngineState` (`ArcSwap`). |
 | `backend-windows` | `windows-rs` (`#[cfg(windows)]`) | `IMMDeviceEnumerator` + `IMMNotificationClient` hot-plug (`enumerator.rs`), MMCSS `"Pro Audio"` RAII guard (`mmcss.rs`), event-driven WASAPI shared/exclusive render (`wasapi_out.rs`), WASAPI loopback capture (`wasapi_cap.rs`), SysVAD virtual endpoint binding (`virtual_dev.rs`). |
-| `backend-linux` | None (Phase 2 stub) | PipeWire / ALSA trait stubs keeping the workspace cross-platform compilable. |
+| `backend-linux` | Native PipeWire (`pipewire` feature, default) + ALSA (`cpal`) fallback + `libc` RT scheduling | PipeWire registry discovery & hot-plug (`Audio/Sink`, `Audio/Source`, default-route & format-change), user-space `soundmaster_virtual` sink & monitor capture with automatic default-sink restoration, native `pw_stream` RT callbacks over SPSC rings, ALSA fallback, and `SCHED_FIFO`/`SCHED_RR` scheduling with graceful degradation. |
 | `daemon` | Platform backend selected via `cfg` | Headless background audio engine service + IPC server. Runs uninterrupted when UI is closed. |
 | `ui-desktop` | `Slint 1.x` (winit + femtovg) + `tray-icon` | Native, sub-30 MB RAM control panel & system tray client (~0% CPU when hidden in tray). |
 
@@ -119,10 +119,12 @@ Manual speaker delay (`0.0 ms – 2000.0 ms` in `delay_line.rs`) is intentionall
 
 ---
 
-## 6. Phase 2: Linux PipeWire / ALSA Integration Plan
+## 6. Linux PipeWire / ALSA Architecture
 
-To enable native Linux support without changing `core-dsp`, `engine-core`, `daemon`, or `ui-desktop`:
-1. Implement `DeviceEnumerator` in `crates/backend-linux` using `pipewire-rs` registry events (`pw_registry`) to enumerate `Audio/Sink` nodes.
-2. Create a native **PipeWire Virtual Sink Node** (`media.class = Audio/Sink`, `node.name = soundmaster_virtual`) directly from user-space — unlike Windows, PipeWire supports user-space virtual soundcards natively with zero kernel driver needed!
-3. Implement `AudioInputStream` (monitoring the virtual sink's capture ports) and `AudioOutputStream` (per-sink `pw_stream` render callbacks) draining/filling the exact same `rtrb` SPSC ring buffers.
-4. Keep Unix Domain Socket IPC (`/tmp/soundmaster-engine.sock`) already built into `engine-core/src/ipc.rs`.
+`backend-linux` automatically prefers **native PipeWire** (`linux-pipewire`, behind the default `pipewire` Cargo feature flag) and falls back cleanly to **ALSA** (`linux-alsa`, via `cpal`) when PipeWire is unavailable or disabled (`--no-default-features` or `SOUNDMASTER_LINUX_BACKEND=alsa`).
+
+Key components:
+1. **PipeWire Registry & Hot-Plug (`pipewire.rs`)**: Enumerates `Audio/Sink` and `Audio/Source` nodes with stable `pw:<node.name>` identifiers, listens to add, remove, `"default"` metadata route changes, and `ParamType::Format` changes, and forwards them to `DeviceChangeListener` -> `SinkManager` + UI auto-refresh.
+2. **Virtual Sink & Monitor Capture (`soundmaster_virtual`)**: Creates a user-space PipeWire `support.null-audio-sink` node (`object.linger = false`), captures its monitor source into the capture SPSC ring, and manages/restores the user's previous default sink via PipeWire `"default"` metadata.
+3. **Native `pw_stream` Real-Time Transport**: One capture `pw_stream` for the virtual-sink monitor and one render `pw_stream` per physical follower output (`DONT_RECONNECT`). Process callbacks only transfer interleaved `f32` samples via preallocated `rtrb` SPSC rings (zero allocations, locks, logging, or IPC) and report negotiated rate/quantum/latency.
+4. **Linux Real-Time Scheduling & Telemetry (`rt_sched.rs`)**: Attempts `SCHED_FIFO` / `SCHED_RR` on DSP and audio-adjacent threads with graceful fallback, tracks callback overruns, XRUNs, capture drops, render underruns, and worst callback duration, and documents `limits.d`, `rtkit`, and PipeWire quantum settings in [LINUX_LATENCY_GUIDE.md](LINUX_LATENCY_GUIDE.md).
