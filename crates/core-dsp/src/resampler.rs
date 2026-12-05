@@ -225,7 +225,7 @@ mod tests {
 
         for ratio in [0.9995, 1.0, 1.0005] {
             let n = r.process_block(&input, &mut output, ratio);
-            assert!(n >= 254 && n <= 258);
+            assert!((254..=258).contains(&n));
             for &s in &output[..n] {
                 assert!((s - 1.0).abs() < 1e-5, "DC drifted to {s} at ratio {ratio}");
             }
