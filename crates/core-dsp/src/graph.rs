@@ -221,7 +221,8 @@ impl OutputBus {
         if !cfg.auto_align {
             self.auto_align_delay_ms = 0.0;
         }
-        let effective_delay_ms = (self.base_delay_ms + self.auto_align_delay_ms).clamp(0.0, MAX_DELAY_MS);
+        let effective_delay_ms =
+            (self.base_delay_ms + self.auto_align_delay_ms).clamp(0.0, MAX_DELAY_MS);
         self.delay.set_delay_ms(effective_delay_ms, sample_rate);
 
         self.mute = cfg.mute;
@@ -426,11 +427,7 @@ fn split_four_mut<T>(slice: &mut [T], i0: usize, i1: usize, i2: usize, i3: usize
     [&mut head0[i0], &mut head1[0], &mut head2[0], &mut tail2[0]]
 }
 
-fn process_four_buses_eq_simd(
-    bank: &mut BiquadBank4,
-    buses: [&mut OutputBus; 4],
-    frames: usize,
-) {
+fn process_four_buses_eq_simd(bank: &mut BiquadBank4, buses: [&mut OutputBus; 4], frames: usize) {
     let [b0, b1, b2, b3] = buses;
     for slot in 0..MAX_EQ_BANDS {
         let active0 = !b0.eq_chain[slot].is_identity();
@@ -838,7 +835,6 @@ fn run_pipeline_sequential(
 }
 
 impl DspGraph {
-
     /// Processed mono mix from the most recent audio block for real-time visualization.
     #[inline]
     #[must_use]
@@ -1439,7 +1435,8 @@ mod tests {
             + c.sub_lfe_gain * 0.6
             + c.sub_center_gain * 0.4
             + c.sub_surround_gain * (0.5 + 0.25 + 0.3 + 0.15);
-        let expected_dl = 0.2 + c.center_downmix * 0.4 + c.surround_downmix * 0.5 + c.rear_downmix * 0.3;
+        let expected_dl =
+            0.2 + c.center_downmix * 0.4 + c.surround_downmix * 0.5 + c.rear_downmix * 0.3;
         assert!((graph.get_output_buffer(4)[0] - expected_sub).abs() < 1e-6);
         assert!((graph.get_output_buffer(5)[0] - expected_dl).abs() < 1e-6);
 
