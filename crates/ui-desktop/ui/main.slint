@@ -60,7 +60,13 @@ export component MainWindow inherits Window {
     // Chrome & connection state
     in property <string> app-version: "0.1.0";
     in property <bool> connected: false;
+    in property <bool> tray-available: true;
+    in property <string> tray-status-note: "Closing the window minimizes SoundMaster to the system tray (~0% CPU) while audio routing continues uninterrupted.";
     in property <string> backend-name: "standalone-preview";
+    in property <string> virtual-sink-status: "Unavailable";
+    in property <string> permission-warning: "";
+    in property <[string]> input-device-names: ["Default Mic / Input"];
+    in property <int> selected-calibration-input: 0;
     in property <string> sample-rate-text: "48 kHz";
     in property <int> sample-rate-index: 1;
     in property <int> buffer-size-index: 1;
@@ -135,6 +141,7 @@ export component MainWindow inherits Window {
     callback load-profile(string);
     callback run-test-tone();
     callback run-acoustic-calibration();
+    callback select-calibration-input(int);
     callback set-intercept(bool);
     callback set-master-gain(float);
     callback set-limiter(bool);
@@ -404,7 +411,7 @@ export component MainWindow inherits Window {
 
                     TitlebarButton {
                         icon: @image-url("../../assets/icons/close.svg");
-                        label: "Minimize to tray";
+                        label: root.tray-available ? "Minimize to tray" : "Close UI (daemon keeps running)";
                         danger: true;
                         clicked => { root.close(); }
                     }
@@ -538,6 +545,7 @@ export component MainWindow inherits Window {
                         width: parent.width;
                         height: parent.height;
                         connected: root.connected;
+                        backend-name: root.backend-name;
                         profile-name: root.profile-name;
                         sample-rate-text: root.sample-rate-text;
                         sample-rate-index: root.sample-rate-index;
@@ -595,6 +603,10 @@ export component MainWindow inherits Window {
                         backend-name: root.backend-name;
                         sample-rate-text: root.sample-rate-text;
                         negotiated-latency-text: root.negotiated-latency-text;
+                        virtual-sink-status: root.virtual-sink-status;
+                        permission-warning: root.permission-warning;
+                        input-device-names: root.input-device-names;
+                        selected-calibration-input: root.selected-calibration-input;
                         realtime-active: root.realtime-active;
                         realtime-policy: root.realtime-policy;
                         scheduling-warning: root.scheduling-warning;
@@ -621,6 +633,7 @@ export component MainWindow inherits Window {
                         refresh-devices => { root.refresh-devices(); }
                         run-test-tone => { root.run-test-tone(); }
                         run-acoustic-calibration => { root.run-acoustic-calibration(); }
+                        select-calibration-input(i) => { root.select-calibration-input(i); }
                         set-intercept(e) => { root.set-intercept(e); }
                         reconnect => { root.reconnect(); }
                     }
@@ -646,7 +659,10 @@ export component MainWindow inherits Window {
                         width: parent.width;
                         height: parent.height;
                         connected: root.connected;
+                        tray-available: root.tray-available;
+                        tray-status-note: root.tray-status-note;
                         backend-name: root.backend-name;
+                        virtual-sink-status: root.virtual-sink-status;
                         sample-rate-text: root.sample-rate-text;
                         negotiated-latency-text: root.negotiated-latency-text;
                         realtime-active: root.realtime-active;

@@ -1,13 +1,17 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { BusStripData, DeviceEntry } from "types.slint";
-import { GlassPanel, PillButton, RingBar, StatusBadge, SurfaceCard } from "widgets.slint";
+import { DarkSelect, GlassPanel, PillButton, RingBar, StatusBadge, SurfaceCard } from "widgets.slint";
 
 export component DevicesView inherits ScrollView {
     in property <bool> connected;
     in property <string> backend-name;
     in property <string> sample-rate-text;
     in property <string> negotiated-latency-text;
+    in property <string> virtual-sink-status;
+    in property <string> permission-warning;
+    in property <[string]> input-device-names;
+    in property <int> selected-calibration-input: 0;
     in property <bool> realtime-active;
     in property <string> realtime-policy;
     in property <string> scheduling-warning;
@@ -35,6 +39,7 @@ export component DevicesView inherits ScrollView {
     callback refresh-devices();
     callback run-test-tone();
     callback run-acoustic-calibration();
+    callback select-calibration-input(int);
     callback set-intercept(bool);
     callback reconnect();
 
@@ -101,7 +106,9 @@ export component DevicesView inherits ScrollView {
                     alignment: end;
 
                     if root.capture-mode == "virtual-intercept" : PillButton {
-                        text: root.intercepting-default ? "Release System Default" : "Intercept System Default";
+                        text: root.backend-name == "linux-pipewire" ?
+                            (root.intercepting-default ? "Restore PipeWire Default" : "Route PipeWire Default") :
+                            (root.intercepting-default ? "Release System Default" : "Intercept System Default");
                         active: root.intercepting-default;
                         tone: "accent";
                         enabled: root.connected;
@@ -116,8 +123,17 @@ export component DevicesView inherits ScrollView {
                         clicked => { root.run-test-tone(); }
                     }
 
+                    DarkSelect {
+                        width: 190px;
+                        height: 30px;
+                        model: root.input-device-names;
+                        current-index: root.selected-calibration-input;
+                        placeholder: "Calibration input...";
+                        selected(idx) => { root.select-calibration-input(idx); }
+                    }
+
                     PillButton {
-                        text: root.calibration-active ? "Cancel Calibration" : "Calibrate Latency (Mic)";
+                        text: root.calibration-active ? "Cancel Calibration" : "Calibrate Latency";
                         active: root.calibration-active;
                         tone: "accent";
                         enabled: root.connected && (!root.test-tone-active || root.calibration-active);
@@ -134,9 +150,9 @@ export component DevicesView inherits ScrollView {
                     horizontal-stretch: 1.5;
                     card-padding: 10px;
                     card-spacing: 4px;
-                    Text { text: "CAPTURE ENDPOINT"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+                    Text { text: "VIRTUAL SINK & CAPTURE"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
                     Text {
-                        text: root.capture-device-name + " (" + root.capture-mode + ")";
+                        text: root.virtual-sink-status;
                         font-size: 12px;
                         font-weight: 600;
                         color: Theme.text;
@@ -186,7 +202,9 @@ export component DevicesView inherits ScrollView {
                     padding-left: 12px;
                     padding-right: 12px;
                     Text {
-                        text: "System default audio is routed into SoundMaster · '" + root.previous-default-device + "' will be restored automatically on stop.";
+                        text: root.backend-name == "linux-pipewire" ?
+                            ("PipeWire default sink routed to soundmaster_virtual · '" + root.previous-default-device + "' will be restored automatically on stop.") :
+                            ("System default audio is routed into SoundMaster · '" + root.previous-default-device + "' will be restored automatically on stop.");
                         font-size: 11.5px;
                         color: #9EEBD0;
                         vertical-alignment: center;
@@ -276,6 +294,24 @@ export component DevicesView inherits ScrollView {
                         font-weight: 600;
                         color: (root.xruns > 0 || root.callback-overruns > 0) ? Theme.warn : Theme.text-secondary;
                         overflow: elide;
+                    }
+                }
+            }
+
+            if root.permission-warning != "" : Rectangle {
+                min-height: 32px;
+                border-radius: 8px;
+                background: #2C1D10;
+                border-width: 1px;
+                border-color: #E08A3E88;
+
+                HorizontalLayout {
+                    padding: 8px;
+                    Text {
+                        text: "PipeWire / audio permission advisory: " + root.permission-warning;
+                        font-size: 11.5px;
+                        color: #F4B16E;
+                        wrap: word-wrap;
                     }
                 }
             }

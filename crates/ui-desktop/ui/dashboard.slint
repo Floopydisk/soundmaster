@@ -161,7 +161,7 @@ export component DashboardView inherits ScrollView {
                     alignment: end;
 
                     if root.capture-mode == "virtual-intercept" : PillButton {
-                        text: root.intercepting-default ? "Release Windows Default" : "Intercept Windows Default";
+                        text: root.intercepting-default ? "Release System Default" : "Intercept System Default";
                         active: root.intercepting-default;
                         tone: "accent";
                         enabled: root.connected;
@@ -209,7 +209,7 @@ export component DashboardView inherits ScrollView {
             }
 
             if root.intercepting-default && root.previous-default-device != "" : Text {
-                text: "Windows default audio is routed into SoundMaster · '" + root.previous-default-device + "' will be restored automatically on stop.";
+                text: "System default audio is routed into SoundMaster · '" + root.previous-default-device + "' will be restored automatically on stop.";
                 font-size: 12px;
                 color: #8AC6E0;
                 wrap: word-wrap;

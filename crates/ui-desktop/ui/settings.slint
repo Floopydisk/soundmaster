@@ -4,7 +4,10 @@ import { DarkSelect, GlassPanel, PillButton, StatusBadge, SurfaceCard } from "wi
 
 export component SettingsView inherits ScrollView {
     in property <bool> connected;
+    in property <bool> tray-available: true;
+    in property <string> tray-status-note;
     in property <string> backend-name;
+    in property <string> virtual-sink-status;
     in property <string> sample-rate-text;
     in property <string> negotiated-latency-text;
     in property <bool> realtime-active;
@@ -208,9 +211,17 @@ export component SettingsView inherits ScrollView {
             }
 
             Text {
-                text: "Closing the window minimizes SoundMaster to the system tray (~0% CPU) while audio routing continues uninterrupted.";
+                text: "Virtual sink: " + root.virtual-sink-status;
+                font-family: Theme.font-mono;
                 font-size: 11.5px;
-                color: Theme.text-muted;
+                color: Theme.text-secondary;
+            }
+
+            Text {
+                text: root.tray-status-note;
+                font-size: 11.5px;
+                color: root.tray-available ? Theme.text-muted : Theme.warn;
+                wrap: word-wrap;
             }
         }
     }

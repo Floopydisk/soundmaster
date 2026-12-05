@@ -20,6 +20,7 @@ import {
 component ChannelCard inherits Rectangle {
     in property <BusStripData> bus;
     in property <int> bus-count: 3;
+    in property <string> backend-name: "";
     in property <[DeviceEntry]> devices;
     in property <[string]> device-names;
 
@@ -847,7 +848,8 @@ component ChannelCard inherits Rectangle {
             HorizontalLayout {
                 alignment: space-between;
                 Text {
-                    text: "WASAPI Exclusive";
+                    text: root.backend-name == "linux-pipewire" || root.backend-name == "linux-alsa" ?
+                        "Direct / Exclusive" : "WASAPI Exclusive";
                     font-size: 10.5px;
                     font-weight: 600;
                     color: root.bus.exclusive-mode ? Theme.warn : Theme.text-secondary;
@@ -914,6 +916,7 @@ component ChannelCard inherits Rectangle {
 
 export component MixerView inherits VerticalLayout {
     in property <bool> connected;
+    in property <string> backend-name: "";
     in property <string> profile-name;
     in property <string> sample-rate-text;
     in property <int> sample-rate-index: 1;
@@ -1138,6 +1141,7 @@ export component MixerView inherits VerticalLayout {
                     height: sv.visible-height;
                     bus: bus;
                     bus-count: root.bus-count;
+                    backend-name: root.backend-name;
                     devices: root.devices;
                     device-names: root.device-names;
                     device-changed(b, dev, ch) => { root.set-bus-device(b, dev, ch); }
