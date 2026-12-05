@@ -32,6 +32,7 @@ component ChannelCard inherits Rectangle {
     callback crossover-changed(int, int, float);
     callback route-toggled(int, bool);
     callback auto-sync-toggled(bool);
+    callback auto-align-toggled(bool);
     callback exclusive-mode-toggled(bool);
     callback open-eq(int);
     callback rename-channel(string);
@@ -525,7 +526,7 @@ component ChannelCard inherits Rectangle {
                         vertical-alignment: center;
                     }
 
-                    if root.bus.auto-sync && root.bus.auto-align-delay-ms > 0.1 : Text {
+                    if root.bus.auto-align && root.bus.auto-align-delay-ms > 0.1 : Text {
                         text: "+" + (Math.round(root.bus.auto-align-delay-ms * 10.0) / 10.0) + "ms";
                         font-family: Theme.font-mono;
                         font-size: 9.5px;
@@ -816,7 +817,7 @@ component ChannelCard inherits Rectangle {
             HorizontalLayout {
                 alignment: space-between;
                 Text {
-                    text: "Auto-Sync (Drift-Lock)";
+                    text: "Clock Drift-Lock";
                     font-size: 10.5px;
                     font-weight: 600;
                     color: root.bus.auto-sync ? Theme.text : Theme.text-secondary;
@@ -825,6 +826,21 @@ component ChannelCard inherits Rectangle {
                 ToggleSwitch {
                     checked: root.bus.auto-sync;
                     toggled(val) => { root.auto-sync-toggled(val); }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Latency Auto-Align";
+                    font-size: 10.5px;
+                    font-weight: 600;
+                    color: root.bus.auto-align ? Theme.accent-bright : Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+                ToggleSwitch {
+                    checked: root.bus.auto-align;
+                    toggled(val) => { root.auto-align-toggled(val); }
                 }
             }
 
@@ -871,12 +887,12 @@ component ChannelCard inherits Rectangle {
                     color: Theme.text-secondary;
                 }
                 Text {
-                    text: root.bus.auto-sync && root.bus.auto-align-delay-ms > 0.1 ?
+                    text: root.bus.auto-align && root.bus.auto-align-delay-ms > 0.1 ?
                         ("Trim: +" + (Math.round(root.bus.auto-align-delay-ms * 10.0) / 10.0) + " ms") :
                         (root.bus.dropped-frames > 0 ? ("Drop: " + root.bus.dropped-frames) : "Trim: 0.0 ms");
                     font-family: Theme.font-mono;
                     font-size: 10px;
-                    color: root.bus.auto-sync && root.bus.auto-align-delay-ms > 0.1 ? Theme.accent : Theme.text-dim;
+                    color: root.bus.auto-align && root.bus.auto-align-delay-ms > 0.1 ? Theme.accent : Theme.text-dim;
                 }
             }
 
@@ -928,6 +944,7 @@ export component MixerView inherits VerticalLayout {
     callback set-crossover(int, int, int, float);
     callback set-route(int, int, bool);
     callback set-auto-sync(int, bool);
+    callback set-auto-align(int, bool);
     callback set-exclusive-mode(int, bool);
     callback open-eq(int);
     callback set-master-gain(float);
@@ -1132,6 +1149,7 @@ export component MixerView inherits VerticalLayout {
                     crossover-changed(m, o, f) => { root.set-crossover(idx, m, o, f); }
                     route-toggled(src, active) => { root.set-route(idx, src, active); }
                     auto-sync-toggled(en) => { root.set-auto-sync(idx, en); }
+                    auto-align-toggled(en) => { root.set-auto-align(idx, en); }
                     exclusive-mode-toggled(en) => { root.set-exclusive-mode(idx, en); }
                     open-eq(b) => { root.open-eq(b); }
                     rename-channel(new-name) => { root.rename-bus(idx, new-name); }
