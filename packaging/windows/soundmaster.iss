@@ -2,7 +2,7 @@
 ; Compile with: iscc.exe /DMyAppVersion=0.1.0 packaging\windows\soundmaster.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.1" ; x-release-please-version
+  #define MyAppVersion "0.1.2" ; x-release-please-version
 #endif
 
 #define MyAppName "SoundMaster"
