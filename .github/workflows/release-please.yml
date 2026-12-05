@@ -19,11 +19,12 @@ jobs:
     name: Manage Version & Release PR
     runs-on: ubuntu-latest
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
+      release_created: ${{ steps.resolve.outputs.release_created }}
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
     steps:
       - name: Run release-please
         id: release
+        continue-on-error: true
         uses: googleapis/release-please-action@v4
         with:
           config-file: release-please-config.json
@@ -32,6 +33,39 @@ jobs:
           # Downstream installer builds are invoked directly via workflow_call below
           # so release assets are always built and attached reliably.
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Resolve release outputs (recover transient post-release API reset)
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          RELEASE_OUTCOME: ${{ steps.release.outcome }}
+          RELEASE_CREATED: ${{ steps.release.outputs.release_created }}
+          TAG_NAME: ${{ steps.release.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_OUTCOME" = "success" ]; then
+            echo "release_created=$RELEASE_CREATED" >> "$GITHUB_OUTPUT"
+            echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "::warning::release-please exited with failure; checking if a release was already created for commit $GITHUB_SHA before a transient socket reset..."
+          RELEASE_JSON="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" 2>/dev/null || true)"
+          LATEST_TAG="$(printf '%s' "$RELEASE_JSON" | jq -r '.tag_name // empty')"
+          ASSET_COUNT="$(printf '%s' "$RELEASE_JSON" | jq -r '(.assets // []) | length')"
+
+          if [ -n "$LATEST_TAG" ]; then
+            TAG_SHA="$(gh api "repos/$GITHUB_REPOSITORY/commits/$LATEST_TAG" --jq '.sha' 2>/dev/null || true)"
+            if [ "$TAG_SHA" = "$GITHUB_SHA" ] && [ "$ASSET_COUNT" = "0" ]; then
+              echo "::notice::Recovered release $LATEST_TAG created on $GITHUB_SHA despite post-release API error; proceeding to build and attach installers."
+              echo "release_created=true" >> "$GITHUB_OUTPUT"
+              echo "tag_name=$LATEST_TAG" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "::error::release-please failed before creating a release for $GITHUB_SHA."
+          exit 1
 
   build-and-publish:
     name: Build & Attach Release Installers
