@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-    Cleanly removes the SoundMaster Virtual Audio Device (`ROOT\SoundMasterVAD`)
-    and deletes its driver package from the Windows Driver Store.
+    Cleanly removes the bundled Virtual Audio Driver (`ROOT\VirtualAudioDriver` /
+    `ROOT\SoundMasterVAD`) and deletes its driver package(s) from the Windows Driver Store.
 #>
 [CmdletBinding()]
 param()
@@ -16,21 +16,27 @@ if (-not $isAdmin) {
     throw "Driver uninstallation requires an Administrator PowerShell prompt."
 }
 
-$dev = Get-PnpDevice -InstanceId "ROOT\SoundMasterVAD*" -ErrorAction SilentlyContinue
-if ($dev) {
-    foreach ($d in $dev) {
-        Write-Host "Removing device $($d.InstanceId)..." -ForegroundColor Cyan
-        & pnputil.exe /remove-device $d.InstanceId
+foreach ($hwid in @("ROOT\VirtualAudioDriver*", "ROOT\SoundMasterVAD*")) {
+    $devs = Get-PnpDevice -InstanceId $hwid -ErrorAction SilentlyContinue
+    if ($devs) {
+        foreach ($d in $devs) {
+            Write-Host "Removing device $($d.InstanceId)..." -ForegroundColor Cyan
+            & pnputil.exe /remove-device $d.InstanceId
+        }
     }
 }
 
 $drivers = & pnputil.exe /enum-drivers | Out-String
-if ($drivers -match '(oem\d+\.inf)\s+Original Name:\s+soundmaster_vad\.inf') {
-    $oemInf = $Matches[1]
-    Write-Host "Deleting driver store package $oemInf..." -ForegroundColor Cyan
-    & pnputil.exe /delete-driver $oemInf /uninstall /force
+$matches = [regex]::Matches($drivers, '(oem\d+\.inf)\s+Original Name:\s+(virtualaudiodriver\.inf|soundmaster_vad\.inf)', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+if ($matches.Count -gt 0) {
+    foreach ($m in $matches) {
+        $oemInf = $m.Groups[1].Value
+        $origName = $m.Groups[2].Value
+        Write-Host "Deleting driver store package $oemInf ($origName)..." -ForegroundColor Cyan
+        & pnputil.exe /delete-driver $oemInf /uninstall /force
+    }
 } else {
-    Write-Host "No soundmaster_vad.inf package found in Driver Store." -ForegroundColor Yellow
+    Write-Host "No VirtualAudioDriver.inf or soundmaster_vad.inf package found in Driver Store." -ForegroundColor Yellow
 }
 
 Write-Host "Uninstall complete." -ForegroundColor Green
