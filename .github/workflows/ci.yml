@@ -178,17 +178,20 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
-          if (-not $iscc) {
+          $isccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if ($isccCmd) {
+            $isccPath = $isccCmd.Source
+          } else {
             $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-            if (Test-Path $defaultPath) {
-              $iscc = Get-Item $defaultPath
-            } else {
+            if (-not (Test-Path $defaultPath)) {
               choco install innosetup -y --no-progress
-              $iscc = Get-Item $defaultPath
             }
+            $isccPath = $defaultPath
           }
-          & $iscc.FullName "/DMyAppVersion=${{ steps.meta.outputs.version }}" packaging\windows\soundmaster.iss
+          if (-not (Test-Path $isccPath)) {
+            throw "ISCC.exe not found at '$isccPath'"
+          }
+          & $isccPath "/DMyAppVersion=${{ steps.meta.outputs.version }}" packaging\windows\soundmaster.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
       - name: Upload Windows CI artifacts
