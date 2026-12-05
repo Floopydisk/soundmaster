@@ -29,9 +29,12 @@ pub struct OutputBusProfile {
     pub mute: bool,
     pub solo: bool,
     pub phase_invert: bool,
-    /// Enable per-channel drift-lock resampling & cross-output alignment (opt-in to save CPU).
+    /// Enable per-channel clock drift-lock resampling (opt-in to save CPU).
     #[serde(default)]
     pub auto_sync: bool,
+    /// Enable automatic cross-output latency alignment (adds delay to faster outputs to match slower ones).
+    #[serde(default)]
+    pub auto_align: bool,
     /// Baseline OS/wireless latency measured by Acoustic Calibration Mode (ms).
     #[serde(default)]
     pub calibrated_os_latency_ms: f32,
@@ -142,6 +145,7 @@ impl EngineProfile {
                     solo: false,
                     phase_invert: false,
                     auto_sync: false,
+                    auto_align: false,
                     calibrated_os_latency_ms: 0.0,
                     exclusive_mode: false,
                 },
@@ -161,6 +165,7 @@ impl EngineProfile {
                     solo: false,
                     phase_invert: false,
                     auto_sync: false,
+                    auto_align: false,
                     calibrated_os_latency_ms: 0.0,
                     exclusive_mode: false,
                 },
@@ -180,6 +185,7 @@ impl EngineProfile {
                     solo: false,
                     phase_invert: false,
                     auto_sync: false,
+                    auto_align: false,
                     calibrated_os_latency_ms: 0.0,
                     exclusive_mode: false,
                 },
@@ -240,6 +246,7 @@ impl EngineProfile {
                 device_channel: b.device_channel,
                 active: active_flags[i],
                 auto_sync: b.auto_sync,
+                auto_align: b.auto_align,
                 calibrated_os_latency_ms: b.calibrated_os_latency_ms,
                 exclusive_mode: b.exclusive_mode,
             })
@@ -560,5 +567,24 @@ mod tests {
         assert!(parsed.buses.iter().all(|b| !b.exclusive_mode));
         let cfg = parsed.to_dsp_config(2);
         assert!(cfg.buses.iter().all(|b| !b.exclusive_mode));
+    }
+
+    #[test]
+    fn old_toml_profile_without_auto_align_loads_with_false() {
+        let mut p = EngineProfile::default_profile();
+        p.buses[0].device_id = "dac-1".to_string();
+        p.buses[0].auto_align = true;
+        let toml_full = p.to_toml_string().expect("serialize");
+        let old_toml: String = toml_full
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("auto_align"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!old_toml.contains("auto_align"));
+
+        let parsed = EngineProfile::from_toml_str(&old_toml).expect("parse legacy TOML");
+        assert!(parsed.buses.iter().all(|b| !b.auto_align));
+        let cfg = parsed.to_dsp_config(2);
+        assert!(cfg.buses.iter().all(|b| !b.auto_align));
     }
 }
