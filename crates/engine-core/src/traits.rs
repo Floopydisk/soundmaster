@@ -90,8 +90,8 @@ pub trait AudioBackend: Send + Sync {
     fn name(&self) -> &str;
 }
 
-/// Hardware render buffer & OS audio clock telemetry snapshot reported by an
-/// [`AudioOutputStream`] for pipeline-wide drift-lock & latency measurement.
+/// Hardware render buffer telemetry snapshot reported by an [`AudioOutputStream`]
+/// for pipeline-wide drift-lock & raw latency measurement.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct OutputTimingSnapshot {
     /// Queued frames currently buffered inside the OS render endpoint (`GetCurrentPadding`).
@@ -100,15 +100,9 @@ pub struct OutputTimingSnapshot {
     pub os_buffer_frames: u32,
     /// Endpoint stream latency reported by the OS in milliseconds (`GetStreamLatency`).
     pub stream_latency_ms: f32,
-    /// Raw hardware stream position from `IAudioClock::GetPosition`.
-    pub clock_position: u64,
-    /// Raw hardware clock tick frequency from `IAudioClock::GetFrequency`.
-    pub clock_frequency: u64,
-    /// QPC timestamp in 100-ns units paired with `clock_position`.
-    pub clock_qpc_100ns: u64,
     /// Cumulative zero-padded frames inserted on render underruns.
     pub zero_padded_frames: u64,
-    /// True once the render thread has populated valid OS buffer/clock data.
+    /// True once the render thread has populated valid OS buffer data.
     pub valid: bool,
 }
 
@@ -325,6 +319,10 @@ pub enum IpcCommand {
         delay_ms: f32,
     },
     SetAutoSync {
+        bus_index: usize,
+        enabled: bool,
+    },
+    SetAutoAlign {
         bus_index: usize,
         enabled: bool,
     },
