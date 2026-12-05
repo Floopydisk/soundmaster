@@ -1,0 +1,19 @@
+[Unit]
+Description=SoundMaster Audio Engine
+Documentation=https://github.com/soundmaster/soundmaster
+After=pipewire.service pipewire-pulse.service wireplumber.service sound.target
+Wants=pipewire.service wireplumber.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/soundmaster-daemon
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=info
+LimitMEMLOCK=infinity
+LimitRTPRIO=95
+LimitNICE=-19
+
+[Install]
+WantedBy=default.target

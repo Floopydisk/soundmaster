@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=SoundMaster
+GenericName=Virtual Audio Router & DSP
+Comment=Low-latency PipeWire virtual soundcard router, parametric EQ, crossover, and multi-output alignment
+Exec=soundmaster-ui
+Icon=soundmaster
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;Settings;
+Keywords=audio;pipewire;equalizer;dsp;crossover;router;sound;
+StartupNotify=true
+StartupWMClass=soundmaster-ui
