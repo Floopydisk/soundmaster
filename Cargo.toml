@@ -20,7 +20,7 @@ rust-version = "1.75"
 core-dsp = { path = "crates/core-dsp" }
 engine-core = { path = "crates/engine-core" }
 backend-windows = { path = "crates/backend-windows" }
-backend-linux = { path = "crates/backend-linux" }
+backend-linux = { path = "crates/backend-linux", default-features = false }
 wide = "0.7"
 
 # Lock-free / real-time primitives
