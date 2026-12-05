@@ -101,10 +101,10 @@ jobs:
           }
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D clippy::all -W clippy::pedantic
+        run: cargo clippy --workspace --all-targets -- -D clippy::all -W clippy::pedantic
 
       - name: Run unit & integration tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace
 
   build-release:
     name: Release Build & Installer Check (${{ matrix.os }})
@@ -155,7 +155,7 @@ jobs:
           }
 
       - name: Build release binaries
-        run: cargo build --release --workspace --locked
+        run: cargo build --release --workspace
 
       - name: Compile Inno Setup installer (Windows)
         if: runner.os == 'Windows'

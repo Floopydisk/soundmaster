@@ -99,7 +99,7 @@ try {
         throw "cargo update --workspace failed with exit code $LASTEXITCODE"
     }
     if ($Tag) {
-        & git add Cargo.toml Cargo.lock .release-please-manifest.json packaging/windows/soundmaster.iss packaging/windows/soundmaster.wxs
+        & git add Cargo.toml .release-please-manifest.json packaging/windows/soundmaster.iss packaging/windows/soundmaster.wxs
         & git commit -m "chore(release): v$next"
         & git tag -a "v$next" -m "Release v$next"
         Write-Host "Created commit and tag v$next. Push with: git push origin main --follow-tags" -ForegroundColor Green
