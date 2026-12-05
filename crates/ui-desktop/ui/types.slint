@@ -50,8 +50,9 @@ export struct BusStripData {
     mini-eq-curve: string,
     mini-eq-fill: string,
     mini-eq-nodes: [MiniEqNode],
-    // Phase 5: per-channel Auto-Sync & Drift-Lock telemetry
+    // Phase 5: per-channel Clock Drift-Lock & Latency Auto-Align telemetry
     auto-sync: bool,
+    auto-align: bool,
     measured-latency-ms: float,
     auto-align-delay-ms: float,
     sync-locked: bool,
