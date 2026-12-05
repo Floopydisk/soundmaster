@@ -184,6 +184,7 @@ export component SettingsView inherits ScrollView {
 }
 
 export component AboutView inherits VerticalLayout {
+    in property <string> app-version: "0.1.0";
     in property <string> backend-name;
     in property <string> sample-rate-text;
 
@@ -220,7 +221,7 @@ export component AboutView inherits VerticalLayout {
                     color: Theme.text-secondary;
                 }
                 Text {
-                    text: "v0.1.0 · Backend: " + root.backend-name + " · " + root.sample-rate-text + " · 32-bit float";
+                    text: "v" + root.app-version + " · Backend: " + root.backend-name + " · " + root.sample-rate-text + " · 32-bit float";
                     font-family: Theme.font-mono;
                     font-size: 11.5px;
                     color: Theme.accent-bright;
