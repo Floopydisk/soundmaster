@@ -58,6 +58,7 @@ export component MainWindow inherits Window {
     }
 
     // Chrome & connection state
+    in property <string> app-version: "0.1.0";
     in property <bool> connected: false;
     in property <string> backend-name: "standalone-preview";
     in property <string> sample-rate-text: "48 kHz";
@@ -114,6 +115,7 @@ export component MainWindow inherits Window {
     in property <int> selected-eq-band: 0;
 
     // Callbacks
+    callback minimize-window();
     callback refresh-devices();
     callback reconnect();
     callback quit-app();
@@ -378,7 +380,7 @@ export component MainWindow inherits Window {
                     TitlebarButton {
                         icon: @image-url("../../assets/icons/minimize.svg");
                         label: "Minimize";
-                        clicked => { root.minimized = true; }
+                        clicked => { root.minimize-window(); }
                     }
 
                     TitlebarButton {
@@ -641,6 +643,7 @@ export component MainWindow inherits Window {
                     if root.active-view == 5 : AboutView {
                         width: parent.width;
                         height: parent.height;
+                        app-version: root.app-version;
                         backend-name: root.backend-name;
                         sample-rate-text: root.sample-rate-text;
                     }
