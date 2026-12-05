@@ -9,7 +9,6 @@ on:
 permissions:
   contents: write
   pull-requests: write
-  actions: write
 
 jobs:
   release-please:
@@ -25,13 +24,8 @@ jobs:
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
-          # Use GITHUB_TOKEN so the permissions declared above apply.
-          # Tags created with GITHUB_TOKEN do not trigger release.yml, so dispatch it explicitly below.
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Dispatch release build
-        if: steps.release.outputs.release_created == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ steps.release.outputs.tag_name }}
-        run: gh workflow run release.yml --ref "$TAG_NAME" --field version="$TAG_NAME"
+          # Note: To trigger release.yml automatically when release-please creates a tag,
+          # configure a PAT secret named RELEASE_PLEASE_TOKEN with repo + workflow scopes.
+          # Without it, GITHUB_TOKEN still opens Release PRs and creates tags/releases,
+          # and release.yml can be dispatched manually or triggered by pushing a v* tag.
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
