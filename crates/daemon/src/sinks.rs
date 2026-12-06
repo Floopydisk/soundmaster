@@ -16,7 +16,17 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Initial backoff delay before recreating a failed output stream.
+const INITIAL_RECOVERY_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Maximum bounded backoff delay when an output stream repeatedly fails.
+const MAX_RECOVERY_BACKOFF: Duration = Duration::from_secs(4);
+
+/// If a recreated stream runs stably for at least this long before failing again,
+/// reset its exponential backoff counter so single transient glitches recover quickly.
+const HEALTHY_RESET_WINDOW: Duration = Duration::from_secs(5);
 
 /// Lock-free counters updated by the DSP thread on every audio block so control/IPC
 /// queries (`GetStatus`, startup connectivity self-test) can verify live audio flow.
@@ -30,6 +40,8 @@ pub struct SinkHealthCounters {
     pub worst_render_callback_us: AtomicU64,
     pub negotiated_render_quantum: AtomicU32,
     pub negotiated_render_sample_rate: AtomicU32,
+    /// Worst measured end-to-end render pipeline latency (SPSC + OS buffer) across active sinks, in µs.
+    pub max_pipeline_latency_us: AtomicU32,
 }
 
 /// Maximum number of channels supported per output hardware device.
@@ -174,10 +186,12 @@ pub enum SinkCommand {
 }
 
 /// Events waking the background [`SinkManager`] thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManagerEvent {
     RoutingChanged,
     DevicesChanged,
+    /// Non-RT notification that an active output stream hit a fatal error or unexpected disconnect.
+    StreamFailed(String),
     Shutdown,
 }
 
@@ -422,6 +436,7 @@ pub fn fan_out_sinks(
     let mut worst_cb_us = 0u64;
     let mut negotiated_quantum = 0u32;
     let mut negotiated_rate = 0u32;
+    let mut max_pipeline_latency_ms = 0.0_f32;
     for sink in sinks.iter_mut() {
         rendered_sum = rendered_sum.saturating_add(sink.stream.rendered_frames());
         xruns_sum = xruns_sum.saturating_add(sink.stream.xrun_count());
@@ -545,6 +560,9 @@ pub fn fan_out_sinks(
             0.0
         };
         let sink_sync_locked = any_synced && sink.drift_ctrl.is_stable();
+        if sink.measured_latency_ms > 0.0 {
+            max_pipeline_latency_ms = max_pipeline_latency_ms.max(sink.measured_latency_ms);
+        }
         let underruns = sink.stream.underrun_count();
         underruns_sum = underruns_sum.saturating_add(underruns);
         let total_dropped = zero_padded.saturating_add(sink.overrun_dropped_frames);
@@ -610,6 +628,16 @@ pub fn fan_out_sinks(
             .negotiated_render_sample_rate
             .store(negotiated_rate, Ordering::Relaxed);
     }
+    let pipeline_latency_us = if sinks.is_empty() || max_pipeline_latency_ms <= 0.0 {
+        0
+    } else {
+        (f64::from(max_pipeline_latency_ms) * 1000.0)
+            .round()
+            .clamp(0.0, f64::from(u32::MAX)) as u32
+    };
+    health
+        .max_pipeline_latency_us
+        .store(pipeline_latency_us, Ordering::Relaxed);
 
     // Publish meter-only telemetry for buses not currently mapped to any active sink.
     for (bus_idx, _bcfg) in current_cfg
@@ -653,6 +681,14 @@ pub struct SinkManagerConfig {
     pub captured_device_id: Option<String>,
 }
 
+/// Per-device failure recovery state used for bounded exponential backoff.
+#[derive(Debug, Clone)]
+struct RecoveryState {
+    attempts: u32,
+    next_retry_at: Option<Instant>,
+    last_attached_at: Option<Instant>,
+}
+
 /// Background controller managing physical output streams at runtime and reclaiming
 /// retired real-time resources off the audio thread.
 pub struct SinkManager<B> {
@@ -665,6 +701,10 @@ pub struct SinkManager<B> {
     event_rx: mpsc::Receiver<ManagerEvent>,
     /// Tracks `(channels, exclusive_mode)` currently opened per device ID.
     active_devices: HashMap<String, (usize, bool)>,
+    /// Tracks stream-failure recovery backoff per device ID.
+    recovery_states: HashMap<String, RecoveryState>,
+    initial_backoff: Duration,
+    max_backoff: Duration,
 }
 
 impl<B> SinkManager<B>
@@ -690,7 +730,83 @@ where
             garbage_rx,
             event_rx,
             active_devices: HashMap::new(),
+            recovery_states: HashMap::new(),
+            initial_backoff: INITIAL_RECOVERY_BACKOFF,
+            max_backoff: MAX_RECOVERY_BACKOFF,
         }
+    }
+
+    #[cfg(test)]
+    fn with_backoff_bounds(mut self, initial: Duration, max: Duration) -> Self {
+        self.initial_backoff = initial;
+        self.max_backoff = max;
+        self
+    }
+
+    fn backoff_for_attempt(&self, attempts: u32) -> Duration {
+        let shift = attempts.saturating_sub(1).min(6);
+        let base_ms = self.initial_backoff.as_millis() as u64;
+        Duration::from_millis(base_ms.saturating_mul(1u64 << shift)).min(self.max_backoff)
+    }
+
+    fn schedule_recovery_backoff(&mut self, device_id: &str, now: Instant) -> Duration {
+        let initial_backoff = self.initial_backoff;
+        let max_backoff = self.max_backoff;
+        let entry = self
+            .recovery_states
+            .entry(device_id.to_string())
+            .or_insert(RecoveryState {
+                attempts: 0,
+                next_retry_at: None,
+                last_attached_at: None,
+            });
+        if entry
+            .last_attached_at
+            .is_some_and(|attached| now.saturating_duration_since(attached) >= HEALTHY_RESET_WINDOW)
+        {
+            entry.attempts = 0;
+        }
+        entry.attempts = entry.attempts.saturating_add(1);
+        let shift = entry.attempts.saturating_sub(1).min(6);
+        let base_ms = initial_backoff.as_millis() as u64;
+        let delay = Duration::from_millis(base_ms.saturating_mul(1u64 << shift)).min(max_backoff);
+        entry.next_retry_at = Some(now + delay);
+        delay
+    }
+
+    fn has_due_recoveries(&self, now: Instant) -> bool {
+        self.recovery_states
+            .values()
+            .any(|st| st.next_retry_at.is_some_and(|due| now >= due))
+    }
+
+    /// Retire a failed active output sink off the DSP thread and schedule a bounded-backoff
+    /// recovery attempt (which will be cancelled automatically in `reconcile` if the device
+    /// was physically removed).
+    pub fn handle_stream_failed(&mut self, device_id: &str) {
+        if self.active_devices.contains_key(device_id) {
+            match self.cmd_tx.push(SinkCommand::Remove(device_id.to_string())) {
+                Ok(()) => {
+                    self.active_devices.remove(device_id);
+                    tracing::warn!(
+                        device_id = %device_id,
+                        "retired failed output sink for automatic recovery"
+                    );
+                }
+                Err(rtrb::PushError::Full(_)) => {
+                    tracing::warn!(
+                        device_id = %device_id,
+                        "sink command queue full while retiring failed stream; will retry"
+                    );
+                }
+            }
+        }
+        let delay = self.schedule_recovery_backoff(device_id, Instant::now());
+        tracing::info!(
+            device_id = %device_id,
+            retry_in_ms = delay.as_millis() as u64,
+            "scheduled bounded recovery backoff for failed output stream"
+        );
     }
 
     /// Drain all pending retired items from the garbage queue, dropping them on this thread.
@@ -703,6 +819,7 @@ where
     /// Reconcile currently active output sinks against the profile's wanted devices and
     /// currently enumerated non-virtual, non-captured hardware endpoints.
     pub fn reconcile(&mut self) {
+        let now = Instant::now();
         let profile = self.state.profile.load();
         let devices = match self.backend.enumerate_outputs() {
             Ok(list) => {
@@ -736,6 +853,12 @@ where
             }
         }
 
+        // Distinguish removed devices from transient stream errors: if a device is no
+        // longer present or no longer wanted, clear its recovery backoff so we never
+        // thrash retries on an unplugged endpoint and re-plugging attaches immediately.
+        self.recovery_states
+            .retain(|id, _| wanted.contains_key(id.as_str()));
+
         // Remove sinks no longer wanted or whose clamped channel count or exclusive mode changed.
         let to_remove: Vec<String> = self
             .active_devices
@@ -761,15 +884,21 @@ where
             }
         }
 
-        // Add sinks for newly wanted devices.
+        // Add sinks for newly wanted or recovered devices once any backoff window has elapsed.
         for (dev, exclusive_mode) in wanted.into_values() {
-            if !self.active_devices.contains_key(&dev.id) {
-                self.add_sink_for_device(dev, exclusive_mode);
+            if self.active_devices.contains_key(&dev.id) {
+                continue;
             }
+            if let Some(rec) = self.recovery_states.get(&dev.id) {
+                if rec.next_retry_at.is_some_and(|due| now < due) {
+                    continue;
+                }
+            }
+            self.add_sink_for_device(dev, exclusive_mode, now);
         }
     }
 
-    fn add_sink_for_device(&mut self, dev: &DeviceInfo, exclusive_mode: bool) {
+    fn add_sink_for_device(&mut self, dev: &DeviceInfo, exclusive_mode: bool, now: Instant) {
         let channels = usize::from(dev.channels).clamp(1, MAX_DEVICE_CHANNELS);
         let stream_cfg = StreamConfig {
             sample_rate: self.cfg.sample_rate,
@@ -801,12 +930,22 @@ where
         let mut out_stream = match self.backend.create_output_stream(dev, &stream_cfg, cons) {
             Ok(s) => s,
             Err(err) => {
-                tracing::warn!(device = %dev.name, "failed to create output sink: {err}");
+                let delay = self.schedule_recovery_backoff(&dev.id, now);
+                tracing::warn!(
+                    device = %dev.name,
+                    retry_in_ms = delay.as_millis() as u64,
+                    "failed to create output sink: {err}"
+                );
                 return;
             }
         };
         if let Err(err) = out_stream.start() {
-            tracing::warn!(device = %dev.name, "failed to start output sink: {err}");
+            let delay = self.schedule_recovery_backoff(&dev.id, now);
+            tracing::warn!(
+                device = %dev.name,
+                retry_in_ms = delay.as_millis() as u64,
+                "failed to start output sink: {err}"
+            );
             return;
         }
 
@@ -834,6 +973,10 @@ where
             Ok(()) => {
                 self.active_devices
                     .insert(dev.id.clone(), (channels, exclusive_mode));
+                if let Some(rec) = self.recovery_states.get_mut(&dev.id) {
+                    rec.next_retry_at = None;
+                    rec.last_attached_at = Some(now);
+                }
                 tracing::info!(
                     device = %dev.name,
                     channels,
@@ -862,23 +1005,37 @@ where
                     self.drain_garbage();
                     break;
                 }
-                Ok(ManagerEvent::RoutingChanged | ManagerEvent::DevicesChanged) => {
+                Ok(first_ev) => {
                     self.drain_garbage();
+                    let mut failed_ids = Vec::new();
+                    if let ManagerEvent::StreamFailed(id) = first_ev {
+                        failed_ids.push(id);
+                    }
                     let mut shutdown = false;
                     while let Ok(ev) = self.event_rx.try_recv() {
-                        if matches!(ev, ManagerEvent::Shutdown) {
-                            shutdown = true;
-                            break;
+                        match ev {
+                            ManagerEvent::Shutdown => {
+                                shutdown = true;
+                                break;
+                            }
+                            ManagerEvent::StreamFailed(id) => failed_ids.push(id),
+                            ManagerEvent::RoutingChanged | ManagerEvent::DevicesChanged => {}
                         }
                     }
                     if shutdown {
                         self.drain_garbage();
                         break;
                     }
+                    for id in failed_ids {
+                        self.handle_stream_failed(&id);
+                    }
                     self.reconcile();
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     self.drain_garbage();
+                    if self.has_due_recoveries(Instant::now()) {
+                        self.reconcile();
+                    }
                 }
             }
         }
@@ -2010,6 +2167,86 @@ mod tests {
         assert!(
             matches!(cmd_rx.pop(), Ok(SinkCommand::Add(ref s)) if s.device_id == usb_dac_2ch.id && s.channels == 6)
         );
+        assert_eq!(opened_configs.lock().expect("lock").len(), 3);
+    }
+
+    #[test]
+    fn stream_failure_recovers_with_bounded_backoff_and_distinguishes_removed_devices() {
+        let usb_dac = make_dev(
+            "pw:alsa_output.usb-DAC-00.analog-stereo",
+            2,
+            false,
+            DeviceType::UsbDac,
+        );
+        let backend = MockBackend::new(vec![usb_dac.clone()]);
+        let backend_devices = Arc::clone(&backend.devices);
+        let opened_configs = Arc::clone(&backend.opened_configs);
+
+        let mut profile = EngineProfile::default_profile();
+        profile.buses[0].device_id = usb_dac.id.clone();
+        let state = SharedEngineState::new(profile, 8);
+        let devices_cache = Arc::new(Mutex::new(Vec::new()));
+        let (cmd_tx, mut cmd_rx) = rtrb::RingBuffer::new(16);
+        let (_garbage_tx, garbage_rx) = rtrb::RingBuffer::new(16);
+        let (_ev_tx, ev_rx) = mpsc::channel();
+
+        let mut manager = SinkManager::new(
+            backend,
+            Arc::clone(&state),
+            Arc::clone(&devices_cache),
+            SinkManagerConfig {
+                sample_rate: 48_000,
+                block_size: 256,
+                captured_device_id: None,
+            },
+            cmd_tx,
+            garbage_rx,
+            ev_rx,
+        )
+        .with_backoff_bounds(Duration::from_millis(20), Duration::from_millis(80));
+
+        // 1. Initial attach succeeds.
+        manager.reconcile();
+        assert!(matches!(cmd_rx.pop(), Ok(SinkCommand::Add(ref s)) if s.device_id == usb_dac.id));
+        assert_eq!(opened_configs.lock().expect("lock").len(), 1);
+
+        // 2. Transient PipeWire stream error while device is still present:
+        //    must retire the failed stream and NOT recreate immediately before backoff elapses.
+        manager.handle_stream_failed(&usb_dac.id);
+        assert!(matches!(cmd_rx.pop(), Ok(SinkCommand::Remove(ref id)) if id == &usb_dac.id));
+        manager.reconcile();
+        assert!(
+            cmd_rx.pop().is_err(),
+            "must wait for backoff before recreating failed stream"
+        );
+
+        // 3. After backoff elapses, reconcile recreates the stream automatically.
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(manager.has_due_recoveries(Instant::now()));
+        manager.reconcile();
+        assert!(matches!(cmd_rx.pop(), Ok(SinkCommand::Add(ref s)) if s.device_id == usb_dac.id));
+        assert_eq!(opened_configs.lock().expect("lock").len(), 2);
+
+        // 4. Repeated failure escalates backoff bounded at max_backoff (80ms).
+        assert_eq!(manager.backoff_for_attempt(1), Duration::from_millis(20));
+        assert_eq!(manager.backoff_for_attempt(2), Duration::from_millis(40));
+        assert_eq!(manager.backoff_for_attempt(3), Duration::from_millis(80));
+        assert_eq!(manager.backoff_for_attempt(10), Duration::from_millis(80));
+
+        // 5. Device removed when stream fails: retires cleanly and clears backoff (no thrashing).
+        *backend_devices.lock().expect("lock") = Vec::new();
+        manager.handle_stream_failed(&usb_dac.id);
+        assert!(matches!(cmd_rx.pop(), Ok(SinkCommand::Remove(ref id)) if id == &usb_dac.id));
+        manager.reconcile();
+        assert!(
+            !manager.has_due_recoveries(Instant::now() + Duration::from_secs(10)),
+            "removed device must not keep pending recovery backoff"
+        );
+
+        // 6. When device is plugged back in later, it reattaches immediately without stale backoff.
+        *backend_devices.lock().expect("lock") = vec![usb_dac.clone()];
+        manager.reconcile();
+        assert!(matches!(cmd_rx.pop(), Ok(SinkCommand::Add(ref s)) if s.device_id == usb_dac.id));
         assert_eq!(opened_configs.lock().expect("lock").len(), 3);
     }
 }

@@ -226,10 +226,11 @@ impl EngineRuntime {
             .ok()
             .and_then(|guard| {
                 guard.as_ref().map(|g| {
-                    (
-                        g.is_engaged(),
-                        g.previous_physical_name().map(ToOwned::to_owned),
-                    )
+                    #[cfg(windows)]
+                    let prev = g.previous_physical_name().map(ToOwned::to_owned);
+                    #[cfg(target_os = "linux")]
+                    let prev = g.previous_physical_name();
+                    (g.is_engaged(), prev)
                 })
             })
             .unwrap_or((false, None));
@@ -271,6 +272,10 @@ impl EngineRuntime {
         } else {
             0
         };
+        let measured_pipeline_latency_us = self
+            .sink_health
+            .max_pipeline_latency_us
+            .load(Ordering::Relaxed);
 
         let dsp_overruns = self.dsp_callback_overruns.load(Ordering::Relaxed);
         let render_overruns = self
@@ -347,6 +352,7 @@ impl EngineRuntime {
             negotiated_sample_rate,
             negotiated_quantum,
             negotiated_latency_us,
+            measured_pipeline_latency_us,
             realtime_active: sched.realtime_active,
             realtime_policy: sched.realtime_policy,
             scheduling_warning: sched.scheduling_warning,
@@ -431,6 +437,7 @@ impl EngineRuntime {
 struct DaemonDeviceListener {
     backend: PlatformBackend,
     devices_cache: Arc<Mutex<Vec<DeviceInfo>>>,
+    input_devices_cache: Arc<Mutex<Vec<DeviceInfo>>>,
     sink_events: Arc<Mutex<Option<SinkEventSender>>>,
     device_generation: Arc<AtomicU64>,
 }
@@ -440,6 +447,11 @@ impl DaemonDeviceListener {
         if let Ok(list) = self.backend.enumerate_outputs() {
             if let Ok(mut guard) = self.devices_cache.lock() {
                 *guard = list;
+            }
+        }
+        if let Ok(inputs) = self.backend.enumerate_inputs() {
+            if let Ok(mut guard) = self.input_devices_cache.lock() {
+                *guard = inputs;
             }
         }
         self.device_generation.fetch_add(1, Ordering::Release);
@@ -482,6 +494,16 @@ impl DeviceChangeListener for DaemonDeviceListener {
         );
         self.refresh();
         self.emit(ManagerEvent::DevicesChanged);
+    }
+
+    fn on_stream_failed(&self, device_id: &str, reason: &str) {
+        tracing::warn!(
+            id = %device_id,
+            reason = %reason,
+            "audio output stream failed; scheduling automatic recovery"
+        );
+        self.refresh();
+        self.emit(ManagerEvent::StreamFailed(device_id.to_string()));
     }
 }
 
@@ -539,6 +561,7 @@ struct DaemonIpcHandler {
     state: Arc<SharedEngineState>,
     profiles: Arc<ProfileManager>,
     devices_cache: Arc<Mutex<Vec<DeviceInfo>>>,
+    input_devices_cache: Arc<Mutex<Vec<DeviceInfo>>>,
     session: Arc<SharedSessionHandle>,
     cal_shared: Arc<calibration::CalibrationShared>,
     restart_tx: tokio::sync::mpsc::UnboundedSender<(u32, u32)>,
@@ -577,7 +600,12 @@ impl IpcHandler for DaemonIpcHandler {
                     Err(e) => IpcResponse::Error(format!("device enumeration failed: {e}")),
                 },
                 IpcCommand::GetInputDevices => match self.backend.enumerate_inputs() {
-                    Ok(list) => IpcResponse::Devices(list),
+                    Ok(list) => {
+                        if let Ok(mut guard) = self.input_devices_cache.lock() {
+                            guard.clone_from(&list);
+                        }
+                        IpcResponse::Devices(list)
+                    }
                     Err(e) => IpcResponse::Error(format!("input enumeration failed: {e}")),
                 },
                 IpcCommand::GetProfile => {
@@ -1450,12 +1478,14 @@ fn maybe_apply_first_run_routing(
 fn register_hotplug_monitor(
     backend: &PlatformBackend,
     devices_cache: &Arc<Mutex<Vec<DeviceInfo>>>,
+    input_devices_cache: &Arc<Mutex<Vec<DeviceInfo>>>,
     sink_events: &Arc<Mutex<Option<SinkEventSender>>>,
     device_generation: &Arc<AtomicU64>,
 ) -> Option<backend_windows::enumerator::HotPlugMonitor> {
     let listener = Arc::new(DaemonDeviceListener {
         backend: backend.clone(),
         devices_cache: Arc::clone(devices_cache),
+        input_devices_cache: Arc::clone(input_devices_cache),
         sink_events: Arc::clone(sink_events),
         device_generation: Arc::clone(device_generation),
     });
@@ -1472,12 +1502,14 @@ fn register_hotplug_monitor(
 fn register_hotplug_monitor(
     backend: &PlatformBackend,
     devices_cache: &Arc<Mutex<Vec<DeviceInfo>>>,
+    input_devices_cache: &Arc<Mutex<Vec<DeviceInfo>>>,
     sink_events: &Arc<Mutex<Option<SinkEventSender>>>,
     device_generation: &Arc<AtomicU64>,
 ) {
     let listener = Arc::new(DaemonDeviceListener {
         backend: backend.clone(),
         devices_cache: Arc::clone(devices_cache),
+        input_devices_cache: Arc::clone(input_devices_cache),
         sink_events: Arc::clone(sink_events),
         device_generation: Arc::clone(device_generation),
     });
@@ -1557,7 +1589,8 @@ async fn run_soak_test(runtime: Arc<EngineRuntime>, duration_secs: u64, play_ton
         "virtual_sink_status": st.virtual_sink_status,
         "negotiated_sample_rate": st.negotiated_sample_rate,
         "negotiated_quantum": st.negotiated_quantum,
-        "negotiated_latency_ms": st.negotiated_latency_us as f64 / 1000.0,
+        "callback_period_ms": f64::from(st.negotiated_latency_us) / 1000.0,
+        "measured_pipeline_latency_ms": f64::from(st.measured_pipeline_latency_us) / 1000.0,
         "realtime_active": st.realtime_active,
         "realtime_policy": st.realtime_policy,
         "scheduling_warning": st.scheduling_warning,
@@ -1834,13 +1867,16 @@ async fn run_daemon_async(
     let state = SharedEngineState::new(initial_profile, MAX_BUSES);
     let backend = PlatformBackend::new();
     let initial_devices = backend.enumerate_outputs().unwrap_or_default();
+    let initial_inputs = backend.enumerate_inputs().unwrap_or_default();
     tracing::info!(
         backend = backend.name(),
         output_count = initial_devices.len(),
+        input_count = initial_inputs.len(),
         "initialized audio backend"
     );
 
     let devices_cache = Arc::new(Mutex::new(initial_devices));
+    let input_devices_cache = Arc::new(Mutex::new(initial_inputs));
     let device_generation = Arc::new(AtomicU64::new(1));
     let shared_session = SharedSessionHandle::new();
 
@@ -1848,6 +1884,7 @@ async fn run_daemon_async(
     let _hotplug_monitor = register_hotplug_monitor(
         &backend,
         &devices_cache,
+        &input_devices_cache,
         &shared_session.sink_events,
         &device_generation,
     );
@@ -1855,6 +1892,7 @@ async fn run_daemon_async(
     register_hotplug_monitor(
         &backend,
         &devices_cache,
+        &input_devices_cache,
         &shared_session.sink_events,
         &device_generation,
     );
@@ -1881,6 +1919,7 @@ async fn run_daemon_async(
         state: Arc::clone(&state),
         profiles: Arc::clone(&profiles),
         devices_cache: Arc::clone(&devices_cache),
+        input_devices_cache: Arc::clone(&input_devices_cache),
         session: Arc::clone(&shared_session),
         cal_shared: Arc::clone(&cal_shared),
         restart_tx,
