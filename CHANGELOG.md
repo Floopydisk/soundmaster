@@ -5,6 +5,28 @@ All notable changes to **SoundMaster** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3](https://github.com/Floopydisk/soundmaster/compare/v0.1.2...v0.1.3) (2026-12-06)
+
+
+### Features
+
+* **docs:** update Linux hardware validation and soak test documentation for clarity and completeness ([322135c](https://github.com/Floopydisk/soundmaster/commit/322135c5a3b20c48605d11314093197bca2850d2))
+* **ipc:** enhance Unix IPC implementation with user runtime directory management and socket permissions ([946a0fd](https://github.com/Floopydisk/soundmaster/commit/946a0fd584ddb4143ab1de0a339860e0fe49aad4))
+* **pipewire:** enhance default sink tracking and event emission for better audio management ([9d7808b](https://github.com/Floopydisk/soundmaster/commit/9d7808bdbbf1e8808a71d88d31392ac1019b129f))
+* **single_instance:** improve Unix single-instance lock handling with sanitized filenames ([946a0fd](https://github.com/Floopydisk/soundmaster/commit/946a0fd584ddb4143ab1de0a339860e0fe49aad4))
+* **sinks:** implement bounded exponential backoff for stream recovery and enhance device failure handling ([3ad7627](https://github.com/Floopydisk/soundmaster/commit/3ad76272546b1d4d46ae55d69bce4df31116ef4b))
+* **traits:** add stream failure event and extend device event structure for better error reporting ([946a0fd](https://github.com/Floopydisk/soundmaster/commit/946a0fd584ddb4143ab1de0a339860e0fe49aad4))
+
+
+### Bug Fixes
+
+* **workflows:** update release output handling and add recovery for transient API errors ([62c8b93](https://github.com/Floopydisk/soundmaster/commit/62c8b93a345a1b91408f0e4b6c319ded046cee41))
+
+
+### Code Refactoring
+
+* **ui:** rename "NEGOTIATED LATENCY" to "CALLBACK PERIOD / LATENCY" for clarity ([b473c25](https://github.com/Floopydisk/soundmaster/commit/b473c25ce162e9994642a7d08e6b47aade3882f1))
+
 ## [0.1.2](https://github.com/Floopydisk/soundmaster/compare/v0.1.1...v0.1.2) (2026-12-05)
 
 
