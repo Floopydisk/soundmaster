@@ -1,8 +1,11 @@
 //! Cross-platform OS-level single-instance guard.
 //!
-//! On Windows, acquires a named Win32 Mutex (`CreateMutexW`) and checks
-//! `GetLastError() == ERROR_ALREADY_EXISTS`, releasing the handle cleanly on `Drop`.
-//! On Unix/Linux, provides a lightweight stub ready for lockfile/socket-lock integration.
+//! - On Windows, acquires a named Win32 Mutex (`CreateMutexW`) and checks
+//!   `GetLastError() == ERROR_ALREADY_EXISTS`, releasing the handle cleanly on `Drop`.
+//! - On Unix/Linux, opens a user-scoped lock file inside `$XDG_RUNTIME_DIR/soundmaster`
+//!   (falling back safely to `/tmp/soundmaster-<uid>`) and acquires a non-blocking
+//!   exclusive advisory lock (`flock(LOCK_EX | LOCK_NB)`), which the kernel automatically
+//!   releases when the guard is dropped or the process exits.
 
 use anyhow::Result;
 
@@ -11,6 +14,31 @@ use anyhow::Result;
 pub struct SingleInstanceGuard {
     #[cfg(windows)]
     handle: isize,
+    #[cfg(unix)]
+    _lock_file: std::fs::File,
+}
+
+#[cfg(unix)]
+fn sanitize_lock_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 5);
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push_str("soundmaster");
+    }
+    out.push_str(".lock");
+    out
 }
 
 impl SingleInstanceGuard {
@@ -47,7 +75,41 @@ impl SingleInstanceGuard {
         }))
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    fn acquire_impl(name: &str) -> Result<Option<Self>> {
+        use anyhow::Context;
+        use std::fs::OpenOptions;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let dir = crate::ipc::ensure_user_runtime_dir()?;
+        let lock_path = dir.join(sanitize_lock_filename(name));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .with_context(|| {
+                format!("opening single-instance lock file {}", lock_path.display())
+            })?;
+        let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
+
+        // SAFETY: `file.as_raw_fd()` is a live file descriptor owned by `file`.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(Self { _lock_file: file }));
+        }
+
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        Err(err).with_context(|| format!("flock failed for {}", lock_path.display()))
+    }
+
+    #[cfg(not(any(windows, unix)))]
     #[allow(clippy::unnecessary_wraps)]
     fn acquire_impl(_name: &str) -> Result<Option<Self>> {
         Ok(Some(Self {}))
@@ -81,7 +143,7 @@ mod tests {
             .expect("first acquire must not error")
             .expect("first acquire must obtain guard");
 
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         {
             let second =
                 SingleInstanceGuard::acquire(&name).expect("second acquire must not error");
@@ -97,5 +159,18 @@ mod tests {
             .expect("re-acquire after drop must not error")
             .expect("re-acquire after drop must succeed");
         drop(third);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_filename_sanitizes_windows_style_mutex_names() {
+        assert_eq!(
+            sanitize_lock_filename(r"Local\SoundMasterDaemon_v1"),
+            "local-soundmasterdaemon_v1.lock"
+        );
+        assert_eq!(
+            sanitize_lock_filename(r"Global\SoundMasterDaemon_v1"),
+            "global-soundmasterdaemon_v1.lock"
+        );
     }
 }

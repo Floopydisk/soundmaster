@@ -1,6 +1,8 @@
 //! Lightweight local IPC layer between the headless audio daemon and desktop UI:
 //! - Windows: Named Pipes (`\\.\pipe\soundmaster-engine`)
-//! - Unix / Linux: Unix Domain Sockets (`/tmp/soundmaster-engine.sock`)
+//! - Unix / Linux: Owner-only Unix Domain Socket (`$XDG_RUNTIME_DIR/soundmaster/engine.sock`,
+//!   with per-user `/tmp/soundmaster-<uid>/engine.sock` fallback, directory mode `0700`,
+//!   socket mode `0600`)
 //!
 //! Framing: 4-byte little-endian `u32` payload length followed by UTF-8 JSON.
 
@@ -15,13 +17,77 @@ use tokio::sync::Notify;
 /// Maximum allowed single IPC frame size (4 MiB) to guard against malformed frames.
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-/// Default local IPC endpoint address for the current OS.
+/// Default local IPC endpoint address for Windows.
 #[cfg(windows)]
 pub const DEFAULT_IPC_ENDPOINT: &str = r"\\.\pipe\soundmaster-engine";
 
-/// Default local IPC endpoint address for the current OS.
+/// Resolve the per-user Unix runtime directory for SoundMaster sockets and locks:
+/// prefers `$XDG_RUNTIME_DIR/soundmaster` and falls back to `/tmp/soundmaster-<uid>`.
 #[cfg(unix)]
-pub const DEFAULT_IPC_ENDPOINT: &str = "/tmp/soundmaster-engine.sock";
+#[must_use]
+pub(crate) fn user_runtime_dir() -> std::path::PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let p = std::path::PathBuf::from(xdg);
+        if p.is_absolute() {
+            return p.join("soundmaster");
+        }
+    }
+    // SAFETY: `geteuid` is thread-safe and has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    std::path::PathBuf::from(format!("/tmp/soundmaster-{uid}"))
+}
+
+/// Create (if needed) and validate that the per-user Unix runtime directory is a real
+/// directory (not a symlink) owned by the current effective UID with `0700` permissions.
+#[cfg(unix)]
+pub(crate) fn ensure_user_runtime_dir() -> Result<std::path::PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = user_runtime_dir();
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("creating user runtime directory {}", dir.display()))?;
+    }
+    let meta = std::fs::symlink_metadata(&dir)
+        .with_context(|| format!("inspecting user runtime directory {}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        bail!(
+            "refusing to use non-directory or symlink runtime path {}",
+            dir.display()
+        );
+    }
+    // SAFETY: `geteuid` is thread-safe and has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if meta.uid() != uid {
+        bail!(
+            "refusing to use runtime directory {} owned by uid {} (expected {})",
+            dir.display(),
+            meta.uid(),
+            uid
+        );
+    }
+    if (meta.mode() & 0o777) != 0o700 {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting 0700 permissions on {}", dir.display()))?;
+    }
+    Ok(dir)
+}
+
+/// Resolve the default local IPC endpoint for the current user and platform.
+#[must_use]
+pub fn default_ipc_endpoint() -> String {
+    #[cfg(windows)]
+    {
+        DEFAULT_IPC_ENDPOINT.to_string()
+    }
+    #[cfg(unix)]
+    {
+        user_runtime_dir()
+            .join("engine.sock")
+            .to_string_lossy()
+            .into_owned()
+    }
+}
 
 /// Hardened Windows DACL SDDL for the `SoundMaster` local IPC Named Pipe:
 /// grants full access only to `LocalSystem` (`SY`), `Administrators` (`BA`),
@@ -181,13 +247,23 @@ where
 pub struct IpcServer {
     endpoint: String,
     shutdown: Arc<Notify>,
+    shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl IpcServer {
-    /// Start the IPC server on [`DEFAULT_IPC_ENDPOINT`].
+    /// Start the IPC server on the platform default endpoint ([`default_ipc_endpoint`]).
     pub async fn start(handler: Arc<dyn IpcHandler>) -> Result<Self> {
-        Self::start_at(DEFAULT_IPC_ENDPOINT, handler).await
+        #[cfg(unix)]
+        {
+            let dir = ensure_user_runtime_dir()?;
+            let endpoint = dir.join("engine.sock").to_string_lossy().into_owned();
+            Self::start_at(endpoint, handler).await
+        }
+        #[cfg(windows)]
+        {
+            Self::start_at(DEFAULT_IPC_ENDPOINT, handler).await
+        }
     }
 
     /// Start the IPC server at an explicit Named Pipe or Unix socket path.
@@ -199,6 +275,8 @@ impl IpcServer {
         let endpoint = endpoint.into();
         let shutdown = Arc::new(Notify::new());
         let shutdown_rx = Arc::clone(&shutdown);
+        let shutdown_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_flag_rx = Arc::clone(&shutdown_flag);
         let pipe_name = endpoint.clone();
 
         // Create initial pipe instance synchronously with explicit DACL + remote rejection
@@ -209,8 +287,15 @@ impl IpcServer {
         let task = tokio::spawn(async move {
             let mut server = initial_server;
             loop {
+                let notified = shutdown_rx.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if shutdown_flag_rx.load(std::sync::atomic::Ordering::Acquire) {
+                    tracing::info!("IPC named pipe server shutting down");
+                    break;
+                }
                 tokio::select! {
-                    () = shutdown_rx.notified() => {
+                    () = &mut notified => {
                         tracing::info!("IPC named pipe server shutting down");
                         break;
                     }
@@ -242,31 +327,89 @@ impl IpcServer {
         Ok(Self {
             endpoint,
             shutdown,
+            shutdown_flag,
             task: Some(task),
         })
     }
 
-    /// Start the IPC server at an explicit Unix Domain Socket path.
+    /// Start the IPC server at an explicit Unix Domain Socket path with `0600`
+    /// owner-only permissions and safe stale-socket cleanup.
     #[cfg(unix)]
     pub async fn start_at(
         endpoint: impl Into<String>,
         handler: Arc<dyn IpcHandler>,
     ) -> Result<Self> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+        use std::path::Path;
         use tokio::net::UnixListener;
 
         let endpoint = endpoint.into();
-        let _ = std::fs::remove_file(&endpoint);
+        let sock_path_ref = Path::new(&endpoint);
+        if let Some(parent) = sock_path_ref.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating IPC directory {}", parent.display()))?;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .with_context(|| format!("setting 0700 on {}", parent.display()))?;
+            }
+        }
+
+        // Never unconditionally unlink an unknown, foreign-owned, or actively-listened path.
+        if let Ok(meta) = std::fs::symlink_metadata(sock_path_ref) {
+            // SAFETY: `geteuid` is thread-safe and has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            if meta.uid() != uid {
+                bail!(
+                    "refusing to replace IPC path {endpoint} owned by uid {} (expected {uid})",
+                    meta.uid()
+                );
+            }
+            if !meta.file_type().is_socket() {
+                bail!("refusing to remove non-socket path at IPC endpoint {endpoint}");
+            }
+            match tokio::net::UnixStream::connect(sock_path_ref).await {
+                Ok(_) => {
+                    bail!("IPC socket {endpoint} is already in use by another running process");
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(sock_path_ref)
+                        .with_context(|| format!("removing stale IPC socket {endpoint}"))?;
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("probing existing IPC socket {endpoint}"));
+                }
+            }
+        }
+
         let listener = UnixListener::bind(&endpoint)
             .with_context(|| format!("failed to bind Unix socket {endpoint}"))?;
+        if let Err(err) =
+            std::fs::set_permissions(sock_path_ref, std::fs::Permissions::from_mode(0o600))
+        {
+            drop(listener);
+            let _ = std::fs::remove_file(sock_path_ref);
+            return Err(err)
+                .with_context(|| format!("setting 0600 permissions on IPC socket {endpoint}"));
+        }
 
         let shutdown = Arc::new(Notify::new());
         let shutdown_rx = Arc::clone(&shutdown);
+        let shutdown_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_flag_rx = Arc::clone(&shutdown_flag);
         let sock_path = endpoint.clone();
 
         let task = tokio::spawn(async move {
             loop {
+                let notified = shutdown_rx.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if shutdown_flag_rx.load(std::sync::atomic::Ordering::Acquire) {
+                    tracing::info!("IPC Unix socket server shutting down");
+                    break;
+                }
                 tokio::select! {
-                    () = shutdown_rx.notified() => {
+                    () = &mut notified => {
                         tracing::info!("IPC Unix socket server shutting down");
                         break;
                     }
@@ -289,6 +432,7 @@ impl IpcServer {
         Ok(Self {
             endpoint,
             shutdown,
+            shutdown_flag,
             task: Some(task),
         })
     }
@@ -301,6 +445,8 @@ impl IpcServer {
 
     /// Gracefully stop the IPC server.
     pub async fn stop(&mut self) {
+        self.shutdown_flag
+            .store(true, std::sync::atomic::Ordering::Release);
         self.shutdown.notify_waiters();
         if let Some(handle) = self.task.take() {
             let _ = handle.await;
@@ -310,6 +456,8 @@ impl IpcServer {
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
+        self.shutdown_flag
+            .store(true, std::sync::atomic::Ordering::Release);
         self.shutdown.notify_waiters();
     }
 }
@@ -327,9 +475,10 @@ pub struct IpcClient {
 }
 
 impl IpcClient {
-    /// Connect to the daemon on [`DEFAULT_IPC_ENDPOINT`].
+    /// Connect to the daemon on the platform default endpoint ([`default_ipc_endpoint`]).
     pub async fn connect() -> Result<Self> {
-        Self::connect_at(DEFAULT_IPC_ENDPOINT).await
+        let endpoint = default_ipc_endpoint();
+        Self::connect_at(&endpoint).await
     }
 
     /// Connect to a specific Named Pipe endpoint on Windows.
@@ -470,5 +619,57 @@ mod tests {
             .expect("SDDL pipe security descriptor must construct cleanly");
         assert!(!desc.as_ptr().is_null());
         drop(desc);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_ipc_enforces_owner_only_permissions_and_safe_stale_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base_dir =
+            std::path::PathBuf::from(format!("/tmp/soundmaster-ipc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let sock_path = base_dir.join("engine.sock");
+        let endpoint = sock_path.to_string_lossy().into_owned();
+
+        let mut server = IpcServer::start_at(&endpoint, Arc::new(MockHandler))
+            .await
+            .expect("start unix IPC server");
+
+        let dir_mode = std::fs::metadata(&base_dir)
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "IPC parent directory must be 0700");
+
+        let sock_mode = std::fs::metadata(&sock_path)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600, "IPC socket must be 0600");
+
+        // Attempting to start a second server on an active socket must fail instead of unlinking.
+        let duplicate = IpcServer::start_at(&endpoint, Arc::new(MockHandler)).await;
+        assert!(
+            duplicate.is_err(),
+            "active IPC socket must not be clobbered by a second listener"
+        );
+
+        server.stop().await;
+
+        // Simulate a stale socket left behind by a crashed daemon and verify safe recovery.
+        {
+            let _raw_listener =
+                std::os::unix::net::UnixListener::bind(&sock_path).expect("create stale socket");
+        }
+        assert!(sock_path.exists());
+
+        let mut recovered = IpcServer::start_at(&endpoint, Arc::new(MockHandler))
+            .await
+            .expect("stale socket owned by current user should recover cleanly");
+        recovered.stop().await;
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

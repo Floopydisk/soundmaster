@@ -71,7 +71,7 @@ impl Default for StreamConfig {
     }
 }
 
-/// Hot-plug device topology events emitted by the OS backend.
+/// Hot-plug device topology and stream health events emitted by the OS backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceEvent {
     Added(DeviceInfo),
@@ -81,6 +81,10 @@ pub enum DeviceEvent {
         device_id: String,
         sample_rate: u32,
         channels: u16,
+    },
+    StreamFailed {
+        device_id: String,
+        reason: String,
     },
 }
 
@@ -127,6 +131,7 @@ pub trait DeviceChangeListener: Send + Sync {
     fn on_device_removed(&self, device_id: &str);
     fn on_default_changed(&self, device: &DeviceInfo);
     fn on_format_changed(&self, _device_id: &str, _sample_rate: u32, _channels: u16) {}
+    fn on_stream_failed(&self, _device_id: &str, _reason: &str) {}
 }
 
 /// Active audio render stream draining samples from an SPSC ring buffer into a physical device.
@@ -326,9 +331,12 @@ pub struct EngineStatus {
     /// Actual negotiated callback quantum / period in frames.
     #[serde(default)]
     pub negotiated_quantum: u32,
-    /// Negotiated nominal callback latency in microseconds.
+    /// Negotiated nominal callback period (`quantum / sample_rate`) in microseconds.
     #[serde(default)]
     pub negotiated_latency_us: u32,
+    /// Live measured render pipeline latency (OS/PipeWire buffering + SPSC ring fill) in microseconds across active sinks (`0` when no active sinks are attached).
+    #[serde(default)]
+    pub measured_pipeline_latency_us: u32,
     /// Whether elevated real-time scheduling (`SCHED_FIFO`/`SCHED_RR`/MMCSS) is active.
     #[serde(default)]
     pub realtime_active: bool,
@@ -384,6 +392,7 @@ impl Default for EngineStatus {
             negotiated_sample_rate: 48_000,
             negotiated_quantum: 480,
             negotiated_latency_us: 10_000,
+            measured_pipeline_latency_us: 0,
             realtime_active: false,
             realtime_policy: "Unknown".to_string(),
             scheduling_warning: None,
@@ -488,6 +497,7 @@ pub enum IpcCommand {
 
 /// Responses sent by the daemon back to the UI client over local IPC.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcResponse {
     Pong { backend: String, sample_rate: u32 },
     Devices(Vec<DeviceInfo>),
