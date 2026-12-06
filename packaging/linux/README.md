@@ -4,22 +4,30 @@ SoundMaster runs natively on Linux with **PipeWire** (automatic virtual sink `so
 
 ## Contents of This Package
 
-- `soundmaster-daemon` — Headless background DSP engine & IPC server (`/tmp/soundmaster-engine.sock`)
+- `soundmaster-daemon` — Headless background DSP engine & owner-only IPC server (`$XDG_RUNTIME_DIR/soundmaster/engine.sock`)
 - `soundmaster-ui` — Native desktop UI (Wayland & X11)
 - `soundmaster-daemon.service` — `systemd --user` service template
 - `soundmaster.desktop` — Desktop application launcher entry
 - `icon.png` — Application icon (`256x256`)
 - `install_soundmaster.sh` — Per-user installer (`~/.local/bin`, `.desktop`, icon, `systemd --user`)
 - `uninstall_soundmaster.sh` — Clean uninstaller
+- `linux-soak-test.sh` — Repeatable latency / XRUN soak-test harness
 - `LINUX_LATENCY_GUIDE.md` — Real-time scheduling (`limits.d`, `rtkit`) & PipeWire quantum guide
+- `LINUX_HARDWARE_VALIDATION.md` — Hardware validation matrix & release sign-off checklist
 
 ## Quick Install
 
 ```bash
 tar -xzf SoundMaster-*-linux-x64.tar.gz
 cd SoundMaster-*-linux-x64
-chmod +x install_soundmaster.sh uninstall_soundmaster.sh soundmaster-daemon soundmaster-ui
+chmod +x install_soundmaster.sh uninstall_soundmaster.sh linux-soak-test.sh soundmaster-daemon soundmaster-ui
 ./install_soundmaster.sh
+```
+
+To run the bundled latency/XRUN soak test against the extracted release binary:
+
+```bash
+./linux-soak-test.sh --duration 60 --tone --out soak-report.json
 ```
 
 Or register the `systemd --user` service directly from any directory:

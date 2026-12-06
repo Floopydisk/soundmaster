@@ -64,8 +64,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 if [[ -z "$DAEMON_BIN" ]]; then
-  if [[ -x "./target/release/soundmaster-daemon" ]]; then
+  if [[ -x "${SCRIPT_DIR}/soundmaster-daemon" ]]; then
+    DAEMON_BIN="${SCRIPT_DIR}/soundmaster-daemon"
+  elif [[ -x "./target/release/soundmaster-daemon" ]]; then
     DAEMON_BIN="./target/release/soundmaster-daemon"
   elif [[ -x "./target/debug/soundmaster-daemon" ]]; then
     DAEMON_BIN="./target/debug/soundmaster-daemon"

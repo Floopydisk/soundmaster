@@ -2,7 +2,9 @@
 
 Automated CI compiles and tests both the **native PipeWire** (`pipewire` feature) and **ALSA fallback** (`--no-default-features`) paths on Ubuntu, including unit tests for stream negotiation, registry hot-plug state, calibration persistence, and real-time zero-allocation guarantees.
 
-Because CI runners lack physical audio hardware, every release must be validated against the manual hardware matrix below and accompanied by repeatable soak-test telemetry from `scripts/linux-soak-test.sh`.
+Because CI runners lack physical audio hardware, every release must be validated against the manual hardware matrix below and accompanied by repeatable soak-test telemetry from `scripts/linux-soak-test.sh` (also bundled directly in the Linux release tarball as `linux-soak-test.sh` alongside `LINUX_HARDWARE_VALIDATION.md`).
+
+> **Current Bench Validation Status:** Automated CI and unit/integration suites pass, while **physical Linux hardware bench validation (H1–H8 below) is PENDING** execution on a real Linux desktop host with attached audio interfaces. Attach signed-off Section 4 results and JSON soak reports from `linux-soak-test.sh` to the release before declaring hardware sign-off complete.
 
 ---
 
@@ -72,14 +74,14 @@ Copy this table into release notes / PR validation comments for each Linux relea
 - **Desktop Session**: (GNOME Wayland / KDE Wayland / X11)
 - **RT Scheduling**: (`SCHED_FIFO prio 70` / `SCHED_OTHER`)
 
-| Target | Backend | Preset / Quantum | Negotiated Latency | Worst CB (µs) | XRUNs / Underruns | Result |
+| Target | Backend | Preset / Quantum | Callback Period / Est. Pipeline Latency | Worst CB (µs) | XRUNs / Underruns | Result |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| H1 USB DAC | linux-pipewire | Low Latency (256 f) | 5.3 ms | | 0 / 0 | PASS / FAIL |
-| H2 HDMI | linux-pipewire | Safe (512 f) | 10.7 ms | | 0 / 0 | PASS / FAIL |
-| H3 Bluetooth A2DP | linux-pipewire | Safe (512 f) | 10.7 ms | | 0 / 0 | PASS / FAIL |
-| H4 Onboard Audio | linux-pipewire | Low Latency (256 f) | 5.3 ms | | 0 / 0 | PASS / FAIL |
-| H5 Mono Mic Calibration | linux-pipewire | Safe (512 f) | 10.7 ms | | 0 / 0 | PASS / FAIL |
-| H6 Tray / No-Tray UI | linux-pipewire | — | — | — | — | PASS / FAIL |
-| H7 ALSA-Only Host | linux-alsa | Safe (512 f) | 10.7 ms | | 0 / 0 | PASS / FAIL |
-| H8 systemd --user | linux-pipewire | — | — | — | — | PASS / FAIL |
+| H1 USB DAC | linux-pipewire | Low Latency (256 f) | 5.3 ms / | | 0 / 0 | PENDING / PASS / FAIL |
+| H2 HDMI | linux-pipewire | Safe (512 f) | 10.7 ms / | | 0 / 0 | PENDING / PASS / FAIL |
+| H3 Bluetooth A2DP | linux-pipewire | Safe (512 f) | 10.7 ms / | | 0 / 0 | PENDING / PASS / FAIL |
+| H4 Onboard Audio | linux-pipewire | Low Latency (256 f) | 5.3 ms / | | 0 / 0 | PENDING / PASS / FAIL |
+| H5 Mono Mic Calibration | linux-pipewire | Safe (512 f) | 10.7 ms / | | 0 / 0 | PENDING / PASS / FAIL |
+| H6 Tray / No-Tray UI | linux-pipewire | — | — | — | — | PENDING / PASS / FAIL |
+| H7 ALSA-Only Host | linux-alsa | Safe (512 f) | 10.7 ms / | | 0 / 0 | PENDING / PASS / FAIL |
+| H8 systemd --user | linux-pipewire | — | — | — | — | PENDING / PASS / FAIL |
 ```
