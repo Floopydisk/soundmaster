@@ -48,6 +48,7 @@ const WAVE_IMG_W: u32 = 480;
 const WAVE_IMG_H: u32 = 72;
 
 /// Event delivered asynchronously from the IPC worker thread back to the UI thread.
+#[allow(clippy::large_enum_variant)]
 enum WorkerEvent {
     Connected { backend: String, sample_rate: u32 },
     Disconnected(String),
@@ -1172,17 +1173,25 @@ fn extract_status(st: &mut UiState) -> Option<StatusSnapshot> {
     } else {
         st.profile.block_size
     };
-    let negotiated_ms = if es.negotiated_latency_us > 0 {
+    let period_ms = if es.negotiated_latency_us > 0 {
         es.negotiated_latency_us as f32 / 1000.0
     } else if negotiated_rate > 0 {
         (negotiated_quantum as f32 / negotiated_rate as f32) * 1000.0
     } else {
         0.0
     };
-    let negotiated_latency_text = SharedString::from(format!(
-        "{} kHz · {negotiated_quantum} f ({negotiated_ms:.1} ms)",
-        negotiated_rate / 1000
-    ));
+    let negotiated_latency_text = if es.measured_pipeline_latency_us > 0 {
+        let pipeline_ms = es.measured_pipeline_latency_us as f32 / 1000.0;
+        SharedString::from(format!(
+            "{} kHz · {negotiated_quantum} f ({period_ms:.1} ms period · {pipeline_ms:.1} ms est.)",
+            negotiated_rate / 1000
+        ))
+    } else {
+        SharedString::from(format!(
+            "{} kHz · {negotiated_quantum} f ({period_ms:.1} ms period)",
+            negotiated_rate / 1000
+        ))
+    };
     let realtime_policy = if es.realtime_policy.is_empty() {
         "Unknown"
     } else {
