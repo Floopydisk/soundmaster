@@ -64,7 +64,7 @@ mod linux_backend {
         }
 
         #[must_use]
-        pub const fn is_engaged(&self) -> bool {
+        pub fn is_engaged(&self) -> bool {
             #[cfg(feature = "pipewire")]
             {
                 self.inner.is_engaged()
@@ -76,7 +76,7 @@ mod linux_backend {
         }
 
         #[must_use]
-        pub fn previous_physical_name(&self) -> Option<&str> {
+        pub fn previous_physical_name(&self) -> Option<String> {
             #[cfg(feature = "pipewire")]
             {
                 self.inner.previous_physical_name()

@@ -22,7 +22,7 @@ thiserror.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = "0.15"
 libc = "0.2"
-pipewire = { version = "0.9", optional = true }
+pipewire = { version = "0.9", features = ["v0_3_49"], optional = true }
 libspa = { version = "0.9", optional = true }
 
 [dev-dependencies]

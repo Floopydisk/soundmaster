@@ -197,6 +197,8 @@ struct RegistrySnapshot {
     default_sink_name: Option<String>,
     default_configured_sink_name: Option<String>,
     default_source_name: Option<String>,
+    last_physical_default_sink_name: Option<String>,
+    last_physical_default_sink_description: Option<String>,
 }
 
 impl RegistrySnapshot {
@@ -240,6 +242,7 @@ struct RegistryState {
     default_sink_name: Option<String>,
     default_configured_sink_name: Option<String>,
     default_source_name: Option<String>,
+    last_physical_default_sink_name: Option<String>,
     virtual_sink_node: Option<Node>,
     snapshot: Arc<RwLock<RegistrySnapshot>>,
     event_tx: mpsc::Sender<DeviceEvent>,
@@ -254,6 +257,7 @@ impl RegistryState {
             default_sink_name: None,
             default_configured_sink_name: None,
             default_source_name: None,
+            last_physical_default_sink_name: None,
             virtual_sink_node: None,
             snapshot,
             event_tx,
@@ -264,6 +268,58 @@ impl RegistryState {
         self.default_sink_name
             .as_deref()
             .or(self.default_configured_sink_name.as_deref())
+    }
+
+    /// Apply a PipeWire `"default"` metadata property update, tracking the most
+    /// recent non-virtual physical default sink and emitting `DefaultChanged` events.
+    fn apply_default_metadata(&mut self, key: &str, raw_value: Option<&str>) {
+        if key != "default.audio.sink"
+            && key != "default.configured.audio.sink"
+            && key != "default.audio.source"
+        {
+            return;
+        }
+        let parsed = raw_value.and_then(parse_metadata_sink_name);
+        let prev_default_sink = self.effective_default_sink_name().map(str::to_owned);
+        let prev_default_source = self.default_source_name.clone();
+        match key {
+            "default.audio.sink" => self.default_sink_name = parsed,
+            "default.configured.audio.sink" => self.default_configured_sink_name = parsed,
+            "default.audio.source" => self.default_source_name = parsed,
+            _ => {}
+        }
+        let next_default_sink = self.effective_default_sink_name().map(str::to_owned);
+        if let Some(ref sink_name) = next_default_sink {
+            if sink_name != VIRTUAL_SINK_NODE_NAME {
+                self.last_physical_default_sink_name = Some(sink_name.clone());
+            }
+        }
+        let next_default_source = self.default_source_name.clone();
+        self.sync_snapshot();
+        if next_default_sink != prev_default_sink {
+            if let Some(ref target_name) = next_default_sink {
+                if let Some(dev) = self
+                    .nodes
+                    .values()
+                    .find(|n| n.kind == NodeKind::Sink && n.node_name == *target_name)
+                    .map(|n| n.info.clone())
+                {
+                    self.emit(DeviceEvent::DefaultChanged(dev));
+                }
+            }
+        }
+        if next_default_source != prev_default_source {
+            if let Some(ref target_name) = next_default_source {
+                if let Some(dev) = self
+                    .nodes
+                    .values()
+                    .find(|n| n.kind == NodeKind::Source && n.node_name == *target_name)
+                    .map(|n| n.info.clone())
+                {
+                    self.emit(DeviceEvent::DefaultChanged(dev));
+                }
+            }
+        }
     }
 
     fn sync_snapshot(&mut self) {
@@ -304,6 +360,16 @@ impl RegistryState {
         monitor_sources.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
         sources.extend(monitor_sources);
 
+        let last_phys_desc = self
+            .last_physical_default_sink_name
+            .as_deref()
+            .map(|phys_name| {
+                sinks
+                    .iter()
+                    .find(|s| node_name_from_id(&s.id) == Some(phys_name))
+                    .map_or_else(|| phys_name.to_string(), |s| s.name.clone())
+            });
+
         if let Ok(mut guard) = self.snapshot.write() {
             guard.sinks = sinks;
             guard.sources = sources;
@@ -314,11 +380,35 @@ impl RegistryState {
             guard
                 .default_source_name
                 .clone_from(&self.default_source_name);
+            guard
+                .last_physical_default_sink_name
+                .clone_from(&self.last_physical_default_sink_name);
+            guard.last_physical_default_sink_description = last_phys_desc;
         }
     }
 
     fn emit(&self, ev: DeviceEvent) {
         let _ = self.event_tx.send(ev);
+    }
+
+    /// Insert a discovered sink or source node, update the thread-safe snapshot,
+    /// and emit a hot-plug [`DeviceEvent::Added`] notification.
+    fn register_node(&mut self, tracked: TrackedNode) {
+        let global_id = tracked.global_id;
+        self.nodes.insert(global_id, tracked);
+        self.sync_snapshot();
+        if let Some(dev) = self.nodes.get(&global_id).map(|n| n.info.clone()) {
+            self.emit(DeviceEvent::Added(dev));
+        }
+    }
+
+    /// Remove a disconnected sink or source node, update the thread-safe snapshot,
+    /// and emit a hot-plug [`DeviceEvent::Removed`] notification.
+    fn unregister_node(&mut self, global_id: u32) {
+        if let Some(removed) = self.nodes.remove(&global_id) {
+            self.sync_snapshot();
+            self.emit(DeviceEvent::Removed(removed.info.id));
+        }
     }
 }
 
@@ -326,6 +416,7 @@ impl RegistryState {
 struct PipeWireRuntime {
     snapshot: Arc<RwLock<RegistrySnapshot>>,
     listeners: Arc<Mutex<Vec<Arc<dyn DeviceChangeListener>>>>,
+    event_tx: mpsc::Sender<DeviceEvent>,
     cmd_tx: pipewire::channel::Sender<ControlCommand>,
     loop_thread: Mutex<Option<JoinHandle<()>>>,
     dispatch_thread: Mutex<Option<JoinHandle<()>>>,
@@ -360,6 +451,9 @@ impl PipeWireRuntime {
                                 sample_rate,
                                 channels,
                             } => listener.on_format_changed(device_id, *sample_rate, *channels),
+                            DeviceEvent::StreamFailed { device_id, reason } => {
+                                listener.on_stream_failed(device_id, reason);
+                            }
                         }
                     }
                 }
@@ -367,10 +461,11 @@ impl PipeWireRuntime {
             .context("spawning PipeWire hot-plug dispatcher thread")?;
 
         let snapshot_for_loop = Arc::clone(&snapshot);
+        let event_tx_for_loop = event_tx.clone();
         let loop_thread = thread::Builder::new()
             .name("pw-control-loop".to_string())
             .spawn(move || {
-                run_control_loop(snapshot_for_loop, event_tx, cmd_rx, ready_tx);
+                run_control_loop(snapshot_for_loop, event_tx_for_loop, cmd_rx, ready_tx);
             })
             .context("spawning PipeWire control main loop thread")?;
 
@@ -378,6 +473,7 @@ impl PipeWireRuntime {
             Ok(Ok(())) => Ok(Arc::new(Self {
                 snapshot,
                 listeners,
+                event_tx,
                 cmd_tx,
                 loop_thread: Mutex::new(Some(loop_thread)),
                 dispatch_thread: Mutex::new(Some(dispatch_thread)),
@@ -402,6 +498,10 @@ impl PipeWireRuntime {
         }
     }
 
+    fn event_sender(&self) -> mpsc::Sender<DeviceEvent> {
+        self.event_tx.clone()
+    }
+
     fn enumerate_outputs(&self) -> Vec<DeviceInfo> {
         self.snapshot
             .read()
@@ -423,8 +523,34 @@ impl PipeWireRuntime {
             .and_then(|s| s.sinks.iter().find(|d| d.is_default).cloned())
     }
 
+    fn current_default_sink_name(&self) -> Option<String> {
+        let snap = self.snapshot.read().ok()?;
+        snap.effective_default_sink_name().map(str::to_owned)
+    }
+
     fn current_physical_default_sink(&self) -> Option<(String, String)> {
         let snap = self.snapshot.read().ok()?;
+        let def_name = snap.effective_default_sink_name()?;
+        if def_name == VIRTUAL_SINK_NODE_NAME {
+            return None;
+        }
+        let desc = snap
+            .sinks
+            .iter()
+            .find(|s| node_name_from_id(&s.id) == Some(def_name))
+            .map_or_else(|| def_name.to_string(), |s| s.name.clone());
+        Some((def_name.to_string(), desc))
+    }
+
+    fn last_physical_default_sink(&self) -> Option<(String, String)> {
+        let snap = self.snapshot.read().ok()?;
+        if let Some(ref name) = snap.last_physical_default_sink_name {
+            let desc = snap
+                .last_physical_default_sink_description
+                .clone()
+                .unwrap_or_else(|| name.clone());
+            return Some((name.clone(), desc));
+        }
         let def_name = snap.effective_default_sink_name()?;
         if def_name == VIRTUAL_SINK_NODE_NAME {
             return None;
@@ -630,35 +756,7 @@ fn handle_registry_global(
                 let Some(key) = key else {
                     return 0;
                 };
-                if key != "default.audio.sink"
-                    && key != "default.configured.audio.sink"
-                    && key != "default.audio.source"
-                {
-                    return 0;
-                }
-                let parsed = value.and_then(parse_metadata_sink_name);
-                let mut st = state_cb.borrow_mut();
-                let prev_default_sink = st.effective_default_sink_name().map(str::to_owned);
-                match key {
-                    "default.audio.sink" => st.default_sink_name = parsed,
-                    "default.configured.audio.sink" => st.default_configured_sink_name = parsed,
-                    "default.audio.source" => st.default_source_name = parsed,
-                    _ => {}
-                }
-                let next_default_sink = st.effective_default_sink_name().map(str::to_owned);
-                st.sync_snapshot();
-                if next_default_sink != prev_default_sink {
-                    if let Some(ref target_name) = next_default_sink {
-                        if let Some(dev) = st
-                            .nodes
-                            .values()
-                            .find(|n| n.kind == NodeKind::Sink && n.node_name == *target_name)
-                            .map(|n| n.info.clone())
-                        {
-                            st.emit(DeviceEvent::DefaultChanged(dev));
-                        }
-                    }
-                }
+                state_cb.borrow_mut().apply_default_metadata(key, value);
                 0
             })
             .register();
@@ -785,14 +883,7 @@ fn handle_registry_global(
     }
 
     let mut st = state.borrow_mut();
-    let is_sink = tracked.kind == NodeKind::Sink;
-    st.nodes.insert(tracked.global_id, tracked);
-    st.sync_snapshot();
-    if is_sink {
-        if let Some(dev) = st.nodes.get(&global.id).map(|n| n.info.clone()) {
-            st.emit(DeviceEvent::Added(dev));
-        }
-    }
+    st.register_node(tracked);
 }
 
 fn handle_registry_remove(state: &Rc<RefCell<RegistryState>>, id: u32) {
@@ -805,12 +896,7 @@ fn handle_registry_remove(state: &Rc<RefCell<RegistryState>>, id: u32) {
     {
         st.default_metadata = None;
     }
-    if let Some(removed) = st.nodes.remove(&id) {
-        st.sync_snapshot();
-        if removed.kind == NodeKind::Sink {
-            st.emit(DeviceEvent::Removed(removed.info.id));
-        }
-    }
+    st.unregister_node(id);
 }
 
 fn create_virtual_sink_on_loop(
@@ -864,7 +950,7 @@ fn create_virtual_sink_on_loop(
 }
 
 fn set_default_sink_on_loop(state: &Rc<RefCell<RegistryState>>, node_name: &str) -> Result<()> {
-    let st = state.borrow();
+    let mut st = state.borrow_mut();
     let Some((_, ref bound)) = st.default_metadata else {
         bail!(
             "PipeWire 'default' metadata object is unavailable; route audio to '{VIRTUAL_SINK_NODE_NAME}' manually with `wpctl set-default` or `pw-metadata`"
@@ -883,11 +969,39 @@ fn set_default_sink_on_loop(state: &Rc<RefCell<RegistryState>>, node_name: &str)
         Some("Spa:String:JSON"),
         Some(&json),
     );
+    st.default_sink_name = Some(node_name.to_string());
+    st.default_configured_sink_name = Some(node_name.to_string());
+    if node_name != VIRTUAL_SINK_NODE_NAME {
+        st.last_physical_default_sink_name = Some(node_name.to_string());
+    }
+    st.sync_snapshot();
     Ok(())
 }
 
+/// Decide which PipeWire sink name (if any) to restore when disabling interception or
+/// stopping the daemon.
+///
+/// Restores only while `soundmaster_virtual` still owns PipeWire's active default route,
+/// so an external user switch to another sink is never overwritten. When restoring,
+/// prefers the most recent user-selected physical sink over the initial startup sink.
+#[must_use]
+pub fn decide_default_sink_restore<'a>(
+    engaged: bool,
+    current_default_sink: Option<&'a str>,
+    latest_physical_sink: Option<&'a str>,
+    initial_physical_sink: Option<&'a str>,
+) -> Option<&'a str> {
+    if !engaged || current_default_sink != Some(VIRTUAL_SINK_NODE_NAME) {
+        return None;
+    }
+    latest_physical_sink
+        .filter(|s| !s.is_empty() && *s != VIRTUAL_SINK_NODE_NAME)
+        .or_else(|| initial_physical_sink.filter(|s| !s.is_empty() && *s != VIRTUAL_SINK_NODE_NAME))
+}
+
 /// RAII guard managing PipeWire's default audio sink routing (`soundmaster_virtual`)
-/// and restoring the user's previous physical sink on disable or daemon shutdown.
+/// and restoring the user's most recent physical sink only if SoundMaster still owns
+/// PipeWire's active default route.
 pub struct PipeWireDefaultGuard {
     runtime: Arc<PipeWireRuntime>,
     previous_sink_name: Option<String>,
@@ -911,6 +1025,10 @@ impl PipeWireDefaultGuard {
 
     /// Route PipeWire default desktop audio into `soundmaster_virtual`.
     pub fn engage(&mut self) -> Result<()> {
+        if let Some((phys_name, phys_desc)) = self.runtime.current_physical_default_sink() {
+            self.previous_sink_name = Some(phys_name);
+            self.previous_sink_description = Some(phys_desc);
+        }
         self.runtime.set_default_sink_name(VIRTUAL_SINK_NODE_NAME)?;
         self.engaged = true;
         tracing::info!(
@@ -921,32 +1039,51 @@ impl PipeWireDefaultGuard {
         Ok(())
     }
 
-    /// Restore the user's previously active physical PipeWire sink.
+    /// Restore the user's most recently selected physical PipeWire sink, but only if
+    /// `soundmaster_virtual` still owns the active default route.
     pub fn restore(&mut self) -> Result<()> {
-        if !self.engaged {
+        let was_engaged = self.engaged;
+        self.engaged = false;
+        if !was_engaged {
             return Ok(());
         }
-        self.engaged = false;
-        if let Some(ref prev) = self.previous_sink_name {
-            self.runtime.set_default_sink_name(prev)?;
+        let current_default = self.runtime.current_default_sink_name();
+        let latest_physical = self.runtime.last_physical_default_sink();
+        let target = decide_default_sink_restore(
+            true,
+            current_default.as_deref(),
+            latest_physical.as_ref().map(|(n, _)| n.as_str()),
+            self.previous_sink_name.as_deref(),
+        );
+        if let Some(sink_name) = target {
+            self.runtime.set_default_sink_name(sink_name)?;
             tracing::info!(
-                restored_sink = %prev,
+                restored_sink = %sink_name,
                 "restored previous PipeWire default audio sink"
+            );
+        } else {
+            tracing::info!(
+                current_default = ?current_default,
+                "preserving user's current PipeWire default sink on restore"
             );
         }
         Ok(())
     }
 
     #[must_use]
-    pub const fn is_engaged(&self) -> bool {
+    pub fn is_engaged(&self) -> bool {
         self.engaged
+            && self.runtime.current_default_sink_name().as_deref() == Some(VIRTUAL_SINK_NODE_NAME)
     }
 
     #[must_use]
-    pub fn previous_physical_name(&self) -> Option<&str> {
+    pub fn previous_physical_name(&self) -> Option<String> {
+        if let Some((_, desc)) = self.runtime.last_physical_default_sink() {
+            return Some(desc);
+        }
         self.previous_sink_description
-            .as_deref()
-            .or(self.previous_sink_name.as_deref())
+            .clone()
+            .or_else(|| self.previous_sink_name.clone())
     }
 }
 
@@ -1060,6 +1197,7 @@ impl StreamFactory for PipeWireBackend {
             device.clone(),
             config.clone(),
             consumer,
+            Some(self.runtime.event_sender()),
         )))
     }
 
@@ -1113,9 +1251,11 @@ pub struct PipeWireOutputStream {
     device: DeviceInfo,
     config: StreamConfig,
     consumer: Option<rtrb::Consumer<f32>>,
+    event_tx: Option<mpsc::Sender<DeviceEvent>>,
     stop_tx: Option<pipewire::channel::Sender<()>>,
     thread: Option<JoinHandle<rtrb::Consumer<f32>>>,
     running: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
     underruns: Arc<AtomicU64>,
     rendered: Arc<AtomicU64>,
     zero_padded: Arc<AtomicU64>,
@@ -1127,16 +1267,23 @@ pub struct PipeWireOutputStream {
 }
 
 impl PipeWireOutputStream {
-    fn new(device: DeviceInfo, config: StreamConfig, consumer: rtrb::Consumer<f32>) -> Self {
+    fn new(
+        device: DeviceInfo,
+        config: StreamConfig,
+        consumer: rtrb::Consumer<f32>,
+        event_tx: Option<mpsc::Sender<DeviceEvent>>,
+    ) -> Self {
         let negotiated_quantum = Arc::new(AtomicU32::new(config.buffer_size));
         let negotiated_sample_rate = Arc::new(AtomicU32::new(config.sample_rate));
         Self {
             device,
             config,
             consumer: Some(consumer),
+            event_tx,
             stop_tx: None,
             thread: None,
             running: Arc::new(AtomicBool::new(false)),
+            stopping: Arc::new(AtomicBool::new(false)),
             underruns: Arc::new(AtomicU64::new(0)),
             rendered: Arc::new(AtomicU64::new(0)),
             zero_padded: Arc::new(AtomicU64::new(0)),
@@ -1157,6 +1304,88 @@ struct OutputRtState {
     scratch: Vec<f32>,
 }
 
+/// Determine how many frames to fill into a dequeued PipeWire playback buffer.
+///
+/// PipeWire >= 0.3.49 provides `pw_buffer.requested` when the graph/resampler
+/// asks for an exact frame count for the current quantum. When `pw_requested`
+/// is `0`, the entire dequeued buffer capacity must be serviced. Never cap this
+/// to the originally configured quantum, because PipeWire may renegotiate to a
+/// larger quantum at runtime.
+#[inline]
+#[must_use]
+fn compute_output_target_frames(max_frames_in_buf: usize, pw_requested: usize) -> usize {
+    if pw_requested > 0 {
+        pw_requested.min(max_frames_in_buf)
+    } else {
+        max_frames_in_buf
+    }
+}
+
+/// Map one interleaved engine frame into a target PipeWire output channel sample.
+#[inline]
+fn output_frame_sample(src_frame: &[f32], stream_channels: usize, ch: usize) -> f32 {
+    if stream_channels == 1 && ch == 0 {
+        if src_frame.len() >= 2 {
+            return (src_frame[0] + src_frame[1]) * 0.5;
+        }
+        return src_frame.first().copied().unwrap_or(0.0);
+    }
+    if src_frame.len() == 1 && ch < 2 {
+        src_frame[0]
+    } else if ch < src_frame.len() {
+        src_frame[ch]
+    } else {
+        0.0
+    }
+}
+
+/// Drain `target_frames` from `consumer` into `raw_bytes` in `scratch`-sized chunks
+/// without heap allocations or truncating buffers larger than `scratch`.
+///
+/// Returns `(frames_written, zero_padded_frames)`.
+fn fill_output_buffer_chunked(
+    consumer: &mut rtrb::Consumer<f32>,
+    scratch: &mut [f32],
+    raw_bytes: &mut [u8],
+    target_frames: usize,
+    engine_ch: usize,
+    stream_ch: usize,
+) -> (usize, u64) {
+    let engine_ch = engine_ch.max(1);
+    let stream_ch = stream_ch.max(1);
+    let stride = stream_ch * std::mem::size_of::<f32>();
+    let max_frames = raw_bytes.len() / stride.max(1);
+    let frames_to_write = target_frames.min(max_frames);
+    let scratch_cap_frames = scratch.len() / engine_ch;
+    if frames_to_write == 0 || scratch_cap_frames == 0 {
+        return (0, 0);
+    }
+
+    let mut offset_frame = 0usize;
+    let mut total_read_frames = 0usize;
+    while offset_frame < frames_to_write {
+        let chunk_frames = (frames_to_write - offset_frame).min(scratch_cap_frames);
+        let engine_samples = chunk_frames * engine_ch;
+        let read = pop_frames(consumer, &mut scratch[..engine_samples], engine_ch);
+        total_read_frames += read / engine_ch;
+
+        for f in 0..chunk_frames {
+            let src_base = f * engine_ch;
+            let src_frame = &scratch[src_base..src_base + engine_ch];
+            let dst_base = (offset_frame + f) * stream_ch;
+            for ch in 0..stream_ch {
+                let sample = output_frame_sample(src_frame, stream_ch, ch);
+                let byte_off = (dst_base + ch) * std::mem::size_of::<f32>();
+                raw_bytes[byte_off..byte_off + 4].copy_from_slice(&sample.to_ne_bytes());
+            }
+        }
+        offset_frame += chunk_frames;
+    }
+
+    let zero_padded = frames_to_write.saturating_sub(total_read_frames) as u64;
+    (frames_to_write, zero_padded)
+}
+
 impl AudioOutputStream for PipeWireOutputStream {
     #[allow(clippy::too_many_lines)]
     fn start(&mut self) -> Result<()> {
@@ -1171,11 +1400,14 @@ impl AudioOutputStream for PipeWireOutputStream {
 
         let (stop_tx, stop_rx) = pipewire::channel::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
+        self.stopping.store(false, Ordering::Release);
         self.running.store(true, Ordering::Release);
 
         let device = self.device.clone();
         let config = self.config.clone();
+        let event_tx = self.event_tx.clone();
         let running = Arc::clone(&self.running);
+        let stopping = Arc::clone(&self.stopping);
         let underruns = Arc::clone(&self.underruns);
         let rendered = Arc::clone(&self.rendered);
         let zero_padded = Arc::clone(&self.zero_padded);
@@ -1268,15 +1500,45 @@ impl AudioOutputStream for PipeWireOutputStream {
                 let rendered_proc = Arc::clone(&rendered);
                 let zeros_proc = Arc::clone(&zero_padded);
                 let err_state = Arc::clone(&last_error);
+                let running_state = Arc::clone(&running);
+                let stopping_state = Arc::clone(&stopping);
+                let failed_device_id = device.id.clone();
+                let failed_event_tx = event_tx.clone();
+                let ml_for_state = mainloop.downgrade();
 
-                let requested_quantum = (config.buffer_size as usize).max(32);
                 let listener = match stream
                     .add_local_listener_with_user_data(rt_state)
-                    .state_changed(move |_stream, _data, _old, new_state| {
-                        if let StreamState::Error(msg) = new_state {
+                    .state_changed(move |_stream, _data, old_state, new_state| {
+                        // Control-thread callback (non-RT): detect fatal errors or unexpected
+                        // disconnects so SinkManager can retire and recreate the sink.
+                        let failure_reason = match new_state {
+                            StreamState::Error(msg) => {
+                                Some(format!("PipeWire output error: {msg}"))
+                            }
+                            StreamState::Unconnected
+                                if matches!(
+                                    old_state,
+                                    StreamState::Streaming | StreamState::Paused
+                                ) && !stopping_state.load(Ordering::Acquire) =>
+                            {
+                                Some("PipeWire output stream disconnected unexpectedly".to_string())
+                            }
+                            _ => None,
+                        };
+                        if let Some(reason) = failure_reason {
                             metrics_xrun.record_xrun();
+                            running_state.store(false, Ordering::Release);
                             if let Ok(mut slot) = err_state.lock() {
-                                *slot = Some(format!("PipeWire output error: {msg}"));
+                                *slot = Some(reason.clone());
+                            }
+                            if let Some(ref tx) = failed_event_tx {
+                                let _ = tx.send(DeviceEvent::StreamFailed {
+                                    device_id: failed_device_id.clone(),
+                                    reason,
+                                });
+                            }
+                            if let Some(ml) = ml_for_state.upgrade() {
+                                ml.quit();
                             }
                         }
                     })
@@ -1304,6 +1566,7 @@ impl AudioOutputStream for PipeWireOutputStream {
                         let Some(mut pw_buf) = stream.dequeue_buffer() else {
                             return;
                         };
+                        let pw_requested = usize::try_from(pw_buf.requested()).unwrap_or(0);
                         let datas = pw_buf.datas_mut();
                         if datas.is_empty() {
                             return;
@@ -1315,10 +1578,8 @@ impl AudioOutputStream for PipeWireOutputStream {
                             return;
                         };
                         let max_frames_in_buf = raw_bytes.len() / stride.max(1);
-                        let scratch_max_frames = data.scratch.len() / engine_ch;
-                        let target_frames = max_frames_in_buf
-                            .min(requested_quantum)
-                            .min(scratch_max_frames);
+                        let target_frames =
+                            compute_output_target_frames(max_frames_in_buf, pw_requested);
 
                         if target_frames == 0 {
                             let chunk = datas[0].chunk_mut();
@@ -1330,41 +1591,25 @@ impl AudioOutputStream for PipeWireOutputStream {
 
                         negotiated_quantum_proc.store(target_frames as u32, Ordering::Relaxed);
 
-                        let engine_samples = target_frames * engine_ch;
-                        let read = pop_frames(
+                        let (written_frames, zero_padded) = fill_output_buffer_chunked(
                             &mut data.consumer,
-                            &mut data.scratch[..engine_samples],
+                            &mut data.scratch,
+                            raw_bytes,
+                            target_frames,
                             engine_ch,
+                            stream_ch,
                         );
-                        let read_frames = read / engine_ch;
-                        if read_frames < target_frames {
+                        if zero_padded > 0 {
                             underruns_proc.fetch_add(1, Ordering::Relaxed);
-                            zeros_proc
-                                .fetch_add((target_frames - read_frames) as u64, Ordering::Relaxed);
-                        }
-
-                        // Write interleaved f32 samples directly into PipeWire's DMA/shared buffer.
-                        for frame in 0..target_frames {
-                            let src_base = frame * engine_ch;
-                            let dst_base = frame * stream_ch;
-                            for ch in 0..stream_ch {
-                                let sample = if ch < engine_ch {
-                                    data.scratch[src_base + ch]
-                                } else {
-                                    0.0
-                                };
-                                let byte_off = (dst_base + ch) * std::mem::size_of::<f32>();
-                                raw_bytes[byte_off..byte_off + 4]
-                                    .copy_from_slice(&sample.to_ne_bytes());
-                            }
+                            zeros_proc.fetch_add(zero_padded, Ordering::Relaxed);
                         }
 
                         let chunk = datas[0].chunk_mut();
                         *chunk.offset_mut() = 0;
                         *chunk.stride_mut() = stride as i32;
-                        *chunk.size_mut() = (target_frames * stride) as u32;
+                        *chunk.size_mut() = (written_frames * stride) as u32;
 
-                        rendered_proc.fetch_add(target_frames as u64, Ordering::Relaxed);
+                        rendered_proc.fetch_add(written_frames as u64, Ordering::Relaxed);
 
                         // Update lock-free output timing snapshot from PipeWire stream time.
                         let sr = data.sample_rate.max(8_000);
@@ -1483,6 +1728,7 @@ impl AudioOutputStream for PipeWireOutputStream {
     }
 
     fn stop(&mut self) -> Result<()> {
+        self.stopping.store(true, Ordering::Release);
         self.running.store(false, Ordering::Release);
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
@@ -1614,6 +1860,40 @@ struct InputRtState {
     sample_rate: u32,
     scratch: Vec<f32>,
     wakeup: Option<Arc<Wakeup>>,
+}
+
+#[inline]
+fn read_ne_f32(bytes: &[u8], byte_offset: usize) -> f32 {
+    f32::from_ne_bytes([
+        bytes[byte_offset],
+        bytes[byte_offset + 1],
+        bytes[byte_offset + 2],
+        bytes[byte_offset + 3],
+    ])
+}
+
+/// Convert one interleaved `f32` capture frame (from PipeWire shared memory bytes) into
+/// engine channel `ch`. When `engine_ch == 1` (e.g. mono calibration capture) and the
+/// PipeWire source delivers stereo or multichannel audio, downmixes L+R via `(L + R) * 0.5`
+/// to match the ALSA backend.
+#[inline]
+fn capture_frame_sample(frame_bytes: &[u8], stream_ch: usize, engine_ch: usize, ch: usize) -> f32 {
+    if stream_ch == 0 {
+        return 0.0;
+    }
+    if engine_ch == 1 && ch == 0 {
+        if stream_ch >= 2 {
+            return (read_ne_f32(frame_bytes, 0) + read_ne_f32(frame_bytes, 4)) * 0.5;
+        }
+        return read_ne_f32(frame_bytes, 0);
+    }
+    if stream_ch == 1 {
+        read_ne_f32(frame_bytes, 0)
+    } else if ch < stream_ch {
+        read_ne_f32(frame_bytes, ch * 4)
+    } else {
+        0.0
+    }
 }
 
 impl AudioInputStream for PipeWireInputStream {
@@ -1799,26 +2079,11 @@ impl AudioInputStream for PipeWireInputStream {
                             let mut active_in_chunk = 0u64;
                             for f in 0..chunk_frames {
                                 let src_frame_byte = (offset_frame + f) * stride;
+                                let frame_bytes = &slice[src_frame_byte..src_frame_byte + stride];
                                 let mut frame_active = false;
                                 for ch in 0..engine_ch {
-                                    let sample = if ch < stream_ch {
-                                        let off = src_frame_byte + ch * 4;
-                                        f32::from_ne_bytes([
-                                            slice[off],
-                                            slice[off + 1],
-                                            slice[off + 2],
-                                            slice[off + 3],
-                                        ])
-                                    } else if stream_ch == 1 {
-                                        f32::from_ne_bytes([
-                                            slice[src_frame_byte],
-                                            slice[src_frame_byte + 1],
-                                            slice[src_frame_byte + 2],
-                                            slice[src_frame_byte + 3],
-                                        ])
-                                    } else {
-                                        0.0
-                                    };
+                                    let sample =
+                                        capture_frame_sample(frame_bytes, stream_ch, engine_ch, ch);
                                     if sample.abs() > 1.0e-5 {
                                         frame_active = true;
                                     }
@@ -2164,5 +2429,181 @@ mod tests {
             rx.try_recv().expect("remove event"),
             DeviceEvent::Removed(id) if id == "pw:alsa_output.usb-DAC-00.analog-stereo"
         ));
+    }
+
+    #[test]
+    fn source_hotplug_emits_added_and_removed_events_and_updates_snapshot() {
+        let snapshot = Arc::new(RwLock::new(RegistrySnapshot::default()));
+        let (tx, rx) = mpsc::channel();
+        let mut st = RegistryState::new(Arc::clone(&snapshot), tx);
+
+        let mic = TrackedNode {
+            global_id: 42,
+            node_name: "alsa_input.usb-Blue_Yeti.analog-stereo".to_string(),
+            kind: NodeKind::Source,
+            info: DeviceInfo {
+                id: stable_node_id(Some("alsa_input.usb-Blue_Yeti.analog-stereo"), None, 42),
+                name: "Blue Yeti".to_string(),
+                sample_rate: 48_000,
+                channels: 2,
+                is_default: false,
+                device_type: DeviceType::UsbDac,
+            },
+        };
+        st.register_node(mic);
+        assert!(matches!(
+            rx.try_recv().expect("source added event"),
+            DeviceEvent::Added(dev) if dev.id == "pw:alsa_input.usb-Blue_Yeti.analog-stereo"
+        ));
+        assert_eq!(snapshot.read().expect("read").sources.len(), 1);
+
+        st.unregister_node(42);
+        assert!(matches!(
+            rx.try_recv().expect("source removed event"),
+            DeviceEvent::Removed(id) if id == "pw:alsa_input.usb-Blue_Yeti.analog-stereo"
+        ));
+        assert!(snapshot.read().expect("read").sources.is_empty());
+    }
+
+    #[test]
+    fn output_buffer_chunked_fills_oversized_buffers_without_truncation() {
+        // PipeWire renegotiated a 1024-frame buffer while our scratch buffer only holds 256 frames.
+        let engine_ch = 2usize;
+        let stream_ch = 2usize;
+        let target_frames = 1024usize;
+        let (mut prod, mut cons) = rtrb::RingBuffer::<f32>::new(target_frames * engine_ch + 64);
+
+        for frame in 0..target_frames {
+            let l = (frame as f32) * 0.0005;
+            let r = -l;
+            prod.push(l).expect("push L");
+            prod.push(r).expect("push R");
+        }
+
+        let mut scratch = vec![0.0_f32; 256 * engine_ch];
+        let mut raw_bytes = vec![0u8; target_frames * stream_ch * std::mem::size_of::<f32>()];
+        let (written, zero_padded) = fill_output_buffer_chunked(
+            &mut cons,
+            &mut scratch,
+            &mut raw_bytes,
+            target_frames,
+            engine_ch,
+            stream_ch,
+        );
+
+        assert_eq!(written, target_frames);
+        assert_eq!(zero_padded, 0);
+        // Verify first, middle, and final frames (proving tail past scratch size is intact).
+        for check_frame in [0usize, 255, 256, 511, 512, 1023] {
+            let base = check_frame * stream_ch * 4;
+            let got_l = read_ne_f32(&raw_bytes, base);
+            let got_r = read_ne_f32(&raw_bytes, base + 4);
+            let expected_l = (check_frame as f32) * 0.0005;
+            assert!((got_l - expected_l).abs() < 1e-6);
+            assert!((got_r + expected_l).abs() < 1e-6);
+        }
+
+        // Verify target-frame computation never caps to a small configured quantum.
+        assert_eq!(compute_output_target_frames(2048, 0), 2048);
+        assert_eq!(compute_output_target_frames(2048, 1024), 1024);
+        assert_eq!(compute_output_target_frames(512, 1024), 512);
+    }
+
+    #[test]
+    fn capture_frame_sample_downmixes_stereo_to_mono_and_duplicates_mono_to_stereo() {
+        let mut stereo_frame = [0u8; 8];
+        stereo_frame[0..4].copy_from_slice(&0.25_f32.to_ne_bytes());
+        stereo_frame[4..8].copy_from_slice(&(-0.5_f32).to_ne_bytes());
+
+        // Mono calibration capture downmixes stereo L+R by averaging.
+        assert_eq!(capture_frame_sample(&stereo_frame, 2, 1, 0), -0.125);
+        // Stereo capture preserves both channels.
+        assert_eq!(capture_frame_sample(&stereo_frame, 2, 2, 0), 0.25);
+        assert_eq!(capture_frame_sample(&stereo_frame, 2, 2, 1), -0.5);
+
+        // Mono mic duplicates into both stereo channels.
+        let mono_frame = 0.75_f32.to_ne_bytes();
+        assert_eq!(capture_frame_sample(&mono_frame, 1, 2, 0), 0.75);
+        assert_eq!(capture_frame_sample(&mono_frame, 1, 2, 1), 0.75);
+        assert_eq!(capture_frame_sample(&mono_frame, 1, 1, 0), 0.75);
+    }
+
+    #[test]
+    fn default_sink_restore_preserves_user_choice_and_prefers_latest_physical_sink() {
+        // 1. Still on soundmaster_virtual -> restore most recent physical sink.
+        assert_eq!(
+            decide_default_sink_restore(
+                true,
+                Some(VIRTUAL_SINK_NODE_NAME),
+                Some("alsa_output.usb-Headphones"),
+                Some("alsa_output.pci-Speakers"),
+            ),
+            Some("alsa_output.usb-Headphones")
+        );
+
+        // 2. User manually switched default away from soundmaster_virtual -> do NOT overwrite!
+        assert_eq!(
+            decide_default_sink_restore(
+                true,
+                Some("alsa_output.usb-Headphones"),
+                Some("alsa_output.usb-Headphones"),
+                Some("alsa_output.pci-Speakers"),
+            ),
+            None
+        );
+
+        // 3. Not engaged -> no-op.
+        assert_eq!(
+            decide_default_sink_restore(
+                false,
+                Some(VIRTUAL_SINK_NODE_NAME),
+                Some("alsa_output.pci-Speakers"),
+                Some("alsa_output.pci-Speakers"),
+            ),
+            None
+        );
+
+        // 4. RegistryState tracks latest non-virtual default sink across external switches.
+        let snapshot = Arc::new(RwLock::new(RegistrySnapshot::default()));
+        let (tx, _rx) = mpsc::channel();
+        let mut st = RegistryState::new(Arc::clone(&snapshot), tx);
+        st.apply_default_metadata(
+            "default.audio.sink",
+            Some(&format_metadata_sink_json("alsa_output.pci-Speakers")),
+        );
+        assert_eq!(
+            snapshot
+                .read()
+                .expect("read")
+                .last_physical_default_sink_name
+                .as_deref(),
+            Some("alsa_output.pci-Speakers")
+        );
+        // Switching to soundmaster_virtual must NOT overwrite last_physical_default_sink_name.
+        st.apply_default_metadata(
+            "default.audio.sink",
+            Some(&format_metadata_sink_json(VIRTUAL_SINK_NODE_NAME)),
+        );
+        assert_eq!(
+            snapshot
+                .read()
+                .expect("read")
+                .last_physical_default_sink_name
+                .as_deref(),
+            Some("alsa_output.pci-Speakers")
+        );
+        // External user switch to USB headphones updates last_physical_default_sink_name.
+        st.apply_default_metadata(
+            "default.audio.sink",
+            Some(&format_metadata_sink_json("alsa_output.usb-Headphones")),
+        );
+        assert_eq!(
+            snapshot
+                .read()
+                .expect("read")
+                .last_physical_default_sink_name
+                .as_deref(),
+            Some("alsa_output.usb-Headphones")
+        );
     }
 }
