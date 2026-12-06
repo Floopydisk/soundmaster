@@ -226,7 +226,9 @@ jobs:
           cp packaging/linux/README.md "$STAGE/README-LINUX.md"
           cp crates/assets/icon.png "$STAGE/icon.png"
           cp docs/LINUX_LATENCY_GUIDE.md "$STAGE/LINUX_LATENCY_GUIDE.md"
-          chmod +x "$STAGE/install_soundmaster.sh" "$STAGE/uninstall_soundmaster.sh"
+          cp docs/LINUX_HARDWARE_VALIDATION.md "$STAGE/LINUX_HARDWARE_VALIDATION.md"
+          cp scripts/linux-soak-test.sh "$STAGE/linux-soak-test.sh"
+          chmod +x "$STAGE/install_soundmaster.sh" "$STAGE/uninstall_soundmaster.sh" "$STAGE/linux-soak-test.sh"
           tar -C dist -czf "release-assets/SoundMaster-${VER}-linux-x64.tar.gz" "SoundMaster-${VER}-linux-x64"
           (cd release-assets && sha256sum "SoundMaster-${VER}-linux-x64.tar.gz" > SHA256SUMS-linux-x64.txt)
 
