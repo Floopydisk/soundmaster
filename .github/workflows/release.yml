@@ -7,8 +7,13 @@ on:
         description: "Git tag created by release-please (e.g. v0.1.1)"
         required: true
         type: string
+      ref:
+        description: "Optional Git ref/SHA to check out (used while release is in draft)"
+        required: false
+        default: ""
+        type: string
       draft:
-        description: "Publish as draft GitHub Release"
+        description: "Keep GitHub Release as draft after uploading assets"
         required: false
         default: false
         type: boolean
@@ -45,7 +50,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.ref || inputs.tag || github.ref }}
 
       - name: Resolve & validate SemVer version
         id: version
@@ -101,7 +106,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.ref || inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -182,7 +187,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.ref || inputs.tag || github.ref }}
 
       - name: Install Linux desktop & audio dependencies
         run: |
@@ -244,7 +249,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.ref || inputs.tag || github.ref }}
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -261,12 +266,45 @@ jobs:
               > final-assets/SHA256SUMS.txt
           ls -la final-assets/
 
-      - name: Attach installers & checksums to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.verify.outputs.tag }}
-          name: SoundMaster ${{ needs.verify.outputs.tag }}
-          draft: ${{ inputs.draft == true }}
-          prerelease: ${{ needs.verify.outputs.prerelease == 'true' }}
-          generate_release_notes: ${{ github.event_name == 'workflow_dispatch' }}
-          files: final-assets/*
+      - name: Upload installers & publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          TARGET_REF: ${{ inputs.ref || github.sha }}
+          WANT_DRAFT: ${{ inputs.draft == true }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.prerelease == 'true' }}
+        run: |
+          set -euo pipefail
+          # Find an existing release (including drafts created by release-please).
+          RELEASE_INFO="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | {id, draft}" | head -n 1 || true)"
+
+          if [ -z "$RELEASE_INFO" ]; then
+            CREATE_ARGS=(
+              "$TAG"
+              --repo "$GITHUB_REPOSITORY"
+              --title "SoundMaster $TAG"
+              --target "$TARGET_REF"
+              --draft
+              --generate-notes
+            )
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+            CURRENT_DRAFT="true"
+          else
+            CURRENT_DRAFT="$(printf '%s' "$RELEASE_INFO" | jq -r '.draft')"
+          fi
+
+          # Upload all Windows & Linux installers and checksums before exposing the release.
+          gh release upload "$TAG" final-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+
+          # Atomically publish the draft release once every asset is uploaded.
+          if [ "$CURRENT_DRAFT" = "true" ] && [ "$WANT_DRAFT" != "true" ]; then
+            EDIT_ARGS=("$TAG" --repo "$GITHUB_REPOSITORY" --draft=false)
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              EDIT_ARGS+=(--prerelease)
+            fi
+            gh release edit "${EDIT_ARGS[@]}"
+          fi

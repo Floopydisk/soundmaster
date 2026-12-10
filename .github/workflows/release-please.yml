@@ -49,19 +49,29 @@ jobs:
             exit 0
           fi
 
-          echo "::warning::release-please exited with failure; checking if a release was already created for commit $GITHUB_SHA before a transient socket reset..."
-          RELEASE_JSON="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" 2>/dev/null || true)"
-          LATEST_TAG="$(printf '%s' "$RELEASE_JSON" | jq -r '.tag_name // empty')"
-          ASSET_COUNT="$(printf '%s' "$RELEASE_JSON" | jq -r '(.assets // []) | length')"
+          echo "::warning::release-please exited with failure; checking if a release (draft or published) was already created for commit $GITHUB_SHA before a transient socket reset..."
+          MANIFEST_VER="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$GITHUB_SHA" --jq '.content' 2>/dev/null | base64 -d | jq -r '."." // empty' || true)"
+          EXPECTED_TAG="${MANIFEST_VER:+v$MANIFEST_VER}"
+          RELEASES_JSON="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=10" 2>/dev/null || echo '[]')"
 
-          if [ -n "$LATEST_TAG" ]; then
-            TAG_SHA="$(gh api "repos/$GITHUB_REPOSITORY/commits/$LATEST_TAG" --jq '.sha' 2>/dev/null || true)"
-            if [ "$TAG_SHA" = "$GITHUB_SHA" ] && [ "$ASSET_COUNT" = "0" ]; then
-              echo "::notice::Recovered release $LATEST_TAG created on $GITHUB_SHA despite post-release API error; proceeding to build and attach installers."
-              echo "release_created=true" >> "$GITHUB_OUTPUT"
-              echo "tag_name=$LATEST_TAG" >> "$GITHUB_OUTPUT"
-              exit 0
+          MATCH_TAG=""
+          if [ -n "$EXPECTED_TAG" ]; then
+            MATCH_JSON="$(printf '%s' "$RELEASES_JSON" | jq -c --arg tag "$EXPECTED_TAG" '.[] | select(.tag_name == $tag and ((.assets // []) | length) == 0)' | head -n 1 || true)"
+            if [ -n "$MATCH_JSON" ]; then
+              TARGET_COMMITISH="$(printf '%s' "$MATCH_JSON" | jq -r '.target_commitish // empty')"
+              IS_DRAFT="$(printf '%s' "$MATCH_JSON" | jq -r '.draft // false')"
+              TAG_SHA="$(gh api "repos/$GITHUB_REPOSITORY/commits/$EXPECTED_TAG" --jq '.sha' 2>/dev/null || true)"
+              if [ "$TARGET_COMMITISH" = "$GITHUB_SHA" ] || [ "$TAG_SHA" = "$GITHUB_SHA" ] || [ "$IS_DRAFT" = "true" ]; then
+                MATCH_TAG="$EXPECTED_TAG"
+              fi
             fi
+          fi
+
+          if [ -n "$MATCH_TAG" ]; then
+            echo "::notice::Recovered release $MATCH_TAG created on $GITHUB_SHA despite post-release API error; proceeding to build and attach installers."
+            echo "release_created=true" >> "$GITHUB_OUTPUT"
+            echo "tag_name=$MATCH_TAG" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
           echo "::error::release-please failed before creating a release for $GITHUB_SHA."
@@ -74,4 +84,5 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       tag: ${{ needs.release-please.outputs.tag_name }}
+      ref: ${{ github.sha }}
     secrets: inherit
