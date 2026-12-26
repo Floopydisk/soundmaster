@@ -1,5 +1,5 @@
 ; Inno Setup 6 Installer Script for SoundMaster Virtual Audio Router & DSP
-; Compile with: iscc.exe /DMyAppVersion=0.1.3 packaging\windows\soundmaster.iss
+; Compile with: iscc.exe packaging\windows\soundmaster.iss (optionally pass /DMyAppVersion=<version>)
 ; (Run scripts\generate-icon.ps1 first if crates\assets\icon.ico does not exist yet.)
 
 #ifndef MyAppVersion
