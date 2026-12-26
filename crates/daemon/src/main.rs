@@ -433,12 +433,21 @@ impl EngineRuntime {
     }
 }
 
+/// Control request sent to the daemon's main async loop to reconfigure or recover
+/// the active audio pipeline session.
+#[derive(Debug, Clone)]
+enum SessionRestartRequest {
+    Reconfigure { sample_rate: u32, block_size: u32 },
+    RecoverCapture { reason: String },
+}
+
 /// Hot-plug listener logging device topology changes and refreshing cached endpoints.
 struct DaemonDeviceListener {
     backend: PlatformBackend,
     devices_cache: Arc<Mutex<Vec<DeviceInfo>>>,
     input_devices_cache: Arc<Mutex<Vec<DeviceInfo>>>,
-    sink_events: Arc<Mutex<Option<SinkEventSender>>>,
+    session: Arc<SharedSessionHandle>,
+    restart_tx: tokio::sync::mpsc::UnboundedSender<SessionRestartRequest>,
     device_generation: Arc<AtomicU64>,
 }
 
@@ -458,11 +467,7 @@ impl DaemonDeviceListener {
     }
 
     fn emit(&self, ev: ManagerEvent) {
-        if let Ok(guard) = self.sink_events.lock() {
-            if let Some(tx) = guard.as_ref() {
-                tx.send(ev);
-            }
-        }
+        self.session.send_sink_event(ev);
     }
 }
 
@@ -497,6 +502,21 @@ impl DeviceChangeListener for DaemonDeviceListener {
     }
 
     fn on_stream_failed(&self, device_id: &str, reason: &str) {
+        let is_capture = self.session.runtime().is_some_and(|rt| {
+            !rt.capture_device_id.is_empty() && rt.capture_device_id == device_id
+        });
+        if is_capture {
+            tracing::warn!(
+                id = %device_id,
+                reason = %reason,
+                "audio capture stream failed; scheduling automatic pipeline session recovery"
+            );
+            self.refresh();
+            let _ = self.restart_tx.send(SessionRestartRequest::RecoverCapture {
+                reason: reason.to_string(),
+            });
+            return;
+        }
         tracing::warn!(
             id = %device_id,
             reason = %reason,
@@ -564,7 +584,7 @@ struct DaemonIpcHandler {
     input_devices_cache: Arc<Mutex<Vec<DeviceInfo>>>,
     session: Arc<SharedSessionHandle>,
     cal_shared: Arc<calibration::CalibrationShared>,
-    restart_tx: tokio::sync::mpsc::UnboundedSender<(u32, u32)>,
+    restart_tx: tokio::sync::mpsc::UnboundedSender<SessionRestartRequest>,
 }
 
 impl DaemonIpcHandler {
@@ -618,7 +638,10 @@ impl IpcHandler for DaemonIpcHandler {
                     let (sr, bs) = (profile.sample_rate, profile.block_size);
                     self.state.publish_profile(profile);
                     if sr_changed {
-                        let _ = self.restart_tx.send((sr, bs));
+                        let _ = self.restart_tx.send(SessionRestartRequest::Reconfigure {
+                            sample_rate: sr,
+                            block_size: bs,
+                        });
                     } else {
                         self.session.send_sink_event(ManagerEvent::RoutingChanged);
                     }
@@ -776,14 +799,20 @@ impl IpcHandler for DaemonIpcHandler {
                             p.latency_preset = None;
                         }
                     });
-                    let _ = self.restart_tx.send((sample_rate, block_size));
+                    let _ = self.restart_tx.send(SessionRestartRequest::Reconfigure {
+                        sample_rate,
+                        block_size,
+                    });
                     let updated = (**self.state.profile.load()).clone();
                     IpcResponse::Profile(updated)
                 }
                 IpcCommand::SetLatencyPreset { preset } => {
                     let (sr, bs) = {
                         let current = self.state.profile.load();
-                        let next_bs = preset.map_or(current.block_size, |p| p.block_size());
+                        let next_bs = preset.map_or(
+                            current.block_size,
+                            engine_core::profile::LatencyPreset::block_size,
+                        );
                         (current.sample_rate, next_bs)
                     };
                     self.state.update_profile(|p| {
@@ -792,7 +821,10 @@ impl IpcHandler for DaemonIpcHandler {
                             p.block_size = selected.block_size();
                         }
                     });
-                    let _ = self.restart_tx.send((sr, bs));
+                    let _ = self.restart_tx.send(SessionRestartRequest::Reconfigure {
+                        sample_rate: sr,
+                        block_size: bs,
+                    });
                     let updated = (**self.state.profile.load()).clone();
                     IpcResponse::Profile(updated)
                 }
@@ -861,7 +893,10 @@ impl IpcHandler for DaemonIpcHandler {
                         let (sr, bs) = (loaded.sample_rate, loaded.block_size);
                         self.state.publish_profile(loaded.clone());
                         if sr_changed {
-                            let _ = self.restart_tx.send((sr, bs));
+                            let _ = self.restart_tx.send(SessionRestartRequest::Reconfigure {
+                                sample_rate: sr,
+                                block_size: bs,
+                            });
                         } else {
                             self.session.send_sink_event(ManagerEvent::RoutingChanged);
                         }
@@ -1479,14 +1514,16 @@ fn register_hotplug_monitor(
     backend: &PlatformBackend,
     devices_cache: &Arc<Mutex<Vec<DeviceInfo>>>,
     input_devices_cache: &Arc<Mutex<Vec<DeviceInfo>>>,
-    sink_events: &Arc<Mutex<Option<SinkEventSender>>>,
+    session: &Arc<SharedSessionHandle>,
+    restart_tx: &tokio::sync::mpsc::UnboundedSender<SessionRestartRequest>,
     device_generation: &Arc<AtomicU64>,
 ) -> Option<backend_windows::enumerator::HotPlugMonitor> {
     let listener = Arc::new(DaemonDeviceListener {
         backend: backend.clone(),
         devices_cache: Arc::clone(devices_cache),
         input_devices_cache: Arc::clone(input_devices_cache),
-        sink_events: Arc::clone(sink_events),
+        session: Arc::clone(session),
+        restart_tx: restart_tx.clone(),
         device_generation: Arc::clone(device_generation),
     });
     match backend_windows::enumerator::HotPlugMonitor::register(listener) {
@@ -1503,14 +1540,16 @@ fn register_hotplug_monitor(
     backend: &PlatformBackend,
     devices_cache: &Arc<Mutex<Vec<DeviceInfo>>>,
     input_devices_cache: &Arc<Mutex<Vec<DeviceInfo>>>,
-    sink_events: &Arc<Mutex<Option<SinkEventSender>>>,
+    session: &Arc<SharedSessionHandle>,
+    restart_tx: &tokio::sync::mpsc::UnboundedSender<SessionRestartRequest>,
     device_generation: &Arc<AtomicU64>,
 ) {
     let listener = Arc::new(DaemonDeviceListener {
         backend: backend.clone(),
         devices_cache: Arc::clone(devices_cache),
         input_devices_cache: Arc::clone(input_devices_cache),
-        sink_events: Arc::clone(sink_events),
+        session: Arc::clone(session),
+        restart_tx: restart_tx.clone(),
         device_generation: Arc::clone(device_generation),
     });
     backend.register_hotplug_listener(listener);
@@ -1815,6 +1854,42 @@ fn main() -> Result<()> {
     }
 }
 
+/// Wait for an OS termination signal (`SIGINT`, `SIGTERM`, or `SIGHUP` on Unix; `Ctrl+C` on Windows)
+/// so `systemctl --user stop`, desktop logout, or terminal interrupt always runs graceful teardown
+/// (restoring `PipeWire`'s default sink and removing the IPC socket).
+async fn wait_for_os_shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sighup = signal(SignalKind::hangup()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "SIGINT",
+            () = async {
+                match sigterm.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => "SIGTERM",
+            () = async {
+                match sighup.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => "SIGHUP",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "Ctrl+C"
+    }
+}
+
 fn run_daemon(
     opts: service::DaemonCliOptions,
     external_shutdown: Option<Arc<tokio::sync::Notify>>,
@@ -1879,13 +1954,17 @@ async fn run_daemon_async(
     let input_devices_cache = Arc::new(Mutex::new(initial_inputs));
     let device_generation = Arc::new(AtomicU64::new(1));
     let shared_session = SharedSessionHandle::new();
+    let cal_shared = Arc::new(calibration::CalibrationShared::default());
+    let (restart_tx, mut restart_rx) =
+        tokio::sync::mpsc::unbounded_channel::<SessionRestartRequest>();
 
     #[cfg(windows)]
     let _hotplug_monitor = register_hotplug_monitor(
         &backend,
         &devices_cache,
         &input_devices_cache,
-        &shared_session.sink_events,
+        &shared_session,
+        &restart_tx,
         &device_generation,
     );
     #[cfg(target_os = "linux")]
@@ -1893,12 +1972,10 @@ async fn run_daemon_async(
         &backend,
         &devices_cache,
         &input_devices_cache,
-        &shared_session.sink_events,
+        &shared_session,
+        &restart_tx,
         &device_generation,
     );
-
-    let cal_shared = Arc::new(calibration::CalibrationShared::default());
-    let (restart_tx, mut restart_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
 
     let mut session = AudioPipelineSession::start(
         sample_rate,
@@ -1941,11 +2018,11 @@ async fn run_daemon_async(
             Arc::clone(&session.runtime),
             startup_test_tone,
         ));
-        tracing::info!("SoundMaster daemon running — press Ctrl+C to stop");
+        tracing::info!("SoundMaster daemon running — waiting for shutdown signal");
         loop {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    tracing::info!("Ctrl+C shutdown signal received");
+                sig = wait_for_os_shutdown_signal() => {
+                    tracing::info!(signal = sig, "OS shutdown signal received; stopping cleanly");
                     break;
                 }
                 () = shutdown_notify.notified() => {
@@ -1957,29 +2034,60 @@ async fn run_daemon_async(
                     while let Ok(newer) = restart_rx.try_recv() {
                         target = newer;
                     }
-                    let new_sr = target.0;
-                    let new_bs = target.1 as usize;
-                    if new_sr != session.sample_rate || new_bs != session.block_size {
-                        tracing::info!(
-                            sample_rate = new_sr,
-                            block_size = new_bs,
-                            "reconfiguring live audio stream parameters"
-                        );
-                        session.stop(&shared_session);
-                        let vpat = state.profile.load().virtual_input_pattern.clone();
-                        session = AudioPipelineSession::start(
-                            new_sr,
-                            new_bs,
-                            &vpat,
-                            &backend,
-                            &state,
-                            &devices_cache,
-                            &device_generation,
-                            &cal_shared,
-                            &shared_session,
-                            auto_intercept_default,
-                            false,
-                        )?;
+                    match target {
+                        SessionRestartRequest::Reconfigure {
+                            sample_rate: new_sr,
+                            block_size: new_bs_u32,
+                        } => {
+                            let new_bs = new_bs_u32 as usize;
+                            if new_sr != session.sample_rate || new_bs != session.block_size {
+                                tracing::info!(
+                                    sample_rate = new_sr,
+                                    block_size = new_bs,
+                                    "reconfiguring live audio stream parameters"
+                                );
+                                session.stop(&shared_session);
+                                let vpat = state.profile.load().virtual_input_pattern.clone();
+                                session = AudioPipelineSession::start(
+                                    new_sr,
+                                    new_bs,
+                                    &vpat,
+                                    &backend,
+                                    &state,
+                                    &devices_cache,
+                                    &device_generation,
+                                    &cal_shared,
+                                    &shared_session,
+                                    auto_intercept_default,
+                                    false,
+                                )?;
+                            }
+                        }
+                        SessionRestartRequest::RecoverCapture { reason } => {
+                            tracing::warn!(
+                                reason = %reason,
+                                "recovering audio capture pipeline after stream failure"
+                            );
+                            tokio::time::sleep(Duration::from_millis(750)).await;
+                            while restart_rx.try_recv().is_ok() {}
+                            let cur_sr = session.sample_rate;
+                            let cur_bs = session.block_size;
+                            session.stop(&shared_session);
+                            let vpat = state.profile.load().virtual_input_pattern.clone();
+                            session = AudioPipelineSession::start(
+                                cur_sr,
+                                cur_bs,
+                                &vpat,
+                                &backend,
+                                &state,
+                                &devices_cache,
+                                &device_generation,
+                                &cal_shared,
+                                &shared_session,
+                                auto_intercept_default,
+                                false,
+                            )?;
+                        }
                     }
                 }
             }
@@ -2188,5 +2296,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_sigterm_and_sighup_handlers_register_cleanly() {
+        use tokio::signal::unix::{signal, SignalKind};
+        let _sigterm = signal(SignalKind::terminate()).expect("register SIGTERM handler");
+        let _sighup = signal(SignalKind::hangup()).expect("register SIGHUP handler");
     }
 }
