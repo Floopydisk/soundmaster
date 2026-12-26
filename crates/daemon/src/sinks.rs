@@ -743,10 +743,15 @@ where
         self
     }
 
-    fn backoff_for_attempt(&self, attempts: u32) -> Duration {
+    fn compute_backoff_duration(initial: Duration, max: Duration, attempts: u32) -> Duration {
         let shift = attempts.saturating_sub(1).min(6);
-        let base_ms = self.initial_backoff.as_millis() as u64;
-        Duration::from_millis(base_ms.saturating_mul(1u64 << shift)).min(self.max_backoff)
+        let base_ms = initial.as_millis() as u64;
+        Duration::from_millis(base_ms.saturating_mul(1u64 << shift)).min(max)
+    }
+
+    #[cfg(test)]
+    fn backoff_for_attempt(&self, attempts: u32) -> Duration {
+        Self::compute_backoff_duration(self.initial_backoff, self.max_backoff, attempts)
     }
 
     fn schedule_recovery_backoff(&mut self, device_id: &str, now: Instant) -> Duration {
@@ -767,9 +772,7 @@ where
             entry.attempts = 0;
         }
         entry.attempts = entry.attempts.saturating_add(1);
-        let shift = entry.attempts.saturating_sub(1).min(6);
-        let base_ms = initial_backoff.as_millis() as u64;
-        let delay = Duration::from_millis(base_ms.saturating_mul(1u64 << shift)).min(max_backoff);
+        let delay = Self::compute_backoff_duration(initial_backoff, max_backoff, entry.attempts);
         entry.next_retry_at = Some(now + delay);
         delay
     }
