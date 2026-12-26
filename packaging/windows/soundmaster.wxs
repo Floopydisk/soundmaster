@@ -14,6 +14,8 @@
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of SoundMaster is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="SoundMasterIcon.ico" SourceFile="..\..\crates\assets\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="SoundMasterIcon.ico" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="SoundMaster">
@@ -44,7 +46,10 @@
           Type="ownProcess"
           Start="auto"
           ErrorControl="normal"
-          Arguments="--service" />
+          Arguments="--service">
+          <ServiceDependency Id="Audiosrv" />
+          <ServiceDependency Id="AudioEndpointBuilder" />
+        </ServiceInstall>
         <ServiceControl
           Id="ControlSoundMasterAudioService"
           Name="SoundMasterAudio"
