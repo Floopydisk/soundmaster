@@ -11,11 +11,22 @@ SoundMaster runs natively on Linux with **PipeWire** (automatic virtual sink `so
 - `icon.png` — Application icon (`256x256`)
 - `install_soundmaster.sh` — Per-user installer (`~/.local/bin`, `.desktop`, icon, `systemd --user`)
 - `uninstall_soundmaster.sh` — Clean uninstaller
+- `99-soundmaster-realtime.conf` — Optional `/etc/security/limits.d/` real-time priority config (fallback if `rtkit` is unavailable)
 - `linux-soak-test.sh` — Repeatable latency / XRUN soak-test harness
 - `LINUX_LATENCY_GUIDE.md` — Real-time scheduling (`limits.d`, `rtkit`) & PipeWire quantum guide
 - `LINUX_HARDWARE_VALIDATION.md` — Hardware validation matrix & release sign-off checklist
 
 ## Quick Install
+
+### Ubuntu / Debian (`.deb` package — recommended)
+
+```bash
+sudo apt install ./SoundMaster-*-amd64.deb
+systemctl --user daemon-reload
+systemctl --user enable --now soundmaster-daemon.service
+```
+
+### Portable Tarball (any Linux distro)
 
 ```bash
 tar -xzf SoundMaster-*-linux-x64.tar.gz
@@ -60,4 +71,4 @@ journalctl --user -u soundmaster-daemon.service -f
 
 ## Packaging Note
 
-Native distribution packages (AppImage, Flatpak, `.deb`, `.rpm`) will build on top of this `systemd --user` + PipeWire service layout once field validation across desktop environments is complete.
+Ubuntu/Debian `.deb` packages (`SoundMaster-*-amd64.deb`) and portable `.tar.gz` archives are published on every GitHub Release. AppImage, Flatpak, and `.rpm` packages will follow after field validation across desktop environments.
