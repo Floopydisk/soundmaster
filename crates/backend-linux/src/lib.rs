@@ -145,7 +145,7 @@ mod linux_backend {
 
         /// Force construction of the ALSA fallback backend (useful for testing/diagnostics).
         #[must_use]
-        pub const fn new_alsa_fallback() -> Self {
+        pub fn new_alsa_fallback() -> Self {
             Self {
                 inner: ActiveLinuxBackend::Alsa(AlsaBackend::new()),
             }
@@ -164,14 +164,13 @@ mod linux_backend {
             }
         }
 
-        /// Register a hot-plug [`DeviceChangeListener`] (active on PipeWire).
+        /// Register a hot-plug [`DeviceChangeListener`] (native registry on PipeWire,
+        /// lightweight topology poller on ALSA fallback).
         pub fn register_hotplug_listener(&self, listener: Arc<dyn DeviceChangeListener>) {
             match &self.inner {
                 #[cfg(feature = "pipewire")]
                 ActiveLinuxBackend::PipeWire(pw) => pw.register_hotplug_listener(listener),
-                ActiveLinuxBackend::Alsa(_) => {
-                    let _ = listener;
-                }
+                ActiveLinuxBackend::Alsa(alsa) => alsa.register_hotplug_listener(listener),
             }
         }
 
