@@ -1140,8 +1140,14 @@ impl PipeWireBackend {
             .runtime
             .ensure_virtual_sink(config.sample_rate, config.channels)?;
         let guard = PipeWireDefaultGuard::new(Arc::clone(&self.runtime), prev_name, prev_desc);
-        let stream =
-            PipeWireInputStream::new(virtual_dev.clone(), config.clone(), producer, wakeup, true);
+        let stream = PipeWireInputStream::new(
+            virtual_dev.clone(),
+            config.clone(),
+            producer,
+            wakeup,
+            true,
+            Some(self.runtime.event_sender()),
+        );
         Ok((virtual_dev, Box::new(stream), guard))
     }
 
@@ -1161,6 +1167,7 @@ impl PipeWireBackend {
             producer,
             wakeup,
             capture_sink_monitor,
+            Some(self.runtime.event_sender()),
         )))
     }
 }
@@ -1459,7 +1466,7 @@ impl AudioOutputStream for PipeWireOutputStream {
                 let rate_prop = config.sample_rate.max(8_000).to_string();
                 let stream_name = format!("SoundMaster Out ({})", device.name);
 
-                let props = properties! {
+                let mut props = properties! {
                     *keys::MEDIA_TYPE => "Audio",
                     *keys::MEDIA_CATEGORY => "Playback",
                     *keys::MEDIA_ROLE => "DSP",
@@ -1470,6 +1477,9 @@ impl AudioOutputStream for PipeWireOutputStream {
                     *keys::NODE_AUTOCONNECT => "true",
                     *keys::NODE_DONT_RECONNECT => "true",
                 };
+                if config.exclusive_mode {
+                    props.insert("node.exclusive", "true");
+                }
 
                 let stream = match Stream::new(&core, &stream_name, props) {
                     Ok(s) => s,
@@ -1813,9 +1823,11 @@ pub struct PipeWireInputStream {
     producer: Option<rtrb::Producer<f32>>,
     wakeup: Option<Arc<Wakeup>>,
     capture_sink_monitor: bool,
+    event_tx: Option<mpsc::Sender<DeviceEvent>>,
     stop_tx: Option<pipewire::channel::Sender<()>>,
     thread: Option<JoinHandle<()>>,
     running: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
     captured: Arc<AtomicU64>,
     non_silent: Arc<AtomicU64>,
     metrics: Arc<CallbackMetrics>,
@@ -1831,6 +1843,7 @@ impl PipeWireInputStream {
         producer: rtrb::Producer<f32>,
         wakeup: Option<Arc<Wakeup>>,
         capture_sink_monitor: bool,
+        event_tx: Option<mpsc::Sender<DeviceEvent>>,
     ) -> Self {
         let negotiated_quantum = Arc::new(AtomicU32::new(config.buffer_size));
         let negotiated_sample_rate = Arc::new(AtomicU32::new(config.sample_rate));
@@ -1840,9 +1853,11 @@ impl PipeWireInputStream {
             producer: Some(producer),
             wakeup,
             capture_sink_monitor,
+            event_tx,
             stop_tx: None,
             thread: None,
             running: Arc::new(AtomicBool::new(false)),
+            stopping: Arc::new(AtomicBool::new(false)),
             captured: Arc::new(AtomicU64::new(0)),
             non_silent: Arc::new(AtomicU64::new(0)),
             metrics: Arc::new(CallbackMetrics::default()),
@@ -1910,13 +1925,16 @@ impl AudioInputStream for PipeWireInputStream {
 
         let (stop_tx, stop_rx) = pipewire::channel::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
+        self.stopping.store(false, Ordering::Release);
         self.running.store(true, Ordering::Release);
 
         let device = self.device.clone();
         let config = self.config.clone();
         let wakeup = self.wakeup.clone();
         let capture_sink_monitor = self.capture_sink_monitor;
+        let event_tx = self.event_tx.clone();
         let running = Arc::clone(&self.running);
+        let stopping = Arc::clone(&self.stopping);
         let captured = Arc::clone(&self.captured);
         let non_silent = Arc::clone(&self.non_silent);
         let metrics = Arc::clone(&self.metrics);
@@ -2012,14 +2030,47 @@ impl AudioInputStream for PipeWireInputStream {
                 let captured_proc = Arc::clone(&captured);
                 let non_silent_proc = Arc::clone(&non_silent);
                 let err_state = Arc::clone(&last_error);
+                let running_state = Arc::clone(&running);
+                let stopping_state = Arc::clone(&stopping);
+                let failed_device_id = device.id.clone();
+                let failed_event_tx = event_tx.clone();
+                let ml_for_state = mainloop.downgrade();
 
                 let listener = match stream
                     .add_local_listener_with_user_data(rt_state)
-                    .state_changed(move |_stream, _data, _old, new_state| {
-                        if let StreamState::Error(msg) = new_state {
+                    .state_changed(move |_stream, _data, old_state, new_state| {
+                        // Control-thread callback (non-RT): detect fatal errors or unexpected
+                        // disconnects (e.g. PipeWire restart) so the daemon can recreate capture.
+                        let failure_reason = match new_state {
+                            StreamState::Error(msg) => {
+                                Some(format!("PipeWire capture error: {msg}"))
+                            }
+                            StreamState::Unconnected
+                                if matches!(
+                                    old_state,
+                                    StreamState::Streaming | StreamState::Paused
+                                ) && !stopping_state.load(Ordering::Acquire) =>
+                            {
+                                Some(
+                                    "PipeWire capture stream disconnected unexpectedly".to_string(),
+                                )
+                            }
+                            _ => None,
+                        };
+                        if let Some(reason) = failure_reason {
                             metrics_xrun.record_xrun();
+                            running_state.store(false, Ordering::Release);
                             if let Ok(mut slot) = err_state.lock() {
-                                *slot = Some(format!("PipeWire capture error: {msg}"));
+                                *slot = Some(reason.clone());
+                            }
+                            if let Some(ref tx) = failed_event_tx {
+                                let _ = tx.send(DeviceEvent::StreamFailed {
+                                    device_id: failed_device_id.clone(),
+                                    reason,
+                                });
+                            }
+                            if let Some(ml) = ml_for_state.upgrade() {
+                                ml.quit();
                             }
                         }
                     })
@@ -2190,6 +2241,7 @@ impl AudioInputStream for PipeWireInputStream {
     }
 
     fn stop(&mut self) -> Result<()> {
+        self.stopping.store(true, Ordering::Release);
         self.running.store(false, Ordering::Release);
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
