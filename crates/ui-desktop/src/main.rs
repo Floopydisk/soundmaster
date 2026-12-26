@@ -17,6 +17,7 @@ use engine_core::single_instance::SingleInstanceGuard;
 use engine_core::traits::{
     BusTelemetry, DeviceInfo, DeviceType, EngineStatus, IpcCommand, IpcResponse, VisualizerData,
 };
+use serde::{Deserialize, Serialize};
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer,
     SharedString, Timer, TimerMode, VecModel, Weak,
@@ -24,6 +25,7 @@ use slint::{
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{
@@ -46,6 +48,374 @@ const WAVEFORM_HISTORY: usize = 160;
 const LATENCY_HISTORY: usize = 36;
 const WAVE_IMG_W: u32 = 480;
 const WAVE_IMG_H: u32 = 72;
+
+#[cfg(windows)]
+const UI_AUTOSTART_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const UI_AUTOSTART_VALUE_NAME: &str = "SoundMasterUI";
+#[cfg(windows)]
+const UI_SHOW_EVENT_NAME: &str = r"Local\SoundMasterUi_Show_v1";
+
+/// Persisted UI startup & window behavior preferences (`ui_settings.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UiPreferences {
+    /// Start hidden in the system tray and only show the window when prompted.
+    #[serde(default = "default_start_minimized")]
+    start_minimized: bool,
+}
+
+const fn default_start_minimized() -> bool {
+    true
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            start_minimized: true,
+        }
+    }
+}
+
+fn ui_preferences_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|dir| {
+                PathBuf::from(dir)
+                    .join("SoundMaster")
+                    .join("ui_settings.json")
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return Some(
+                PathBuf::from(xdg)
+                    .join("soundmaster")
+                    .join("ui_settings.json"),
+            );
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("soundmaster")
+                    .join("ui_settings.json")
+            })
+    }
+}
+
+impl UiPreferences {
+    fn load() -> Self {
+        let Some(path) = ui_preferences_path() else {
+            return Self::default();
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    fn save(&self) -> Result<()> {
+        let Some(path) = ui_preferences_path() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_string_pretty(self)?;
+        std::fs::write(&path, body)?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn is_ui_autostart_enabled() -> bool {
+    std::process::Command::new("reg.exe")
+        .args(["query", UI_AUTOSTART_REG_KEY, "/v", UI_AUTOSTART_VALUE_NAME])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+#[cfg(windows)]
+fn set_ui_autostart(enabled: bool, start_minimized: bool) -> Result<()> {
+    if enabled {
+        let exe = std::env::current_exe()?;
+        let value = if start_minimized {
+            format!("\"{}\" --minimized", exe.display())
+        } else {
+            format!("\"{}\"", exe.display())
+        };
+        let out = std::process::Command::new("reg.exe")
+            .args([
+                "add",
+                UI_AUTOSTART_REG_KEY,
+                "/v",
+                UI_AUTOSTART_VALUE_NAME,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &value,
+                "/f",
+            ])
+            .output()?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "reg.exe add failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    } else {
+        let _ = std::process::Command::new("reg.exe")
+            .args([
+                "delete",
+                UI_AUTOSTART_REG_KEY,
+                "/v",
+                UI_AUTOSTART_VALUE_NAME,
+                "/f",
+            ])
+            .output();
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn linux_autostart_desktop_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(xdg)
+                .join("autostart")
+                .join("soundmaster-ui.desktop"),
+        );
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join("autostart")
+                .join("soundmaster-ui.desktop")
+        })
+}
+
+#[cfg(not(windows))]
+fn is_ui_autostart_enabled() -> bool {
+    linux_autostart_desktop_path().is_some_and(|p| p.exists())
+}
+
+#[cfg(not(windows))]
+fn set_ui_autostart(enabled: bool, start_minimized: bool) -> Result<()> {
+    let Some(path) = linux_autostart_desktop_path() else {
+        anyhow::bail!("could not resolve XDG autostart directory");
+    };
+    if enabled {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let exe = std::env::current_exe()?;
+        let exec_line = if start_minimized {
+            format!("\"{}\" --minimized", exe.display())
+        } else {
+            format!("\"{}\"", exe.display())
+        };
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=SoundMaster\nComment=Virtual Audio Router & DSP Control UI\nExec={exec_line}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        );
+        std::fs::write(path, entry)?;
+    } else if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Cross-instance wake-up handle so launching `soundmaster-ui` while an existing instance
+/// is hidden in the system tray immediately brings the existing window to the foreground.
+struct ShowWindowSignal {
+    #[cfg(windows)]
+    handle: windows::Win32::Foundation::HANDLE,
+    #[cfg(unix)]
+    listener: std::os::unix::net::UnixListener,
+    #[cfg(unix)]
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+fn unix_show_signal_path() -> PathBuf {
+    engine_core::ipc::user_runtime_dir().join("ui-show.sock")
+}
+
+impl ShowWindowSignal {
+    #[cfg(windows)]
+    fn create() -> Option<Self> {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Threading::CreateEventW;
+
+        let wide: Vec<u16> = UI_SHOW_EVENT_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16; creates an auto-reset named event.
+        let handle = unsafe { CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) }.ok()?;
+        Some(Self { handle })
+    }
+
+    #[cfg(unix)]
+    fn create() -> Option<Self> {
+        let dir = engine_core::ipc::ensure_user_runtime_dir().ok()?;
+        Self::create_at(dir.join("ui-show.sock"))
+    }
+
+    #[cfg(unix)]
+    fn create_at(path: PathBuf) -> Option<Self> {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if !meta.file_type().is_socket() {
+                return None;
+            }
+            match UnixStream::connect(&path) {
+                Ok(_) => return None,
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(_) => return None,
+            }
+        }
+        let listener = UnixListener::bind(&path).ok()?;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        listener.set_nonblocking(true).ok()?;
+        Some(Self { listener, path })
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    const fn create() -> Option<Self> {
+        Some(Self {})
+    }
+
+    #[cfg(windows)]
+    fn poll(&self) -> bool {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+
+        // SAFETY: `self.handle` is a valid event handle owned by `Self`.
+        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_OBJECT_0 }
+    }
+
+    #[cfg(unix)]
+    fn poll(&self) -> bool {
+        let mut triggered = false;
+        while let Ok((stream, _)) = self.listener.accept() {
+            drop(stream);
+            triggered = true;
+        }
+        triggered
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    const fn poll(&self) -> bool {
+        false
+    }
+
+    #[cfg(windows)]
+    fn notify_existing_instance() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+
+        let wide: Vec<u16> = UI_SHOW_EVENT_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16; handle is closed immediately after signaling.
+        unsafe {
+            if let Ok(handle) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) {
+                let _ = SetEvent(handle);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn notify_existing_instance() {
+        Self::notify_at(&unix_show_signal_path());
+    }
+
+    #[cfg(unix)]
+    fn notify_at(path: &std::path::Path) {
+        let _ = std::os::unix::net::UnixStream::connect(path);
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    const fn notify_existing_instance() {}
+}
+
+#[cfg(windows)]
+impl Drop for ShowWindowSignal {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        if !self.handle.is_invalid() {
+            // SAFETY: `self.handle` was created by `CreateEventW` and owned exclusively by `Self`.
+            let _ = unsafe { CloseHandle(self.handle) };
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShowWindowSignal {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Best-effort local daemon launcher invoked when the user clicks Reconnect (or on Linux
+/// first-run from an extracted tarball) while `soundmaster-daemon` is not yet running.
+/// Safe to call repeatedly because `soundmaster-daemon` enforces OS single-instance locking.
+#[cfg(target_os = "linux")]
+fn try_start_local_daemon() -> bool {
+    use std::process::{Command, Stdio};
+
+    // 1. Prefer the installed `systemd --user` service if present.
+    let unit_ok = Command::new("systemctl")
+        .args(["--user", "cat", "soundmaster-daemon.service"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if unit_ok {
+        let started = Command::new("systemctl")
+            .args(["--user", "start", "soundmaster-daemon.service"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if started {
+            return true;
+        }
+    }
+
+    // 2. Otherwise spawn a sibling `soundmaster-daemon` binary (e.g. extracted tarball) or PATH binary.
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join("soundmaster-daemon")))
+        .filter(|p| p.is_file());
+    let candidate = sibling.unwrap_or_else(|| PathBuf::from("soundmaster-daemon"));
+    Command::new(candidate)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn try_start_local_daemon() -> bool {
+    false
+}
 
 /// Event delivered asynchronously from the IPC worker thread back to the UI thread.
 #[allow(clippy::large_enum_variant)]
@@ -146,6 +516,13 @@ fn spawn_ipc_worker(
                                 c.disconnect().await;
                             }
                             *client = try_connect(evt_tx).await;
+                            if client.is_none() && try_start_local_daemon() {
+                                let _ = evt_tx.send(WorkerEvent::Status(
+                                    "Started soundmaster-daemon; connecting...".to_string(),
+                                ));
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                *client = try_connect(evt_tx).await;
+                            }
                         }
                         WorkerRequest::Command(cmd) => {
                             if let Some(c) = client.as_mut() {
@@ -189,6 +566,13 @@ fn spawn_ipc_worker(
                 }
 
                 let mut client = try_connect(&evt_tx).await;
+                if client.is_none() && try_start_local_daemon() {
+                    let _ = evt_tx.send(WorkerEvent::Status(
+                        "Starting local soundmaster-daemon...".to_string(),
+                    ));
+                    tokio::time::sleep(Duration::from_millis(550)).await;
+                    client = try_connect(&evt_tx).await;
+                }
                 let mut last_status = Instant::now();
                 let mut last_device_gen: u64 = 0;
                 let mut viz_tick = tokio::time::interval(Duration::from_millis(50));
@@ -1610,6 +1994,7 @@ fn minimize_window(window: &slint::Window) {
 fn restore_and_focus_window(win: &MainWindow) {
     win.window().set_minimized(false);
     let _ = win.show();
+    configure_frameless_window_styles(win.window());
 
     #[cfg(windows)]
     if let Some(hwnd) = win32_hwnd(win.window()) {
@@ -1631,6 +2016,7 @@ fn restore_and_focus_window(win: &MainWindow) {
 fn install_tray_timer(
     ui: &MainWindow,
     tray: Rc<RefCell<Option<TrayState>>>,
+    show_signal: Option<ShowWindowSignal>,
     window_visible: Arc<AtomicBool>,
     vis_notify: Arc<Notify>,
     allow_quit: Arc<AtomicBool>,
@@ -1638,6 +2024,14 @@ fn install_tray_timer(
     let weak = ui.as_weak();
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+        if show_signal.as_ref().is_some_and(ShowWindowSignal::poll) {
+            window_visible.store(true, Ordering::Relaxed);
+            vis_notify.notify_one();
+            if let Some(win) = weak.upgrade() {
+                restore_and_focus_window(&win);
+            }
+        }
+
         let ids = {
             let borrow = tray.borrow();
             borrow
@@ -1716,6 +2110,65 @@ fn wire_callbacks(ui: &MainWindow, allow_quit: &Arc<AtomicBool>) {
     ui.on_quit_app(move || {
         quit_flag.store(true, Ordering::Relaxed);
         let _ = slint::quit_event_loop();
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_start_with_system(move |enabled| {
+        let prefs = UiPreferences::load();
+        match set_ui_autostart(enabled, prefs.start_minimized) {
+            Ok(()) => {
+                let actual = is_ui_autostart_enabled();
+                if let Some(win) = weak.upgrade() {
+                    win.set_start_with_system(actual);
+                }
+                with_state(|st| {
+                    st.status_line = if actual {
+                        "SoundMaster UI will start automatically at sign-in".to_string()
+                    } else {
+                        "Disabled automatic UI launch at sign-in".to_string()
+                    };
+                    st.chrome_dirty = true;
+                });
+            }
+            Err(err) => {
+                tracing::warn!("failed to update UI autostart setting: {err:#}");
+                with_state(|st| {
+                    st.status_line = format!("Failed to update startup setting: {err}");
+                    st.chrome_dirty = true;
+                });
+            }
+        }
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_set_start_minimized(move |minimized| {
+        let mut prefs = UiPreferences::load();
+        prefs.start_minimized = minimized;
+        if let Err(err) = prefs.save() {
+            tracing::warn!("failed to save ui_settings.json: {err:#}");
+        }
+        if is_ui_autostart_enabled() {
+            if let Err(err) = set_ui_autostart(true, minimized) {
+                tracing::warn!("failed to sync autostart --minimized flag: {err:#}");
+            }
+        }
+        if let Some(win) = weak.upgrade() {
+            win.set_start_minimized(minimized);
+        }
+        with_state(|st| {
+            st.status_line = if minimized {
+                "UI will start minimized to the system tray until opened".to_string()
+            } else {
+                "UI will show its window immediately at launch".to_string()
+            };
+            st.chrome_dirty = true;
+        });
+        if let Some(win) = weak.upgrade() {
+            push_all(&win);
+        }
     });
 
     let weak = ui.as_weak();
@@ -2422,26 +2875,45 @@ fn main() -> Result<()> {
         )
         .init();
 
+    let args: Vec<String> = std::env::args().collect();
+    let force_minimized = args.iter().any(|a| a == "--minimized");
+    let force_show = args.iter().any(|a| a == "--show");
+
     let Some(_instance_guard) = SingleInstanceGuard::acquire(r"Local\SoundMasterUi_v1")? else {
-        tracing::info!("Another instance of SoundMaster UI is already running; exiting cleanly.");
+        if !force_minimized {
+            ShowWindowSignal::notify_existing_instance();
+        }
+        tracing::info!(
+            "Another instance of SoundMaster UI is already running; signaled existing window."
+        );
         return Ok(());
     };
 
-    let window_visible = Arc::new(AtomicBool::new(true));
-    let vis_notify = Arc::new(Notify::new());
-    let allow_quit = Arc::new(AtomicBool::new(false));
+    let show_signal = ShowWindowSignal::create();
+    let prefs = UiPreferences::load();
+    let start_with_system = is_ui_autostart_enabled();
 
-    let disable_tray = std::env::args().any(|a| a == "--no-tray")
+    let disable_tray = args.iter().any(|a| a == "--no-tray")
         || std::env::var("SOUNDMASTER_NO_TRAY")
             .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
 
     let ui = MainWindow::new()?;
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_start_with_system(start_with_system);
+    ui.set_start_minimized(prefs.start_minimized);
+
     let tray_outcome = initialize_tray(disable_tray);
     let tray_available = tray_outcome.available;
     ui.set_tray_available(tray_available);
     ui.set_tray_status_note(SharedString::from(tray_outcome.status_note));
     let tray = Rc::new(RefCell::new(tray_outcome.state));
+
+    let should_start_hidden =
+        tray_available && !force_show && (force_minimized || prefs.start_minimized);
+    let window_visible = Arc::new(AtomicBool::new(!should_start_hidden));
+    let vis_notify = Arc::new(Notify::new());
+    let allow_quit = Arc::new(AtomicBool::new(false));
+
     let (ipc_tx, evt_rx) = spawn_ipc_worker(Arc::clone(&window_visible), Arc::clone(&vis_notify));
 
     STATE.with(|cell| {
@@ -2454,6 +2926,7 @@ fn main() -> Result<()> {
     let _tray_timer = install_tray_timer(
         &ui,
         Rc::clone(&tray),
+        show_signal,
         Arc::clone(&window_visible),
         Arc::clone(&vis_notify),
         Arc::clone(&allow_quit),
@@ -2470,8 +2943,41 @@ fn main() -> Result<()> {
         CloseRequestResponse::HideWindow
     });
 
-    ui.show()?;
-    configure_frameless_window_styles(ui.window());
+    if should_start_hidden {
+        tracing::info!(
+            "SoundMaster UI started minimized to system tray; click tray icon or shortcut to open."
+        );
+    } else {
+        ui.show()?;
+        configure_frameless_window_styles(ui.window());
+    }
     slint::run_event_loop_until_quit()?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_show_window_signal_round_trips_and_cleans_up() {
+        let sock_path = PathBuf::from(format!(
+            "/tmp/soundmaster-ui-show-test-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let sig = ShowWindowSignal::create_at(sock_path.clone()).expect("bind show signal");
+        assert!(!sig.poll(), "no wakeups should be pending initially");
+
+        ShowWindowSignal::notify_at(&sock_path);
+        assert!(sig.poll(), "first poll after notify must return true");
+        assert!(!sig.poll(), "subsequent poll must return false");
+
+        drop(sig);
+        assert!(
+            !sock_path.exists(),
+            "dropping ShowWindowSignal must clean up socket file"
+        );
+    }
 }
