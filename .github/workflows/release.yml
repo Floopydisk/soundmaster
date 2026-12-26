@@ -113,6 +113,21 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --workspace
 
+      - name: Generate Windows setup icon & verify installer inputs
+        shell: pwsh
+        run: |
+          .\scripts\generate-icon.ps1
+          foreach ($req in @(
+            "target/release/soundmaster-daemon.exe",
+            "target/release/soundmaster-ui.exe",
+            "crates/assets/icon.ico",
+            "drivers/mit-signed-vad/VirtualAudioDriver.inf",
+            "drivers/mit-signed-vad/VirtualAudioDriver.sys",
+            "drivers/mit-signed-vad/virtualaudiodriver.cat"
+          )) {
+            if (-not (Test-Path $req)) { throw "Missing required release input: $req" }
+          }
+
       - name: Verify signed kernel VAD driver
         shell: pwsh
         run: |
@@ -132,6 +147,7 @@ jobs:
 
           Copy-Item "target/release/soundmaster-daemon.exe" "$stage/" -Force
           Copy-Item "target/release/soundmaster-ui.exe" "$stage/" -Force
+          Copy-Item "crates/assets/icon.ico" "$stage/" -Force
           Copy-Item "packaging/windows/install_soundmaster.ps1" "$stage/" -Force
           Copy-Item "packaging/windows/uninstall_soundmaster.ps1" "$stage/" -Force
           Copy-Item "packaging/windows/README.md" "$stage/README-WINDOWS.md" -Force
@@ -218,7 +234,7 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --workspace
 
-      - name: Package Linux tarball & checksums
+      - name: Package Linux tarball, Debian package (.deb) & checksums
         run: |
           VER="${{ needs.verify.outputs.version }}"
           STAGE="dist/SoundMaster-${VER}-linux-x64"
@@ -228,14 +244,16 @@ jobs:
           cp packaging/linux/soundmaster.desktop "$STAGE/"
           cp packaging/linux/install_soundmaster.sh "$STAGE/"
           cp packaging/linux/uninstall_soundmaster.sh "$STAGE/"
+          cp packaging/linux/99-soundmaster-realtime.conf "$STAGE/"
           cp packaging/linux/README.md "$STAGE/README-LINUX.md"
           cp crates/assets/icon.png "$STAGE/icon.png"
           cp docs/LINUX_LATENCY_GUIDE.md "$STAGE/LINUX_LATENCY_GUIDE.md"
           cp docs/LINUX_HARDWARE_VALIDATION.md "$STAGE/LINUX_HARDWARE_VALIDATION.md"
           cp scripts/linux-soak-test.sh "$STAGE/linux-soak-test.sh"
-          chmod +x "$STAGE/install_soundmaster.sh" "$STAGE/uninstall_soundmaster.sh" "$STAGE/linux-soak-test.sh"
+          chmod +x "$STAGE/install_soundmaster.sh" "$STAGE/uninstall_soundmaster.sh" "$STAGE/linux-soak-test.sh" packaging/linux/build_deb.sh
           tar -C dist -czf "release-assets/SoundMaster-${VER}-linux-x64.tar.gz" "SoundMaster-${VER}-linux-x64"
-          (cd release-assets && sha256sum "SoundMaster-${VER}-linux-x64.tar.gz" > SHA256SUMS-linux-x64.txt)
+          packaging/linux/build_deb.sh "$VER" target/release release-assets amd64
+          (cd release-assets && sha256sum "SoundMaster-${VER}-linux-x64.tar.gz" "SoundMaster-${VER}-amd64.deb" > SHA256SUMS-linux-x64.txt)
 
       - uses: actions/upload-artifact@v4
         with:
@@ -260,7 +278,7 @@ jobs:
         run: |
           mkdir -p final-assets
           cp artifacts/release-windows-x64/*.exe artifacts/release-windows-x64/*.zip final-assets/
-          cp artifacts/release-linux-x64/*.tar.gz final-assets/
+          cp artifacts/release-linux-x64/*.tar.gz artifacts/release-linux-x64/*.deb final-assets/
           cat artifacts/release-windows-x64/SHA256SUMS-windows-x64.txt \
               artifacts/release-linux-x64/SHA256SUMS-linux-x64.txt \
               > final-assets/SHA256SUMS.txt
