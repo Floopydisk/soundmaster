@@ -86,8 +86,17 @@ Write-Host "[2/5] Installing binaries into $InstallDir..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $DaemonDst = Join-Path $InstallDir "soundmaster-daemon.exe"
 $UiDst     = Join-Path $InstallDir "soundmaster-ui.exe"
+$IconDst   = Join-Path $InstallDir "icon.ico"
 Copy-Item $DaemonSrc $DaemonDst -Force
 Copy-Item $UiSrc     $UiDst     -Force
+$IconSrc = if (Test-Path (Join-Path $PSScriptRoot "icon.ico")) {
+    Join-Path $PSScriptRoot "icon.ico"
+} else {
+    Join-Path $RepoRoot "crates\assets\icon.ico"
+}
+if (Test-Path $IconSrc) {
+    Copy-Item $IconSrc $IconDst -Force
+}
 if (Test-Path (Join-Path $PSScriptRoot "uninstall_soundmaster.ps1")) {
     Copy-Item (Join-Path $PSScriptRoot "uninstall_soundmaster.ps1") (Join-Path $InstallDir "uninstall_soundmaster.ps1") -Force
 }
@@ -152,12 +161,16 @@ $ShortcutPath = Join-Path $StartMenuDir "SoundMaster.lnk"
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($ShortcutPath)
 $shortcut.TargetPath = $UiDst
+$shortcut.Arguments = "--show"
 $shortcut.WorkingDirectory = $InstallDir
 $shortcut.Description = "SoundMaster — Low-Latency Virtual Audio Router & DSP"
+if (Test-Path $IconDst) {
+    $shortcut.IconLocation = $IconDst
+}
 $shortcut.Save()
 
 if ($LaunchUi) {
-    Start-Process -FilePath $UiDst
+    Start-Process -FilePath $UiDst -ArgumentList "--minimized"
 }
 
 Write-Host "SoundMaster installation complete ($InstallDir)." -ForegroundColor Green
