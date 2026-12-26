@@ -135,6 +135,9 @@ RUNTIME OPTIONS:
 }
 
 /// Build `sc.exe create` argument list for registering [`SERVICE_NAME`].
+///
+/// Configures `start= auto` and `depend= Audiosrv/AudioEndpointBuilder` so Windows SCM
+/// starts `soundmaster-daemon` automatically at system boot before any user logs in.
 #[must_use]
 pub fn build_service_create_args(exe_path: &Path) -> Vec<String> {
     vec![
@@ -144,6 +147,25 @@ pub fn build_service_create_args(exe_path: &Path) -> Vec<String> {
         format!("\"{}\" --service", exe_path.display()),
         "start=".to_string(),
         "auto".to_string(),
+        "depend=".to_string(),
+        "Audiosrv/AudioEndpointBuilder".to_string(),
+        "DisplayName=".to_string(),
+        SERVICE_DISPLAY_NAME.to_string(),
+    ]
+}
+
+/// Build `sc.exe config` argument list for idempotently updating an existing [`SERVICE_NAME`].
+#[must_use]
+pub fn build_service_config_args(exe_path: &Path) -> Vec<String> {
+    vec![
+        "config".to_string(),
+        SERVICE_NAME.to_string(),
+        "binPath=".to_string(),
+        format!("\"{}\" --service", exe_path.display()),
+        "start=".to_string(),
+        "auto".to_string(),
+        "depend=".to_string(),
+        "Audiosrv/AudioEndpointBuilder".to_string(),
         "DisplayName=".to_string(),
         SERVICE_DISPLAY_NAME.to_string(),
     ]
@@ -268,12 +290,21 @@ fn run_tool(program: &str, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Register the `SoundMasterAudio` Windows Service pointing at the current executable with `--service`.
+/// Register (or idempotently reconfigure) the `SoundMasterAudio` Windows Service pointing
+/// at the current executable with `--service` so it starts automatically at boot before login.
 #[cfg(windows)]
 pub fn install_service() -> Result<()> {
     let exe = std::env::current_exe().context("failed to resolve daemon executable path")?;
-    run_tool("sc.exe", &build_service_create_args(&exe))
-        .context("sc.exe create failed (run from an elevated Administrator prompt)")?;
+    let service_exists =
+        run_tool("sc.exe", &["query".to_string(), SERVICE_NAME.to_string()]).is_ok();
+    if service_exists {
+        let _ = run_tool("sc.exe", &["stop".to_string(), SERVICE_NAME.to_string()]);
+        run_tool("sc.exe", &build_service_config_args(&exe))
+            .context("sc.exe config failed (run from an elevated Administrator prompt)")?;
+    } else {
+        run_tool("sc.exe", &build_service_create_args(&exe))
+            .context("sc.exe create failed (run from an elevated Administrator prompt)")?;
+    }
     run_tool("sc.exe", &build_service_description_args())?;
     let _ = run_tool("sc.exe", &build_service_failure_args());
     tracing::info!(service = SERVICE_NAME, exe = %exe.display(), "registered Windows service");
@@ -676,6 +707,14 @@ mod tests {
         );
         assert_eq!(sc_args[4], "start=");
         assert_eq!(sc_args[5], "auto");
+        assert_eq!(sc_args[6], "depend=");
+        assert_eq!(sc_args[7], "Audiosrv/AudioEndpointBuilder");
+
+        let cfg_args = build_service_config_args(&exe);
+        assert_eq!(cfg_args[0], "config");
+        assert_eq!(cfg_args[1], SERVICE_NAME);
+        assert_eq!(cfg_args[5], "auto");
+        assert_eq!(cfg_args[7], "Audiosrv/AudioEndpointBuilder");
 
         let fail_args = build_service_failure_args();
         assert_eq!(fail_args[0], "failure");
