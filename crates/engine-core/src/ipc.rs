@@ -21,11 +21,11 @@ const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(windows)]
 pub const DEFAULT_IPC_ENDPOINT: &str = r"\\.\pipe\soundmaster-engine";
 
-/// Resolve the per-user Unix runtime directory for SoundMaster sockets and locks:
+/// Resolve the per-user Unix runtime directory for `SoundMaster` sockets and locks:
 /// prefers `$XDG_RUNTIME_DIR/soundmaster` and falls back to `/tmp/soundmaster-<uid>`.
 #[cfg(unix)]
 #[must_use]
-pub(crate) fn user_runtime_dir() -> std::path::PathBuf {
+pub fn user_runtime_dir() -> std::path::PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
         let p = std::path::PathBuf::from(xdg);
         if p.is_absolute() {
@@ -40,7 +40,7 @@ pub(crate) fn user_runtime_dir() -> std::path::PathBuf {
 /// Create (if needed) and validate that the per-user Unix runtime directory is a real
 /// directory (not a symlink) owned by the current effective UID with `0700` permissions.
 #[cfg(unix)]
-pub(crate) fn ensure_user_runtime_dir() -> Result<std::path::PathBuf> {
+pub fn ensure_user_runtime_dir() -> Result<std::path::PathBuf> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let dir = user_runtime_dir();
