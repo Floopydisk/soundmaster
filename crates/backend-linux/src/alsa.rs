@@ -7,8 +7,8 @@ use cpal::{
 };
 use engine_core::rt::{pop_frames, push_frames, Wakeup};
 use engine_core::traits::{
-    AudioBackend, AudioInputStream, AudioOutputStream, DeviceEnumerator, DeviceInfo, DeviceType,
-    OutputTimingSnapshot, StreamConfig, StreamFactory,
+    AudioBackend, AudioInputStream, AudioOutputStream, DeviceChangeListener, DeviceEnumerator,
+    DeviceEvent, DeviceInfo, DeviceType, OutputTimingSnapshot, StreamConfig, StreamFactory,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
@@ -16,12 +16,142 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Default, Clone)]
-pub struct AlsaBackend;
+struct AlsaHotPlugPoller {
+    listeners: Arc<Mutex<Vec<Arc<dyn DeviceChangeListener>>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for AlsaHotPlugPoller {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Diff two device enumeration snapshots (outputs + inputs) to emit hot-plug [`DeviceEvent`]s
+/// for the ALSA fallback backend (which lacks PipeWire's native registry events).
+fn diff_device_snapshots(
+    prev_outputs: &[DeviceInfo],
+    next_outputs: &[DeviceInfo],
+    prev_inputs: &[DeviceInfo],
+    next_inputs: &[DeviceInfo],
+) -> Vec<DeviceEvent> {
+    let mut events = Vec::new();
+    for (prev, next) in [(prev_outputs, next_outputs), (prev_inputs, next_inputs)] {
+        for dev in next {
+            if !prev.iter().any(|p| p.id == dev.id) {
+                events.push(DeviceEvent::Added(dev.clone()));
+            }
+        }
+        for dev in prev {
+            if !next.iter().any(|n| n.id == dev.id) {
+                events.push(DeviceEvent::Removed(dev.id.clone()));
+            }
+        }
+        let prev_def = prev.iter().find(|d| d.is_default).map(|d| d.id.as_str());
+        let next_def = next.iter().find(|d| d.is_default);
+        if let Some(def) = next_def {
+            if prev_def != Some(def.id.as_str()) {
+                events.push(DeviceEvent::DefaultChanged(def.clone()));
+            }
+        }
+    }
+    events
+}
+
+#[derive(Clone)]
+pub struct AlsaBackend {
+    hotplug: Arc<Mutex<Option<AlsaHotPlugPoller>>>,
+}
+
+impl std::fmt::Debug for AlsaBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlsaBackend").finish_non_exhaustive()
+    }
+}
+
+impl Default for AlsaBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AlsaBackend {
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self {
+            hotplug: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Register a hot-plug listener backed by a lightweight 2-second ALSA topology poller.
+    pub fn register_hotplug_listener(&self, listener: Arc<dyn DeviceChangeListener>) {
+        let Ok(mut slot) = self.hotplug.lock() else {
+            return;
+        };
+        if let Some(poller) = slot.as_ref() {
+            if let Ok(mut list) = poller.listeners.lock() {
+                list.push(listener);
+            }
+            return;
+        }
+        let listeners = Arc::new(Mutex::new(vec![listener]));
+        let stop = Arc::new(AtomicBool::new(false));
+        let listeners_bg = Arc::clone(&listeners);
+        let stop_bg = Arc::clone(&stop);
+        let backend_bg = Self::new();
+        let handle = thread::Builder::new()
+            .name("alsa-hotplug-poll".to_string())
+            .spawn(move || {
+                let mut prev_out = backend_bg.enumerate_outputs().unwrap_or_default();
+                let mut prev_in = backend_bg.enumerate_inputs().unwrap_or_default();
+                while !stop_bg.load(Ordering::Acquire) {
+                    for _ in 0..20 {
+                        if stop_bg.load(Ordering::Acquire) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    let next_out = match backend_bg.enumerate_outputs() {
+                        Ok(list) => list,
+                        Err(_) => continue,
+                    };
+                    let next_in = backend_bg.enumerate_inputs().unwrap_or_default();
+                    let events = diff_device_snapshots(&prev_out, &next_out, &prev_in, &next_in);
+                    prev_out = next_out;
+                    prev_in = next_in;
+                    if events.is_empty() {
+                        continue;
+                    }
+                    let targets = listeners_bg.lock().map(|g| g.clone()).unwrap_or_default();
+                    for ev in events {
+                        for target in &targets {
+                            match &ev {
+                                DeviceEvent::Added(dev) => target.on_device_added(dev),
+                                DeviceEvent::Removed(id) => target.on_device_removed(id),
+                                DeviceEvent::DefaultChanged(dev) => target.on_default_changed(dev),
+                                DeviceEvent::FormatChanged {
+                                    device_id,
+                                    sample_rate,
+                                    channels,
+                                } => target.on_format_changed(device_id, *sample_rate, *channels),
+                                DeviceEvent::StreamFailed { device_id, reason } => {
+                                    target.on_stream_failed(device_id, reason);
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+        *slot = Some(AlsaHotPlugPoller {
+            listeners,
+            stop,
+            handle,
+        });
     }
     fn host() -> cpal::Host {
         cpal::default_host()
@@ -1406,5 +1536,54 @@ mod tests {
         assert_eq!(complete_frames(5, 2), 2);
         assert_eq!(complete_frames(7, 3), 2);
         assert_eq!(complete_frames(5, 0), 5);
+    }
+
+    #[test]
+    fn diff_device_snapshots_detects_added_removed_and_default_changes() {
+        let spk = DeviceInfo {
+            id: "alsa:hw:0,0".to_string(),
+            name: "Onboard".to_string(),
+            sample_rate: 48_000,
+            channels: 2,
+            is_default: true,
+            device_type: DeviceType::Speakers,
+        };
+        let mut dac = DeviceInfo {
+            id: "alsa:hw:1,0".to_string(),
+            name: "USB DAC".to_string(),
+            sample_rate: 48_000,
+            channels: 2,
+            is_default: false,
+            device_type: DeviceType::UsbDac,
+        };
+        let mic = DeviceInfo {
+            id: "alsa:hw:2,0".to_string(),
+            name: "USB Mic".to_string(),
+            sample_rate: 48_000,
+            channels: 1,
+            is_default: true,
+            device_type: DeviceType::UsbDac,
+        };
+
+        // Plug in USB DAC (becomes default) + USB Mic; unplug Onboard.
+        dac.is_default = true;
+        let events = diff_device_snapshots(
+            std::slice::from_ref(&spk),
+            std::slice::from_ref(&dac),
+            &[],
+            std::slice::from_ref(&mic),
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, DeviceEvent::Added(d) if d.id == dac.id)));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, DeviceEvent::Removed(id) if id == &spk.id)));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, DeviceEvent::DefaultChanged(d) if d.id == dac.id)));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, DeviceEvent::Added(d) if d.id == mic.id)));
     }
 }
