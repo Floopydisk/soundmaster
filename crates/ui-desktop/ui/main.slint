@@ -50,7 +50,6 @@ export component MainWindow inherits Window {
     preferred-height: 756px;
     min-width: 980px;
     min-height: 640px;
-    default-font-family: "Segoe UI";
     background: Theme.bg-base;
 
     init => {
@@ -81,6 +80,8 @@ export component MainWindow inherits Window {
     in property <int> render-underruns: 0;
     in property <int> worst-callback-us: 0;
     in property <string> status-line: "Connecting to soundmaster-daemon...";
+    in property <bool> start-with-system: false;
+    in property <bool> start-minimized: true;
     in property <string> section-title: "Mixer";
     in-out property <int> active-view: 0; // 0=Mixer, 1=Routing, 2=Devices, 3=EQ, 4=Settings, 5=About
     in-out property <bool> sidebar-collapsed: false;
@@ -148,6 +149,8 @@ export component MainWindow inherits Window {
     callback set-sample-rate(int);
     callback set-buffer-size(int);
     callback set-latency-preset(int);
+    callback set-start-with-system(bool);
+    callback set-start-minimized(bool);
     callback add-bus();
     callback remove-bus(int);
     callback rename-bus(int, string);
@@ -669,6 +672,8 @@ export component MainWindow inherits Window {
                         realtime-policy: root.realtime-policy;
                         latency-preset-index: root.latency-preset-index;
                         status-line: root.status-line;
+                        start-with-system: root.start-with-system;
+                        start-minimized: root.start-minimized;
                         profile-name: root.profile-name;
                         save-name-input <=> root.save-name-input;
                         saved-profiles: root.saved-profiles;
@@ -676,6 +681,8 @@ export component MainWindow inherits Window {
                         save-profile(n) => { root.save-profile(n); }
                         load-profile(n) => { root.load-profile(n); }
                         set-latency-preset(i) => { root.set-latency-preset(i); }
+                        set-start-with-system(e) => { root.set-start-with-system(e); }
+                        set-start-minimized(e) => { root.set-start-minimized(e); }
                         reconnect => { root.reconnect(); }
                         refresh-devices => { root.refresh-devices(); }
                         quit-app => { root.quit-app(); }
