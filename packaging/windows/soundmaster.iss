@@ -3,7 +3,7 @@
 ; (Run scripts\generate-icon.ps1 first if crates\assets\icon.ico does not exist yet.)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.3" ; x-release-please-version
+  #define MyAppVersion "0.1.4" ; x-release-please-version
 #endif
 
 #define MyAppName "SoundMaster"

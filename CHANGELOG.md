@@ -5,6 +5,55 @@ All notable changes to **SoundMaster** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4](https://github.com/Floopydisk/soundmaster/compare/v0.1.3...v0.1.4) (2026-12-26)
+
+
+### Features
+
+* **daemon:** handle OS shutdown signals and pipeline recovery requests ([4ae5887](https://github.com/Floopydisk/soundmaster/commit/4ae5887e786aee9b5a7fe68c26164007d146ff08))
+* **daemon:** make Windows service install idempotent with audio dependencies ([e31ca0d](https://github.com/Floopydisk/soundmaster/commit/e31ca0d9f07b723fed89f26e8e3932868ed8a330))
+* **linux:** add ALSA hot-plug device topology poller ([3e38105](https://github.com/Floopydisk/soundmaster/commit/3e38105723fadaa6b8412ccbeea8db501895ac51))
+* **linux:** add rtkit D-Bus real-time thread elevation with unit tests ([a90dba7](https://github.com/Floopydisk/soundmaster/commit/a90dba71861f3f86d1aa98614e29e5933d091640))
+* **packaging:** add Debian/Ubuntu .deb package builder script ([1b3cef9](https://github.com/Floopydisk/soundmaster/commit/1b3cef90a0624960a3beb380cec3fe9ed800c485))
+* **packaging:** add Linux limits.d real-time audio scheduling config ([9d98a09](https://github.com/Floopydisk/soundmaster/commit/9d98a094a702591a4fc7c3fe658d5cb64b923354))
+* **packaging:** add MSI product icon and Windows Audio service dependencies ([236a282](https://github.com/Floopydisk/soundmaster/commit/236a282729bda92278628175c06626e34841c451))
+* **packaging:** install app icon and start-minimized shortcut in PowerShell installer ([d09e8e4](https://github.com/Floopydisk/soundmaster/commit/d09e8e443a614116ebf19450bc2d996822d7ce83))
+* **release:** enhance release workflow with draft handling and version validation ([c87cff9](https://github.com/Floopydisk/soundmaster/commit/c87cff9772314b6c22aa349862001340d9584aa9))
+* **ui:** add startup and start-minimized-to-tray toggles in settings ([95a8743](https://github.com/Floopydisk/soundmaster/commit/95a8743dafe7d072c348840c4c88418f0d175d6a))
+* **ui:** implement autostart, start-minimized mode, and single-instance show signal ([e43818a](https://github.com/Floopydisk/soundmaster/commit/e43818a14fe9263c1b31f1de3ecf59acc3a79b8d))
+* **ui:** wire startup and start-minimized properties into MainWindow ([6a1b206](https://github.com/Floopydisk/soundmaster/commit/6a1b20653a24851191324b6cae003cc775b12467))
+
+
+### Bug Fixes
+
+* **linux:** improve PipeWire stream lifecycle and input handling ([2207dcc](https://github.com/Floopydisk/soundmaster/commit/2207dcc4a7c33066004aa51f61d9693329b35fc1))
+* **packaging:** enforce elevation, add icons, and bundle daemon, driver, and autostart in Inno Setup ([57a5502](https://github.com/Floopydisk/soundmaster/commit/57a55024b975c69d73d88b3f4c93cc31a591625a))
+* removed hardcoded app versioning ([7b60bc3](https://github.com/Floopydisk/soundmaster/commit/7b60bc3f93c7d0653840c56e7d079fadf37f2fe1))
+
+
+### Code Refactoring
+
+* **daemon:** extract sink retry backoff duration helper ([2b00a0c](https://github.com/Floopydisk/soundmaster/commit/2b00a0c6b4bef8a3e2210b78d50c7e945bb6a1de))
+* **ipc:** expose Unix user runtime directory helpers publicly ([bc78f9c](https://github.com/Floopydisk/soundmaster/commit/bc78f9c6ac07ffa53278768497760e0625136403))
+* **linux:** wire ALSA hot-plug listener into LinuxBackend ([7dfcf8e](https://github.com/Floopydisk/soundmaster/commit/7dfcf8e781b1f4ec2f3b9d858becca25657a14a6))
+
+
+### Build & Packaging
+
+* **linux:** add zbus dependency for rtkit D-Bus scheduling ([67f0c8f](https://github.com/Floopydisk/soundmaster/commit/67f0c8fad4e14af33eee946e19ed362e732573b3))
+* **windows:** add script to generate multi-resolution icon.ico ([2d1c70d](https://github.com/Floopydisk/soundmaster/commit/2d1c70df1a88609990a004c2f8bd743addb6b9e9))
+
+
+### CI/CD
+
+* generate Windows icon and verify required installer inputs ([64c42ef](https://github.com/Floopydisk/soundmaster/commit/64c42ef2cfaa6458bd4223f8a5c509489b4b7bb1))
+* **release:** generate Windows icon, verify installer inputs, and package icon in zip ([c24544e](https://github.com/Floopydisk/soundmaster/commit/c24544edf4c8c2a5742b16fce6affdd73f966a00))
+
+
+### Documentation
+
+* **packaging:** document .deb package installation and limits.d config ([666440b](https://github.com/Floopydisk/soundmaster/commit/666440b676a45d93d127b47006a7ec33d8fda80e))
+
 ## [0.1.3](https://github.com/Floopydisk/soundmaster/compare/v0.1.2...v0.1.3) (2026-12-06)
 
 
