@@ -14,6 +14,8 @@ export component SettingsView inherits ScrollView {
     in property <string> realtime-policy;
     in property <int> latency-preset-index: 0;
     in property <string> status-line;
+    in property <bool> start-with-system: false;
+    in property <bool> start-minimized: true;
     in property <string> profile-name;
     in-out property <string> save-name-input;
     in property <[string]> saved-profiles;
@@ -22,6 +24,8 @@ export component SettingsView inherits ScrollView {
     callback save-profile(string);
     callback load-profile(string);
     callback set-latency-preset(int);
+    callback set-start-with-system(bool);
+    callback set-start-minimized(bool);
     callback reconnect();
     callback refresh-devices();
     callback quit-app();
@@ -222,6 +226,96 @@ export component SettingsView inherits ScrollView {
                 font-size: 11.5px;
                 color: root.tray-available ? Theme.text-muted : Theme.warn;
                 wrap: word-wrap;
+            }
+        }
+
+        // Startup & Window Behavior Card
+        GlassPanel {
+            panel-padding: 16px;
+            panel-spacing: 12px;
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "Startup & Window Behavior";
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+                Text {
+                    text: "The audio daemon runs in the background (Windows Service or Linux systemd --user). Control when and how the desktop UI appears.";
+                    font-size: 12px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+            }
+
+            SurfaceCard {
+                card-padding: 12px;
+                card-spacing: 10px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: "Start UI with system";
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: Theme.text;
+                        }
+                        Text {
+                            text: "Automatically launch SoundMaster UI when you sign in to your desktop session.";
+                            font-size: 11.5px;
+                            color: Theme.text-dim;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    PillButton {
+                        text: root.start-with-system ? "Enabled" : "Disabled";
+                        tone: root.start-with-system ? "ok" : "accent";
+                        active: root.start-with-system;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.set-start-with-system(!root.start-with-system); }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: "Start minimized to system tray";
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: Theme.text;
+                        }
+                        Text {
+                            text: "Keep the UI hidden in the system tray at startup and only show the window when opened from the tray icon or shortcut.";
+                            font-size: 11.5px;
+                            color: Theme.text-dim;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    PillButton {
+                        text: root.start-minimized ? "Minimized" : "Show Window";
+                        tone: root.start-minimized ? "accent" : "info";
+                        active: root.start-minimized;
+                        enabled: root.tray-available;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.set-start-minimized(!root.start-minimized); }
+                    }
+                }
             }
         }
     }
